@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>总管家 0.3 · 预览索引</title>
+<link rel="stylesheet" href="preview.css">
+<style>
+  body { background: #0d0f13; padding: 24px; }
+  .wrap { width: min(1040px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+  h1 { margin: 0; font-size: 22px; }
+  .lead { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 1.7; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+  .tile { display: flex; flex-direction: column; gap: 8px; padding: 14px; border-radius: 12px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); text-decoration: none; color: inherit; }
+  .tile:hover { border-color: var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); }
+  .tile h2 { margin: 0; font-size: 14px; }
+  .tile p { margin: 0; font-size: 12px; color: var(--dsw-alias-label-secondary); line-height: 1.6; }
+  .tile .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .note { padding: 12px 14px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 40%, transparent); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, var(--dsw-alias-bg-layer-1)); font-size: 12px; line-height: 1.7; color: #ffe9c4; }
+  .file-list { font-size: 12px; color: var(--dsw-alias-label-secondary); line-height: 1.9; }
+  .file-list code { font-family: var(--stw-mono); color: var(--dsw-alias-label-primary); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>总管家（dsh-steward）0.3 · 预览索引</h1>
+    <p class="lead">本目录是<b>静态设计预览</b>：用于评审布局方向、信息层级与交互形态，<b>不是</b>真实 DSH 面板，也不连接任何服务。页面里的会话名、提纲、消息全是演示样例；发送、断线、总览导出、设为总管家都只是本地模拟，不会写入台账或发给宿主。</p>
+  </header>
+
+  <div class="grid">
+    <a class="tile" href="desktop.html">
+      <h2>桌面面板 · A/B/C 三方向</h2>
+      <p>顶部切换条内可切换三种布局：A 顶部摘要条 + 窄列表 + 对话主区（推荐默认）；B 双栏固定对话流；C 三栏 + 右侧抽屉（提纲 / 进度 / 待拍板 / 子会话）。</p>
+      <div class="chips"><span class="chip chip-brand">交互原型</span><span class="chip">≥900px</span></div>
+    </a>
+    <a class="tile" href="mobile.html">
+      <h2>手机面板 · 单列</h2>
+      <p>Liveshare viewer 窄屏形态：总览三块（提纲 / 进度 / 待拍板）、会话列表、详情、折叠与展开、44px 触控、底部输入区含安全区。演示为只读分享。</p>
+      <div class="chips"><span class="chip chip-warn">只读 view</span><span class="chip">44px</span></div>
+    </a>
+    <a class="tile" href="pc-viewer.html">
+      <h2>其他 PC · viewer</h2>
+      <p>三栏 viewer：权限条（只读 / 可写切换）、连接状态与 warnings、对话流、待拍板、提纲；可写时发送，只读时禁用并说明。</p>
+      <div class="chips"><span class="chip chip-warn">可写 write</span><span class="chip">warnings</span></div>
+    </a>
+    <a class="tile" href="overview.html">
+      <h2>总览面板页 · 独立页面</h2>
+      <p>总览主形态不是图片，而是可路由、可被分享连接者访问的面板页面：三区块（提纲全文 + 展开/收起 / 执行进度 / 待拍板事项），owner 与只读 viewer 两种视角；PNG 仅作可选导出。</p>
+      <div class="chips"><span class="chip chip-brand">非图片</span><span class="chip">viewer 可访问</span></div>
+    </a>
+  </div>
+
+  <section class="file-list">
+    <strong>演示要点与对应需求</strong><br>
+    ① <b>分享失败诊断</b>：桌面 A 顶部「分享…」→ 弹窗显示 <code>stage: no-service</code> 与候选原因（US-001 / FR-1..3）。<br>
+    ② <b>详情折叠 / 系统注入</b>：对话记录里 <code>&lt;system-reminder&gt;</code> 单独成条、默认收起；长消息带「展开全文」（US-002 / FR-4、FR-5）。<br>
+    ③ <b>实时发送</b>：发送框输入后 Enter；用户消息先「发送中…」再转正，助手回复逐字出现；「模拟断线」可切到断开态（US-003 / FR-6..8）。<br>
+    ④ <b>移出常用无空洞</b>：左列表底部「移出常用演示」、卡片悬停「×」；移除后列表由数组重建，不留空位，且移除当前选中会话后自动选中下一条（US-004 / FR-9 / FR-28）。<br>
+    ⑤ <b>设为总管家自动入常用并置顶</b>：会话头「设为总管家」按钮（US-005 / FR-10）。<br>
+    ⑥ <b>总览是独立面板页（非图片）</b>：<code>overview.html</code> —— 三区块、提纲全文 + 展开/收起、viewer 可访问；PNG 仅可选导出（US-006 / FR-12）。<br>
+    ⑦ <b>弹窗不透明</b>：弹窗背景用 live 存在的 <code>--dsw-alias-bg-layer-1</code>，不再用不存在的 <code>--dsw-alias-bg-elevated</code>（US-007 / FR-13）。<br>
+    ⑧ <b>对话为主区</b>：A 摘要条 ≤64px、发送框贴底；B/C 同样让对话区占剩余高度（US-008..010 / FR-14..17）。
+    ⑨ <b>原生提问卡片</b>：详情区的提问卡片（选项 + 自定义输入 + 「提交」）；提交后显示「已提交」，若原生窗口先答则卡片自动关闭并提示「已在原生界面回答」；手机与 PC viewer 同款（US-011 / FR-21..24、FR-27）。<br>
+    ⑩ <b>只读 viewer 不可代答</b>：分享连接者能看到卡片但按钮禁用并说明原因；子对话被 subagent 托管时显示「子代理托管」与替代路径（US-011/US-012 / FR-25、FR-26）。<br>
+    ⑪ <b>增量轮询 / 断线合并</b>：模拟断线后切到「轮询更新」——状态按 cursor 合并，不整表替换（US-003 / FR-7）。
+  </section>
+
+  <div class="note">
+    <strong>验证边界（诚实说明）</strong>：本预览页只做了结构与脚本语法校验，<b>没有在真实浏览器里做视觉 / 交互验收</b>（工作时段不拉起浏览器/客户端）。真实 DSH 的 token 取值、Liveshare viewer 的 stream 可用性、以及「移出常用留白」的 DOM 根因，都要在实施阶段用真实浏览器 + 客户端复核。
+  </div>
+
+  <section class="file-list">
+    <strong>相关文档</strong>：<code>tasks/prd-steward-0.3.md</code>（PRD） · <code>tasks/tdd-steward-0.3.md</code>（TDD 计划与红灯记录） · <code>tests/*.test.mjs</code>（基准测试）
+  </section>
+</div>
+</body>
+</html>

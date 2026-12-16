@@ -1,0 +1,167 @@
+/* dsh-steward 0.3 预览 · 共用样式
+   深色主题，色彩与间距对齐 DSH live token：
+   - 存在：bg-base / bg-layer-1 / bg-layer-2 / bg-overlay / border-l1 / border-l2 /
+           label-primary / label-secondary / label-tertiary / brand-primary /
+           state-warn-primary / state-error-primary / interactive-bg-hover
+   - 不存在（旧实现引用了）：bg-elevated / border-l3 —— 下面用 *-fallback 兜底
+   注意：这是静态预览页，不是真实 DSH 面板；变量值取深色近似值。 */
+
+:root {
+  color-scheme: dark;
+  --dsw-alias-bg-base: #16181d;
+  --dsw-alias-bg-layer-1: #1c1f26;
+  --dsw-alias-bg-layer-2: #232732;
+  --dsw-alias-bg-overlay: rgba(6, 8, 12, 0.72);
+  --dsw-alias-border-l1: #2a2f3a;
+  --dsw-alias-border-l2: #353c4a;
+  --dsw-alias-label-primary: #e7eaf0;
+  --dsw-alias-label-secondary: #a4acba;
+  --dsw-alias-label-tertiary: #7d8594;
+  --dsw-alias-brand-primary: #5b8cff;
+  --dsw-alias-state-warn-primary: #e2a548;
+  --dsw-alias-state-error-primary: #ef6b6b;
+  --dsw-alias-interactive-bg-hover: rgba(255, 255, 255, 0.06);
+
+  /* 旧实现引用了、但 live 目录里没有的 token 的兜底值 */
+  --stw-bg-elevated-fallback: #232732;
+  --stw-border-l3-fallback: #3c4454;
+
+  --stw-radius: 10px;
+  --stw-gap: 8px;
+  --stw-font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC",
+    "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --stw-mono: ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  height: 100%;
+  margin: 0;
+  background: #0d0f13;
+  color: var(--dsw-alias-label-primary);
+  font: 14px/1.55 var(--stw-font);
+}
+
+button { font: inherit; color: inherit; }
+
+/* ───────── 通用控件 ───────── */
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 34px; padding: 6px 12px;
+  border-radius: var(--stw-radius);
+  border: 1px solid var(--stw-border-l3-fallback);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer; font-size: 13px; text-align: left;
+}
+.btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.btn:focus-visible, .input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px;
+}
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-primary { background: var(--dsw-alias-brand-primary); color: #0b1020; border-color: transparent; font-weight: 600; }
+.btn-ghost { background: transparent; border-color: transparent; }
+.btn-danger { color: var(--dsw-alias-state-error-primary); border-color: var(--dsw-alias-state-error-primary); }
+.btn-icon { min-height: 34px; width: 34px; padding: 0; }
+
+.chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border-radius: 999px;
+  font-size: 12px; line-height: 1.5;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  border: 1px solid var(--dsw-alias-border-l1);
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.chip-chrome { color: var(--dsw-alias-label-tertiary); }
+.chip-warn { color: var(--dsw-alias-state-warn-primary); border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 40%, transparent); }
+.chip-error { color: var(--dsw-alias-state-error-primary); border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, transparent); }
+.chip-brand { color: var(--dsw-alias-brand-primary); border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 40%, transparent); }
+
+.status-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; background: var(--dsw-alias-label-tertiary); }
+.status-working { background: var(--dsw-alias-brand-primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary) 22%, transparent); }
+.status-needs-you { background: var(--dsw-alias-state-warn-primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-warn-primary) 22%, transparent); }
+.status-idle { background: #5b9d72; }
+.status-cold { background: #4a5060; }
+
+.input, select, textarea {
+  width: 100%; min-height: 36px; padding: 8px 10px;
+  border-radius: var(--stw-radius);
+  border: 1px solid var(--stw-border-l3-fallback);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+}
+textarea { resize: none; }
+
+.muted { color: var(--dsw-alias-label-secondary); }
+.faint { color: var(--dsw-alias-label-tertiary); }
+.mono { font-family: var(--stw-mono); font-size: 12px; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+
+/* ───────── 遮罩与弹窗（修复点：用存在的 token，不再透明） ───────── */
+
+.overlay {
+  position: fixed; inset: 0; z-index: 1000;
+  display: grid; place-items: center;
+  padding: 16px;
+  background: var(--dsw-alias-bg-overlay);       /* 原实现是 rgba(0,0,0,.55)，这里用 token */
+  backdrop-filter: blur(2px);
+}
+.dialog {
+  width: min(560px, 100%);
+  max-height: min(80vh, 640px);
+  display: flex; flex-direction: column;
+  border-radius: 14px;
+  background: var(--dsw-alias-bg-layer-1);       /* 修复：不再用不存在的 bg-elevated */
+  border: 1px solid var(--dsw-alias-border-l2);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+}
+.dialog-head {
+  display: flex; align-items: center; gap: 10px;
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+.dialog-title { margin: 0; font-size: 15px; font-weight: 650; flex: 1 1 auto; }
+.dialog-body { padding: 14px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.dialog-foot {
+  display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap;
+  padding: 10px 16px 14px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+}
+.notice {
+  padding: 10px 12px; border-radius: var(--stw-radius);
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+  font-size: 13px;
+}
+.notice-error { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent); color: #ffd9d9; }
+.notice-warn { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, transparent); color: #ffe9c4; }
+.notice-ok { border-color: color-mix(in srgb, #5b9d72 45%, transparent); color: #cfeedd; }
+
+/* ───────── 顶部切换条（预览壳，不属于面板本身） ───────── */
+
+.peek-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 8px 12px;
+  background: #0d0f13;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+  position: sticky; top: 0; z-index: 500;
+}
+.peek-bar .seg {
+  display: inline-flex; padding: 2px; gap: 2px;
+  border-radius: 999px; background: var(--dsw-alias-bg-layer-2);
+  border: 1px solid var(--dsw-alias-border-l1);
+}
+.peek-bar .seg button {
+  border: 0; background: transparent; padding: 4px 12px; border-radius: 999px;
+  cursor: pointer; font-size: 12px; color: var(--dsw-alias-label-secondary);
+}
+.peek-bar .seg button[aria-pressed="true"] { background: var(--dsw-alias-brand-primary); color: #0b1020; font-weight: 600; }
+.peek-bar a { color: var(--dsw-alias-brand-primary); text-decoration: none; }
+.peek-bar a:hover { text-decoration: underline; }

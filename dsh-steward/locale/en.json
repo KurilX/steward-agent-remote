@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Steward",
+    "description": "Keeps a watch list of your frequently used sessions (starred by you, or suggested by the assistant and accepted by you) in one overview table: state, current model, context pressure and pending-decision count; open a row for the turn-by-turn conversation and tool calls, draft/save an outline, send a message to a session, answer its pending question, run its action card, switch its model, and export an overview image or a phone share link. Its tools are visible only inside the session adopted as steward; the panel has entries in the left icon bar and in the main pane.",
+    "detail": "docs/DETAIL.md"
+  }
+}

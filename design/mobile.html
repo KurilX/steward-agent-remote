@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>总管家面板 · 手机预览（Liveshare viewer）</title>
+<link rel="stylesheet" href="preview.css">
+<style>
+  /* 手机预览：窄屏单列，触控目标 ≥44px，安全区留白 */
+  html, body { background: #0d0f13; }
+  .peek-bar { font-size: 11px; padding: 6px 10px; }
+  .phone-shell {
+    width: min(430px, 100%);
+    margin: 0 auto;
+    min-height: calc(100vh - 40px);
+    background: var(--dsw-alias-bg-base);
+    display: flex; flex-direction: column;
+    position: relative;
+  }
+  .topbar {
+    display: flex; align-items: center; gap: 10px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--dsw-alias-border-l2);
+    background: var(--dsw-alias-bg-layer-1);
+    position: sticky; top: 0; z-index: 10;
+  }
+  .topbar .grow { flex: 1 1 auto; min-width: 0; }
+  .topbar .title { font-size: 15px; font-weight: 650; margin: 0; }
+  .topbar .sub { font-size: 11px; color: var(--dsw-alias-label-secondary); }
+  .topbar .icon-btn {
+    min-width: 44px; min-height: 44px; width: 44px; padding: 0;
+    display: inline-grid; place-items: center;
+    border-radius: 12px; border: 1px solid var(--dsw-alias-border-l2);
+    background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary);
+    cursor: pointer; font-size: 18px;
+  }
+
+  .perm-banner {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 12px;
+    font-size: 12px;
+    background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, var(--dsw-alias-bg-layer-1));
+    border-bottom: 1px solid var(--dsw-alias-border-l1);
+    color: #ffe9c4;
+  }
+  .perm-banner .chip { background: transparent; }
+
+  .screen { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
+  .screen[hidden] { display: none; }
+  .scroll {
+    flex: 1 1 auto; min-height: 0; overflow-y: auto;
+    padding: 12px;
+    display: flex; flex-direction: column; gap: 10px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* 会话卡片：整张 ≥44px */
+  .session {
+    display: flex; flex-direction: column; gap: 8px;
+    padding: 12px;
+    min-height: 64px;
+    border-radius: 12px;
+    border: 1px solid var(--dsw-alias-border-l1);
+    background: var(--dsw-alias-bg-layer-1);
+    cursor: pointer;
+    text-align: left; width: 100%;
+  }
+  .session:active { background: var(--dsw-alias-bg-layer-2); }
+  .session-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .session-name { flex: 1 1 auto; min-width: 0; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .session-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+  .session-pending { font-size: 12px; color: var(--dsw-alias-state-warn-primary); }
+  .session-outline { font-size: 12px; color: var(--dsw-alias-label-tertiary); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; white-space: normal; }
+
+  /* 总览三块 */
+  .ov-block { border: 1px solid var(--dsw-alias-border-l1); border-radius: 12px; padding: 10px 12px; background: var(--dsw-alias-bg-layer-1); display: flex; flex-direction: column; gap: 8px; }
+  .ov-block h3 { margin: 0; font-size: 12px; color: var(--dsw-alias-label-secondary); font-weight: 600; }
+  .ov-row { display: flex; flex-direction: column; gap: 2px; padding-top: 8px; border-top: 1px dashed var(--dsw-alias-border-l1); }
+  .ov-row:first-of-type { border-top: 0; padding-top: 0; }
+  .ov-outline { font-size: 12px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; }
+  .bar { height: 4px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--dsw-alias-brand-primary); border-radius: 999px; }
+
+  /* 对话 */
+  .conv-header {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--dsw-alias-border-l1);
+    background: var(--dsw-alias-bg-base);
+    position: sticky; top: 0; z-index: 5;
+  }
+  .conv-header .back {
+    min-width: 44px; min-height: 44px; padding: 0 10px;
+    border-radius: 10px; border: 1px solid var(--dsw-alias-border-l2);
+    background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary);
+    cursor: pointer;
+  }
+  .conv-header .grow { flex: 1 1 auto; min-width: 0; }
+  .conv-header .name { font-size: 14px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .conv-header .sub { font-size: 11px; color: var(--dsw-alias-label-secondary); }
+
+  .stream-line {
+    display: flex; align-items: center; gap: 6px;
+    padding: 4px 12px; font-size: 11px;
+    color: var(--dsw-alias-label-secondary);
+    border-bottom: 1px solid var(--dsw-alias-border-l1);
+  }
+  .stream-line[data-state="poll"] { color: var(--dsw-alias-state-warn-primary); }
+  .stream-line[data-state="down"] { color: var(--dsw-alias-state-error-primary); }
+
+  .msg {
+    display: flex; flex-direction: column; gap: 4px;
+    padding: 10px 12px; border-radius: 12px;
+    border: 1px solid var(--dsw-alias-border-l1);
+    background: var(--dsw-alias-bg-layer-1);
+    max-width: 100%;
+  }
+  .msg-user { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 13%, var(--dsw-alias-bg-layer-1)); border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 28%, transparent); }
+  .msg-who { font-size: 11px; color: var(--dsw-alias-label-secondary); display: flex; gap: 6px; align-items: center; }
+  .msg-body { font-size: 14px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .msg-body.clamped { display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; white-space: normal; }
+  .link-btn {
+    background: none; border: 0; padding: 8px 0; min-height: 44px;
+    color: var(--dsw-alias-brand-primary); cursor: pointer; font-size: 13px; text-align: left;
+  }
+  .injection { border: 1px dashed var(--dsw-alias-border-l2); border-radius: 10px; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 55%, transparent); }
+  .injection summary { padding: 10px 12px; min-height: 44px; cursor: pointer; font-size: 12px; color: var(--dsw-alias-label-tertiary); list-style: none; display: flex; align-items: center; gap: 8px; }
+  .injection summary::-webkit-details-marker { display: none; }
+  .injection summary::before { content: "＋"; }
+  .injection[open] summary::before { content: "－"; }
+  .injection .inj-body { padding: 0 12px 10px; font-family: var(--stw-mono); font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+  .decision { border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, transparent); border-radius: 12px; padding: 10px 12px; background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, var(--dsw-alias-bg-layer-1)); display: flex; flex-direction: column; gap: 8px; }
+  .decision-title { font-size: 13px; font-weight: 600; }
+  .decision-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  /* 原生提问卡片（只读 viewer：看得到、不可提交） */
+  .qcard { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); }
+  .qcard-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .qcard-title { flex: 1 1 auto; min-width: 0; font-size: 13px; font-weight: 600; }
+  .qcard-q { font-size: 13px; }
+  .qcard-detail { font-size: 12px; color: var(--dsw-alias-label-secondary); }
+  .qcard-opt { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; padding: 10px 10px; min-height: 44px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l1); opacity: .75; }
+  .qcard-opts { display: flex; flex-direction: column; gap: 6px; }
+  .qcard-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .qcard-hint { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+  .action-btn { min-height: 44px; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); cursor: pointer; font-size: 13px; }
+  .action-btn.primary { background: var(--dsw-alias-brand-primary); color: #0b1020; border-color: transparent; font-weight: 600; }
+
+  /* 底部输入区：固定，含安全区 */
+  .composer {
+    flex: 0 0 auto;
+    display: flex; flex-direction: column; gap: 8px;
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--dsw-alias-border-l2);
+    background: var(--dsw-alias-bg-layer-1);
+  }
+  .composer-row { display: flex; gap: 8px; align-items: flex-end; }
+  .composer textarea { min-height: 44px; max-height: 110px; font-size: 16px; } /* 16px 防止 iOS 聚焦缩放 */
+  .composer .send { min-width: 64px; min-height: 44px; padding: 0 14px; border-radius: 12px; border: 0; background: var(--dsw-alias-brand-primary); color: #0b1020; font-weight: 600; cursor: pointer; }
+  .composer .send:disabled { opacity: .5; cursor: not-allowed; }
+  .composer-side { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .composer-side select { width: auto; min-height: 44px; font-size: 13px; }
+  .hint { font-size: 12px; color: var(--dsw-alias-label-tertiary); }
+
+  .bottom-tabs { display: flex; border-top: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); padding-bottom: env(safe-area-inset-bottom, 0px); }
+  .bottom-tabs button { flex: 1 1 0; min-height: 48px; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; font-size: 12px; }
+  .bottom-tabs button[aria-pressed="true"] { color: var(--dsw-alias-brand-primary); font-weight: 600; }
+
+  .panel-note { padding: 10px 12px; font-size: 12px; color: var(--dsw-alias-label-tertiary); }
+  .toast { position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%); background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2); padding: 10px 14px; border-radius: 12px; font-size: 13px; max-width: 88vw; z-index: 2000; }
+</style>
+</head>
+<body>
+<div class="peek-bar">
+  <strong>手机预览</strong>
+  <span class="chip chip-warn">只读分享（view）</span>
+  <a href="index.html">返回索引</a>
+  <a href="desktop.html">桌面</a>
+</div>
+
+<div class="phone-shell">
+  <header class="topbar">
+    <div class="grow">
+      <div class="title">管家总仓</div>
+      <div class="sub">手机查看 · 只读</div>
+    </div>
+    <a class="icon-btn" href="overview.html" id="btn-overview-m" aria-label="打开总览面板页（独立页面）" style="text-decoration:none">▦</a>
+    <button class="icon-btn" type="button" id="btn-refresh-m" aria-label="刷新">↻</button>
+  </header>
+
+  <div class="perm-banner">
+    <span>只读分享 · 不能发送消息或拍板</span>
+    <span class="chip chip-chrome">距过期 11:42:07</span>
+  </div>
+
+  <main class="screen" id="screen-list">
+    <div class="scroll" id="ov-tabs">
+      <div class="ov-block">
+        <h3>任务提纲</h3>
+        <div class="ov-row"><strong>管家总仓</strong><div class="ov-outline">1. 写 PRD  2. 写 TDD  3. 做预览</div></div>
+        <div class="ov-row"><strong>发版检查</strong><div class="ov-outline">1. 核对变更清单  2. 等确认是否重启</div></div>
+        <div class="ov-row"><strong>面板重做</strong><div class="ov-outline">未写提纲</div></div>
+      </div>
+      <div class="ov-block">
+        <h3>执行进度</h3>
+        <div class="ov-row"><strong>管家总仓</strong><span class="muted" style="font-size:12px">在跑 · 排队 0 · 上下文 18%</span><div class="bar"><i style="width:42%"></i></div></div>
+        <div class="ov-row"><strong>发版检查</strong><span class="muted" style="font-size:12px">待拍板 2 · 空闲</span><div class="bar"><i style="width:18%"></i></div></div>
+        <div class="ov-row"><strong>面板重做</strong><span class="muted" style="font-size:12px">在跑 · 排队 2</span><div class="bar"><i style="width:62%"></i></div></div>
+      </div>
+      <div class="ov-block">
+        <h3>待拍板</h3>
+        <div class="ov-row"><strong>发版检查</strong><span style="font-size:12px">是否允许重启客户端？</span></div>
+        <div class="ov-row"><strong>发版检查</strong><span style="font-size:12px">分享授权范围选哪个？</span></div>
+        <div class="ov-row"><strong>管家总仓</strong><span class="muted" style="font-size:12px">暂无</span></div>
+      </div>
+
+      <div class="ov-block">
+        <h3>常用会话</h3>
+        <button class="session" type="button" data-open="steward">
+          <span class="session-top"><span class="status-dot status-working"></span><span class="session-name">管家总仓</span><span class="chip chip-brand">总管家</span></span>
+          <span class="session-meta">在跑 · 最近 14:20</span>
+          <span class="session-outline">1. 写 PRD（6 个问题 + 布局重做） 2. 写 TDD 计划与红灯测试 3. 做预览</span>
+        </button>
+        <button class="session" type="button" data-open="release">
+          <span class="session-top"><span class="status-dot status-needs-you"></span><span class="session-name">发版检查</span></span>
+          <span class="session-meta">待拍板 2 · 最近 13:52</span>
+          <span class="session-pending">待拍板：是否允许重启客户端？ · 分享授权范围选哪个？</span>
+        </button>
+        <button class="session" type="button" data-open="redo">
+          <span class="session-top"><span class="status-dot status-working"></span><span class="session-name">面板重做</span></span>
+          <span class="session-meta">在跑 · 排队 2 · 最近 14:08</span>
+        </button>
+      </div>
+      <div class="panel-note">这是只读分享。要发消息给总管家、拍板问题/行动卡，请让分享方改用「可写」分享。</div>
+    </div>
+  </main>
+
+  <!-- 会话详情（单列，打开时隐藏列表） -->
+  <main class="screen" id="screen-detail" hidden>
+    <div class="conv-header">
+      <button class="back" type="button" id="btn-back" aria-label="返回列表">返回</button>
+      <div class="grow">
+        <div class="name" id="d-name">管家总仓</div>
+        <div class="sub" id="d-sub">只读 · 不能发送</div>
+      </div>
+    </div>
+    <div class="stream-line" id="stream-line" data-state="poll">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span id="stream-text">轮询更新（每 2 秒）</span>
+    </div>
+    <div class="scroll" id="d-scroll">
+      <details class="injection">
+        <summary>系统注入 · 2 行 · 默认收起</summary>
+        <div class="inj-body">&lt;system-reminder&gt;你是这个会话的总管家。先调用 steward_overview / steward_detail / steward_outline 读取现状，再回答。&lt;/system-reminder&gt;
+&lt;available_skills&gt;…&lt;/available_skills&gt;</div>
+      </details>
+      <div class="msg msg-user">
+        <div class="msg-who"><span class="chip chip-chrome">鱼片</span><span>14:02</span></div>
+        <div class="msg-body clamped" id="long-user">鱼片，6 个问题都收到了：分享失败、详情展不开、要实时、移出常用留白、设为总管家不入常用、总览太简略。先说白话——每个都能修，但沃先确认两件事再动。……（这里故意放一段很长的用户消息，用于演示手机上的默认折叠）</div>
+        <button class="link-btn" type="button" data-expand="long-user">展开全文</button>
+      </div>
+      <div class="msg msg-assistant">
+        <div class="msg-who"><span class="chip chip-brand">总管家</span><span>14:03</span></div>
+        <div class="msg-body">好的鱼片。沃先读了一遍台账：现在只有 2 个常用会话，总管家在 demo-steward-0001。</div>
+      </div>
+      <div class="decision">
+        <div class="decision-title">待拍板 · 是否允许重启客户端做验证？</div>
+        <div class="decision-actions">
+          <button class="action-btn primary" type="button" disabled title="只读分享不能拍板">允许</button>
+          <button class="action-btn" type="button" disabled title="只读分享不能拍板">暂不允许</button>
+        </div>
+        <div class="hint">只读分享下按钮不可用；可写分享会启用。</div>
+      </div>
+      <div class="qcard" role="group" aria-label="原生提问（只读分享，不可提交）">
+        <div class="qcard-head">
+          <span class="chip chip-brand">原生提问</span>
+          <div class="qcard-title">是否允许重启客户端做验证？</div>
+          <span class="chip chip-chrome">只读 · 不可提交</span>
+        </div>
+        <div class="qcard-q">允许重启客户端做一次 liveshare 启用验证吗？</div>
+        <div class="qcard-detail">只在 18:00 之后执行；不会在工作时段重载。</div>
+        <div class="qcard-opts">
+          <label class="qcard-opt"><input type="radio" name="m-q1" value="允许（18:00 后）" disabled><span>允许（18:00 后）</span></label>
+          <label class="qcard-opt"><input type="radio" name="m-q1" value="暂不允许" disabled><span>暂不允许</span></label>
+        </div>
+        <input class="input" type="text" placeholder="自定义回答（只读不可填）" aria-label="自定义回答（只读不可填）" disabled>
+        <div class="qcard-foot">
+          <button class="action-btn" type="button" disabled title="只读分享不能代答原生提问">提交答案</button>
+          <span class="qcard-hint">只读分享（view）：能看到卡片内容，不能提交；由分享方改用可写分享或自己在原会话回答。</span>
+        </div>
+      </div>
+    </div>
+    <div class="composer">
+      <div class="composer-row">
+        <textarea id="m-ask" rows="2" placeholder="只读分享，不能发消息" aria-label="给总管家发消息" disabled></textarea>
+        <button class="send" type="button" id="m-send" disabled>发送</button>
+      </div>
+      <div class="composer-side">
+        <select id="m-mode" aria-label="发送模式" disabled style="width:auto">
+          <option>排队</option><option>插话</option>
+        </select>
+        <span class="hint">只读</span>
+      </div>
+    </div>
+  </main>
+
+  <nav class="bottom-tabs" role="tablist" aria-label="手机底部导航">
+    <button type="button" role="tab" aria-pressed="true" id="tab-ov">总览</button>
+    <button type="button" role="tab" aria-pressed="false" id="tab-chat">对话</button>
+    <button type="button" role="tab" aria-pressed="false" id="tab-perm">权限</button>
+  </nav>
+</div>
+
+<script>
+const screenList = document.getElementById('screen-list');
+const screenDetail = document.getElementById('screen-detail');
+const tabs = [document.getElementById('tab-ov'), document.getElementById('tab-chat'), document.getElementById('tab-perm')];
+function setScreen(screen) {
+  screenList.hidden = screen !== 'list';
+  screenDetail.hidden = screen !== 'detail';
+  showToast(screen === 'detail' ? '已打开会话（手机单列，隐藏列表）' : '已返回总览 / 列表');
+}
+document.querySelectorAll('[data-open]').forEach((b) => b.addEventListener('click', () => {
+  if (toast && toast.remove) toast.remove();
+  document.getElementById('d-name').textContent = b.querySelector('.session-name').textContent;
+  setScreen('detail');
+  document.getElementById('tab-chat').setAttribute('aria-pressed', 'true');
+  document.getElementById('tab-ov').setAttribute('aria-pressed', 'false');
+  document.getElementById('tab-perm').setAttribute('aria-pressed', 'false');
+}));
+document.getElementById('btn-back').addEventListener('click', () => { setScreen('list'); });
+document.getElementById('tab-ov').addEventListener('click', () => {
+  setScreen('list');
+  tabs.forEach((t) => t.setAttribute('aria-pressed', t.id === 'tab-ov' ? 'true' : 'false'));
+});
+document.getElementById('tab-chat').addEventListener('click', () => { setScreen('detail'); document.getElementById('tab-chat').setAttribute('aria-pressed', 'true'); document.getElementById('tab-ov').setAttribute('aria-pressed', 'false'); });
+document.getElementById('tab-perm').addEventListener('click', () => { showToast('只读分享 · 过期时间 11:42:07 · 由分享方控制'); document.getElementById('tab-perm').setAttribute('aria-pressed', 'true'); });
+
+/* 长消息展开/收起 */
+document.querySelectorAll('[data-expand]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const body = document.getElementById(btn.dataset.expand);
+    const clamped = body.classList.toggle('clamped');
+    btn.textContent = clamped ? '展开全文' : '收起';
+  });
+});
+
+/* 刷新按钮：演示轮询状态 */
+const states = ['poll', 'live', 'down'];
+let si = 0;
+document.getElementById('btn-refresh-m').addEventListener('click', () => {
+  si = (si + 1) % states.length;
+  const line = document.getElementById('stream-line');
+  const text = document.getElementById('stream-text');
+  line.dataset.state = states[si];
+  text.textContent = states[si] === 'live' ? '实时连接已建立 · 增量推送' : states[si] === 'poll' ? '轮询更新（每 2 秒）' : '连接断开 · 正在重连…';
+  showToast('刷新状态：' + text.textContent);
+});
+let toast = null;
+function showToast(msg) {
+  if (toast && toast.remove) toast.remove();
+  toast = document.createElement('div');
+  toast.className = 'toast';
+  toast.textContent = msg;
+  document.body.appendChild(toast);
+  setTimeout(() => { if (toast && toast.remove) toast.remove(); }, 2200);
+}
+</script>
+</body>
+</html>

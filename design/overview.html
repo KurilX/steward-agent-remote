@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>总览面板页 · 独立页面（非图片）</title>
+<link rel="stylesheet" href="preview.css">
+<style>
+  body { background: #0d0f13; }
+  .peek-bar { position: sticky; top: 0; }
+  .page { width: min(1100px, 100%); margin: 0 auto; padding: 18px 16px 40px; display: flex; flex-direction: column; gap: 14px; }
+  .page-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .page-head h1 { margin: 0; font-size: 19px; }
+  .page-head .sub { margin: 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+  .role-switch { display: inline-flex; gap: 2px; padding: 2px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l1); }
+  .role-switch button { border: 0; background: transparent; padding: 5px 12px; border-radius: 999px; cursor: pointer; font-size: 12px; color: var(--dsw-alias-label-secondary); min-height: 30px; }
+  .role-switch button[aria-pressed="true"] { background: var(--dsw-alias-brand-primary); color: #0b1020; font-weight: 600; }
+  .perm-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); font-size: 12px; color: var(--dsw-alias-label-secondary); }
+  .perm-note strong { color: var(--dsw-alias-label-primary); }
+  .block { border: 1px solid var(--dsw-alias-border-l1); border-radius: 12px; background: var(--dsw-alias-bg-layer-1); padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .block-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .block-head h2 { margin: 0; font-size: 14px; flex: 1 1 auto; }
+  .block-head .hint { font-size: 12px; color: var(--dsw-alias-label-tertiary); }
+  .brow { display: flex; flex-direction: column; gap: 4px; padding: 9px 0; border-top: 1px dashed var(--dsw-alias-border-l1); }
+  .brow:first-of-type { border-top: 0; padding-top: 0; }
+  .brow-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .brow-top strong { font-size: 13px; }
+  .brow .meta { font-size: 12px; color: var(--dsw-alias-label-secondary); }
+  .outline-text { margin: 0; font-size: 12px; line-height: 1.7; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; word-break: break-word; }
+  .outline-full { border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-bg-base); padding: 6px 10px; }
+  .outline-full summary { cursor: pointer; font-size: 12px; color: var(--dsw-alias-brand-primary); padding: 4px 0; min-height: 28px; }
+  .outline-full summary:hover { text-decoration: underline; }
+  .outline-full .clamp-note { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+  .bar { height: 4px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--dsw-alias-brand-primary); border-radius: 999px; }
+  .decision-row { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
+  .decision-row .grow { flex: 1 1 auto; min-width: 0; font-size: 12px; }
+  .empty { font-size: 12px; color: var(--dsw-alias-label-tertiary); }
+  .footer-links { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+  .footer-links a { color: var(--dsw-alias-brand-primary); text-decoration: none; }
+  .footer-links a:hover { text-decoration: underline; }
+  @media (max-width: 600px) {
+    .page { padding: 12px 10px 28px; }
+    .block { padding: 10px; }
+    .role-switch button { min-height: 44px; padding: 5px 14px; }
+    .outline-full summary { min-height: 44px; display: flex; align-items: center; }
+    .btn { min-height: 44px; }
+  }
+</style>
+</head>
+<body>
+
+<div class="peek-bar" role="toolbar" aria-label="预览切换">
+  <strong>总览面板页（独立页面，非图片）</strong>
+  <a href="index.html">返回索引</a>
+  <a href="desktop.html">桌面面板</a>
+  <a href="mobile.html">手机</a>
+  <a href="pc-viewer.html">其他 PC</a>
+</div>
+
+<main class="page">
+  <div class="page-head">
+    <div style="flex:1 1 auto">
+      <h1>总管家 · 总览</h1>
+      <p class="sub">独立面板页面（可路由、可被分享连接者访问） · 三区块：任务提纲 / 执行进度 / 待拍板事项</p>
+    </div>
+    <div class="role-switch" role="group" aria-label="视角">
+      <button type="button" id="role-owner" aria-pressed="true">owner 视角</button>
+      <button type="button" id="role-viewer" aria-pressed="false">分享连接者（只读）</button>
+    </div>
+    <button class="btn" type="button" id="btn-export-demo">导出 PNG（可选，演示）</button>
+  </div>
+
+  <div class="perm-note" id="perm-note" role="status">
+    <strong>当前：owner</strong><span>可以拍板、可从待拍板事项跳回对应会话；可写分享时操作同 owner 写操作。</span>
+  </div>
+
+  <!-- 区块 1：任务提纲 -->
+  <section class="block" aria-labelledby="h-outline">
+    <div class="block-head">
+      <h2 id="h-outline">任务提纲</h2>
+      <span class="hint">每个会话的提纲全文；过长时默认收起，可展开</span>
+    </div>
+
+    <div class="brow">
+      <div class="brow-top">
+        <strong>管家总仓</strong>
+        <span class="chip chip-brand">总管家</span>
+        <span class="chip"><span class="status-dot status-working"></span>在跑</span>
+      </div>
+      <details class="outline-full">
+        <summary>展开提纲全文（6 行）</summary>
+        <p class="outline-text">1. 写 PRD（6 个问题 + 布局重做 + 提问卡片）
+2. 写 TDD 计划与红灯测试（S1–S11 / T1–T10）
+3. 做可预览 HTML（桌面 / 手机 / PC viewer / 总览页）
+4. 等鱼片评审后进入实施
+5. 实施后补真实浏览器验收
+6. 最后一行标记：OUTLINE-END-标记-演示</p>
+        <div class="clamp-note">（演示：默认只显示前两行 +「展开 / 收起」；这里用原生 details 展示展开态）</div>
+      </details>
+      <p class="outline-text" style="color:var(--dsw-alias-label-tertiary)">默认折叠态显示：1. 写 PRD… / 2. 写 TDD…（共 6 行）</p>
+    </div>
+
+    <div class="brow">
+      <div class="brow-top">
+        <strong>发版检查</strong>
+        <span class="chip"><span class="status-dot status-needs-you"></span>待拍板</span>
+      </div>
+      <p class="outline-text">1. 核对变更清单
+2. 等鱼片确认是否重启</p>
+    </div>
+
+    <div class="brow">
+      <div class="brow-top"><strong>面板重做</strong></div>
+      <div class="empty">未写提纲</div>
+    </div>
+  </section>
+
+  <!-- 区块 2：执行进度 -->
+  <section class="block" aria-labelledby="h-progress">
+    <div class="block-head">
+      <h2 id="h-progress">执行进度</h2>
+      <span class="hint">运行 / 排队 / 待输入 / 上下文压力 / 最近活动</span>
+    </div>
+
+    <div class="brow">
+      <div class="brow-top">
+        <strong>管家总仓</strong>
+        <span class="meta">在跑 · 排队 0 · 待输入 0 · 上下文 18% · 最近 14:20</span>
+      </div>
+      <div class="bar"><i style="width:42%"></i></div>
+    </div>
+    <div class="brow">
+      <div class="brow-top">
+        <strong>发版检查</strong>
+        <span class="meta">空闲 · 待拍板 2 · 上下文 6% · 最近 13:52</span>
+      </div>
+      <div class="bar"><i style="width:18%"></i></div>
+    </div>
+    <div class="brow">
+      <div class="brow-top">
+        <strong>面板重做</strong>
+        <span class="meta">在跑 · 排队 2 · 待输入 1 · 上下文 62% · 最近 14:08</span>
+      </div>
+      <div class="bar"><i style="width:62%"></i></div>
+    </div>
+  </section>
+
+  <!-- 区块 3：待拍板事项 -->
+  <section class="block" aria-labelledby="h-decisions">
+    <div class="block-head">
+      <h2 id="h-decisions">待拍板事项</h2>
+      <span class="hint">问题与行动卡；可在对应会话里作答</span>
+    </div>
+
+    <div class="brow">
+      <div class="decision-row">
+        <span class="chip chip-warn">发版检查</span>
+        <div class="grow">是否允许重启客户端做验证？ <span class="muted">（等待 12 分钟）</span></div>
+        <button class="btn" type="button" data-goto-demo="发版检查">去这个会话</button>
+      </div>
+    </div>
+    <div class="brow">
+      <div class="decision-row">
+        <span class="chip chip-warn">发版检查</span>
+        <div class="grow">分享授权范围选哪个？ <span class="muted">（等待 18 分钟）</span></div>
+        <button class="btn" type="button" data-goto-demo="发版检查">去这个会话</button>
+      </div>
+    </div>
+    <div class="brow">
+      <div class="decision-row">
+        <span class="chip">管家总仓</span>
+        <div class="grow muted">暂无</div>
+        <button class="btn" type="button" data-goto-demo="管家总仓">去这个会话</button>
+      </div>
+    </div>
+  </section>
+
+  <div class="footer-links">
+    <span>本页是<b>静态设计预览</b>，不连接任何服务；数据为演示样例。</span>
+    <span class="chip chip-chrome">位置：steward 独立面板页</span>
+  </div>
+</main>
+
+<script>
+/* 视角切换：只影响提示条与按钮可用性，不改数据（纯本地演示） */
+var roleOwner = document.getElementById('role-owner');
+var roleViewer = document.getElementById('role-viewer');
+var permNote = document.getElementById('perm-note');
+var exportBtn = document.getElementById('btn-export-demo');
+var gotoButtons = Array.prototype.slice.call(document.querySelectorAll('[data-goto-demo]'));
+var exportLabel = exportBtn.textContent;
+
+function applyRole(viewer) {
+  roleOwner.setAttribute('aria-pressed', viewer ? 'false' : 'true');
+  roleViewer.setAttribute('aria-pressed', viewer ? 'true' : 'false');
+  permNote.innerHTML = viewer
+    ? '<strong>当前：分享连接者（view）</strong><span>只读：能看总览页三区块，不能拍板或跳转去操作会话；要操作请让分享方改用「可写」分享。</span>'
+    : '<strong>当前：owner</strong><span>可以拍板、可从待拍板事项跳回对应会话；可写分享时操作同 owner 写操作。</span>';
+  gotoButtons.forEach(function (btn) {
+    btn.disabled = viewer;
+    btn.title = viewer ? '只读分享不能操作' : '';
+  });
+  exportBtn.disabled = viewer;
+  exportBtn.textContent = viewer ? '导出 PNG（只读不可用）' : exportLabel;
+}
+
+roleOwner.addEventListener('click', function () { applyRole(false); });
+roleViewer.addEventListener('click', function () { applyRole(true); });
+
+gotoButtons.forEach(function (btn) {
+  btn.addEventListener('click', function () { toast('演示：跳回会话「' + btn.dataset.gotoDemo + '」的详情'); });
+});
+exportBtn.addEventListener('click', function () { toast('演示：PNG 只是可选导出；主形态是本页面'); });
+
+var toastEl = null;
+function toast(msg) {
+  if (toastEl && toastEl.remove) toastEl.remove();
+  toastEl = document.createElement('div');
+  toastEl.className = 'notice';
+  toastEl.setAttribute('role', 'status');
+  toastEl.style.cssText = 'position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:900;max-width:90vw;';
+  toastEl.textContent = msg;
+  document.body.appendChild(toastEl);
+  setTimeout(function () { if (toastEl && toastEl.remove) toastEl.remove(); }, 2200);
+}
+
+applyRole(false);
+</script>
+</body>
+</html>

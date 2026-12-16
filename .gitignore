@@ -1,0 +1,30 @@
+# 临时/本地工作产物（不提交）
+.apw-tmp/
+auto_playwright_muti/
+_kit_backup*/
+_shots/
+_old_*
+node_modules/
+*.log
+*.tmp
+*.bak
+*.swp
+.DS_Store
+Thumbs.db
+
+# 根目录旧报告/旧方案（不属本次提交成果）
+/Amlcowork apw全量回归报告 26.12.03.html
+/apw全量回归报告-20261203.md
+/dsh-steward-落地方案.md
+/桌面端协作对话B组P1清单.md
+/桌面端对话类P0清单.md
+
+# 本地配置与凭据
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+.npmrc
+profiles/

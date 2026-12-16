@@ -1,0 +1,3 @@
+- insert:
+    - id: steward
+      name: '@local/dsh-steward'
