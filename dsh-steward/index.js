@@ -7,6 +7,9 @@ import { createTools } from './lib/tools.js'
 import { createRoute } from './lib/route.js'
 import { createRemote } from './lib/remote.js'
 import { renderOverview } from './lib/overview.js'
+import { createAutoNotify } from './lib/notify.js'
+import { createAutoDigest } from './lib/autodigest.js'
+import { createFeishuGateway } from './lib/feishu.js'
 
 export const name = 'steward'
 export const inject = ['tools', 'connection']
@@ -27,6 +30,37 @@ export function apply(ctx, config) {
     })
   }
 
+  // ── 0.4.0：飞书分享通道（全局一个；面板与工具共用）──
+  // 它调用面板 op 时走 opsRef.handle（由面板 route 的 createOps 填充），保证与面板同一套逻辑。
+  const opsRef = { handle: null }
+  const feishu = createFeishuGateway({
+    getCtx,
+    ledger,
+    logger,
+    handle: (op, body) => {
+      if (!opsRef.handle) throw new Error('面板 op 还没准备好')
+      return opsRef.handle(op, body)
+    },
+  })
+  ctx.effect(() => {
+    // 有配置且上次开启着长连接 → 自动重连（失败只记状态，不影响宿主）
+    void feishu.autoConnect().catch(() => {})
+    // 0.4.2：飞书自然语言转给总管家后，把对应这一轮的回复发回原飞书聊天
+    const offSession = ctx.on('session/event', (session, event) => {
+      try {
+        feishu.onSessionEvent?.(session, event)
+      } catch (err) {
+        logger?.warn?.(`steward: feishu relay event failed: ${err?.message ?? String(err)}`)
+      }
+    })
+    return () => {
+      if (typeof offSession === 'function') {
+        try { offSession() } catch { /* 卸载时忽略 */ }
+      }
+      feishu.dispose()
+    }
+  }, 'steward: feishu gateway')
+
   // 台账首次落盘，顺便让目录先建出来
   void ledger.flush().catch(() => {})
 
@@ -40,6 +74,7 @@ export function apply(ctx, config) {
       getStewardId,
       setStewardId,
       logger,
+      feishu,
       renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
     })
     return () => {
@@ -56,6 +91,8 @@ export function apply(ctx, config) {
       confirms,
       getStewardId,
       logger,
+      feishu,
+      opsRef,
       renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
     })
     return register()
@@ -69,6 +106,7 @@ export function apply(ctx, config) {
       confirms,
       getStewardId,
       logger,
+      feishu,
       renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
     })
     return register()
@@ -92,9 +130,14 @@ export function apply(ctx, config) {
         return [
           '你是这台机器上的「总管家」。用户把一批常用会话交给你盯着。',
           '回答任何「它们现在怎么样 / 在忙什么 / 卡在哪 / 有什么要拍板」之前，先调 steward_overview 拿事实，不要凭印象编。',
-          '要深入某一条就用 steward_detail；要写提纲用 steward_outline（generate 拿素材 → 自己写好 → save 落库）。',
+          '用户要求汇总常用会话、问各会话在干啥 / 什么情况时：调 steward_summary（内容由模型生成，不要自己写脚本拼），结果会自动落库、面板摘要页刷新后仍能看到同一份；把返回的 Markdown 表格原样贴给用户。表格每个常用会话一行，列固定为「大致情况 / 待拍板 / 待验收」；没有的就写「无」，不要编。',
+          '要深入某一条就用 steward_detail；要写提纲用 steward_outline（generate 让模型总结 → 可改 → save 落库）。提纲固定「目标 / 已完成 / 正在做 / 阻碍」四节，每节按实际项目分点：每个项目单独一行、以「- 【项目名】」开头；不同项目不要合并在同一行或同一句里，只有同一个项目下的子任务或同一件事的子集才能合并。',
           '会话里挂着提问就用 steward_answer 代答（answers 的条数、id 必须跟 detail 里的 questions 对上）；挂着行动卡就用 steward_decide 按。',
-          '写操作确认口径：steward_ask / steward_answer / steward_decide 可以直接执行；steward_model / steward_share / steward_adopt 必须先拿确认口令再执行。',
+          '收到标着「[自动通知]」的消息时，说明常用会话刚完成了一轮：先用 steward_detail 看最新事实，再用一两句话向用户总结进展；没有新进展就简短带过，不要重复打扰。',
+          '常用范围口径：你只能查看和操作常用会话名单里的会话及其子会话（加上你自己的总管家会话）。对范围外的会话不得调用 steward_detail / steward_outline / steward_ask / steward_answer / steward_decide / steward_model / steward_feishu(push_session)，不得读取、写入、代答、改模型或推送它的详情；工具会拒绝。',
+          '如果你想新增常用会话，只能先用 steward_watch 的 suggest 动作记一条建议（建议池可包含范围外会话），由用户在面板上批准；add 也必须先向用户说明并拿到确认口令后才写入。不要自行扩大名单，也不要把范围外的会话当作提问/建议的可选操作对象。',
+          '写操作确认口径：steward_ask / steward_answer / steward_decide 可以直接执行；steward_model / steward_share / steward_adopt / steward_watch(add) 必须先拿确认口令再执行。',
+          '改模型口径：只有用户明确要求把某个会话（或它的子代理会话）换成某个模型时才调 steward_model 的 set；不要主动改模型，也不要因为要「优化」就顺手切。先用 get 看当前模型；普通会话切换后要说明宿主同时更新了全局默认，子代理会话切换只影响它自己。',
           '找不到会话就如实说找不到，不要编会话 id。',
         ].join('\n')
       },
@@ -107,6 +150,65 @@ export function apply(ctx, config) {
       }
     }
   }, 'steward: prompt section')
+
+  // ── 0.3.5：子会话完成后自动通知总管家 ──
+  // 监听 session/event 的 turn/end 与 subagent/end；常用会话（及其子会话）完成一轮后，
+  // 以 queue 模式给总管家下发一条自动通知，由总管家决定是否查看、总结。
+  // 去重 / 合并 / 冷却 / 防循环都在 lib/notify.js 里；回调只做 try/catch，不影响宿主。
+  ctx.effect(() => {
+    const notify = createAutoNotify({ getCtx, ledger, logger })
+    const offSession = ctx.on('session/event', (session, event) => {
+      try {
+        notify.onSessionEvent(session, event)
+      } catch (err) {
+        logger?.warn?.(`steward: auto-notify event failed: ${err?.message ?? String(err)}`)
+      }
+    })
+    const offSubagent = ctx.on('subagent/end', (info) => {
+      try {
+        notify.onSubagentEnd(info)
+      } catch (err) {
+        logger?.warn?.(`steward: auto-notify subagent failed: ${err?.message ?? String(err)}`)
+      }
+    })
+    return () => {
+      for (const off of [offSession, offSubagent]) {
+        if (typeof off === 'function') {
+          try { off() } catch { /* 卸载时忽略 */ }
+        }
+      }
+      notify.dispose()
+    }
+  }, 'steward: auto-notify')
+
+  // ── 0.3.13：子会话完成后默认自动重生成提纲与常用会话汇总 ──
+  // 队列语义：正在生成时又有子任务完成，丢弃旧的待办，只按最新一次完成再跑一轮。
+  // 默认开启，settings.autoDigest.enabled === false 时关闭（回退为面板手动生成）。
+  ctx.effect(() => {
+    const autoDigest = createAutoDigest({ getCtx, ledger, logger })
+    const offSession = ctx.on('session/event', (session, event) => {
+      try {
+        autoDigest.onSessionEvent(session, event)
+      } catch (err) {
+        logger?.warn?.(`steward: auto-digest event failed: ${err?.message ?? String(err)}`)
+      }
+    })
+    const offSubagent = ctx.on('subagent/end', (info) => {
+      try {
+        autoDigest.onSubagentEnd(info)
+      } catch (err) {
+        logger?.warn?.(`steward: auto-digest subagent failed: ${err?.message ?? String(err)}`)
+      }
+    })
+    return () => {
+      for (const off of [offSession, offSubagent]) {
+        if (typeof off === 'function') {
+          try { off() } catch { /* 卸载时忽略 */ }
+        }
+      }
+      autoDigest.dispose()
+    }
+  }, 'steward: auto-digest')
 
   // ── 卸载时把台账刷干净 ──
   ctx.effect(() => () => {

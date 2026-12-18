@@ -12,6 +12,7 @@ export function createLedgerStub(initial = {}) {
       confirmPolicy: { ask: 'once', answer: 'once', decide: 'once', model: 'twice', share: 'twice', adopt: 'twice' },
       imageBackend: 'auto',
       maxWatch: 40,
+      autoDigest: { enabled: true },
       outlineAuto: { enabled: false },
       ...(initial.settings ?? {}),
     },
@@ -38,7 +39,7 @@ export function createLedgerStub(initial = {}) {
   }
 }
 
-export function createConfirmsStub(allowed = ['adopt', 'share', 'model']) {
+export function createConfirmsStub(allowed = ['adopt', 'share', 'model', 'watch']) {
   return {
     issue: () => 'stub-token',
     consume: (token, kind) => ({ ok: allowed.includes(kind) }),

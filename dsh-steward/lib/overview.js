@@ -167,7 +167,238 @@ export function buildOverviewDocx(rows, meta = {}) {
   ])
 }
 
-// ───────────────────────── HTML 降级 ─────────────────────────
+// ───────────────────────── 总览面板页（HTML，三区块） ─────────────────────────
+//
+// 0.3（PRD FR-12 / OQ-5 / 小决定-2/3）：总览的主形态是独立可路由的 HTML 页面，
+// 不是图片。页面由三块组成：任务提纲（全文 + 过长折叠）、执行进度、待拍板事项。
+// 同时整个页面也标明视角（owner / viewer 只读），viewer 走 steward 自己的出口拿数据。
+
+const OUTLINE_COLLAPSE_CHARS = 600
+const OUTLINE_COLLAPSE_LINES = 8
+
+// 0.3.11：提纲四节（目标 / 已完成 / 正在做 / 阻碍）——每节用不同颜色的标签开头。
+const OUTLINE_SECTIONS = [
+  { key: 'goal', label: '目标', aliases: ['目标', '目的'] },
+  { key: 'done', label: '已完成', aliases: ['已完成', '已做', '已做完', '完成', '完成情况'] },
+  { key: 'doing', label: '正在做', aliases: ['正在做', '正在进行', '在做', '进行中', '当前在做'] },
+  { key: 'blocked', label: '阻碍', aliases: ['阻碍', '卡点', '阻塞', '卡住', '卡着', '遇到的问题'] },
+]
+
+function matchOutlineSection(line) {
+  let text = String(line ?? '').trim()
+  if (text === '') return null
+  text = text.replace(/^(?:(?:#{1,6}\s*)|(?:[-•*]\s+)|(?:\d+[.、)）]\s*))+/, '')
+  text = text.replace(/^(?:\*\*|__)\s*/, '')
+  let alias = ''
+  let content = ''
+  const bracket = /^[【\[]\s*([^】\]]+?)\s*[】\]]\s*[:：]?\s*(.*)$/.exec(text)
+  if (bracket) {
+    alias = bracket[1]
+    content = bracket[2]
+  } else {
+    const plain = /^([^:：\n]{1,10})\s*(?:\*\*|__)?\s*[:：]\s*(.*)$/.exec(text)
+    if (plain) {
+      alias = plain[1]
+      content = plain[2]
+    } else {
+      const bare = /^([^:：\n]{1,10})\s*(?:\*\*|__)?\s*$/.exec(text)
+      if (!bare) return null
+      alias = bare[1]
+    }
+  }
+  alias = alias.replace(/[*_`]/g, '').trim()
+  const def = OUTLINE_SECTIONS.find((item) => item.aliases.includes(alias))
+  if (!def) return null
+  content = content.replace(/^(?:\*\*|__)\s*/, '').replace(/\s*(?:\*\*|__)\s*$/, '').trim()
+  return { key: def.key, label: def.label, content }
+}
+
+/** 把提纲正文拆成四节；没有节标题返回 null（调用方走原样 `<pre>` 兜底）。 */
+function parseOutlineSections(text) {
+  const raw = String(text ?? '').replace(/\r\n?/g, '\n')
+  const sections = []
+  const rest = []
+  let current = null
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed === '') continue
+    const hit = matchOutlineSection(trimmed)
+    if (hit) {
+      current = { key: hit.key, label: hit.label, lines: [] }
+      if (hit.content !== '') current.lines.push(hit.content)
+      sections.push(current)
+      continue
+    }
+    const body = trimmed.replace(/^[-•*]\s+/, '')
+    if (current) current.lines.push(body)
+    else rest.push(body)
+  }
+  if (sections.length === 0) return null
+  return { sections: sections.map((s) => ({ key: s.key, label: s.label, text: s.lines.join('\n') })), rest }
+}
+
+function outlineBodyHtml(outline) {
+  const parsed = parseOutlineSections(outline)
+  if (!parsed) return `<pre class="outline">${xmlEscape(outline)}</pre>`
+  const parts = []
+  if (parsed.rest.length > 0) parts.push(`<div class="outline-rest">${xmlEscape(parsed.rest.join('\n'))}</div>`)
+  for (const section of parsed.sections) {
+    const text = section.text.trim()
+    parts.push(`<div class="outline-sec outline-sec-${xmlEscape(section.key)}"><span class="outline-tag outline-tag-${xmlEscape(section.key)}">${xmlEscape(section.label)}</span>${
+      text !== '' ? `<pre class="outline">${xmlEscape(text)}</pre>` : '<div class="outline-empty">暂无</div>'
+    }</div>`)
+  }
+  return `<div class="outline-sections">${parts.join('')}</div>`
+}
+const OVERVIEW_STYLE = `
+body{font:15px/1.65 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;margin:0;color:#1B1F24;background:#F5F6F8}
+body.dark{color:#E8EAED;background:#16181C}
+.wrap{max-width:1080px;margin:0 auto;padding:24px 16px 40px}
+h1{font-size:22px;margin:0 0 4px}
+.sub{font-size:13px;color:#6B7280;margin:0 0 4px}
+.role{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;border:1px solid #D0D7E2;color:#6B7280;margin-top:6px}
+.grid{display:grid;gap:16px;margin-top:20px}
+@media (min-width:900px){.grid{grid-template-columns:1fr 1fr}.span2{grid-column:1 / -1}}
+.card{background:#fff;border:1px solid #E3E7EE;border-radius:14px;padding:16px;min-width:0}
+body.dark .card{background:#1F2228;border-color:#333842}
+.card h2{font-size:16px;margin:0 0 12px}
+.item{padding:10px 0;border-top:1px solid #EEF1F5;min-width:0}
+.item:first-of-type{border-top:0;padding-top:0}
+.item h3{font-size:14px;margin:0 0 4px;font-weight:650;overflow-wrap:anywhere}
+.meta{font-size:12px;color:#6B7280;line-height:1.5}
+.outline{font-size:13px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 0;font-family:inherit}
+.outline-sections{display:flex;flex-direction:column;gap:10px;margin-top:8px}
+.outline-sec{display:flex;flex-direction:column;align-items:flex-start;gap:6px;padding:10px 12px;border-radius:10px;border:1px solid #E3E7EE;border-left-width:4px;background:#F8FAFC;min-width:0}
+body.dark .outline-sec{background:#181B20;border-color:#333842}
+.outline-tag{display:inline-flex;align-items:center;padding:2px 10px;border-radius:999px;font-size:12.5px;line-height:1.5;font-weight:700;white-space:nowrap}
+.outline-sec .outline{font-size:14px;line-height:1.75;margin:0;width:100%}
+.outline-sec-goal{border-left-color:#2E9B57}.outline-tag-goal{background:#E6F6EC;color:#1B7F4B}
+.outline-sec-done{border-left-color:#2563EB}.outline-tag-done{background:#E8F0FE;color:#2563EB}
+.outline-sec-doing{border-left-color:#B26B00}.outline-tag-doing{background:#FFF4E5;color:#B26B00}
+.outline-sec-blocked{border-left-color:#B42318}.outline-tag-blocked{background:#FDECEC;color:#B42318}
+body.dark .outline-tag-goal{background:#153826;color:#6FD494}
+body.dark .outline-tag-done{background:#18294B;color:#8AB4FF}
+body.dark .outline-tag-doing{background:#3A2A12;color:#F0B868}
+body.dark .outline-tag-blocked{background:#3E1A1A;color:#FF8F8F}
+.outline-rest{font-size:13px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;color:#6B7280;margin-top:6px}
+.outline-empty{font-size:13px;color:#8A94A6}
+details{margin-top:6px}
+summary{cursor:pointer;font-size:13px;color:#2563EB;min-height:32px;display:flex;align-items:center}
+.badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;font-weight:600}
+.working{background:#FFF4E5;color:#B26B00}.needs-you{background:#FDECEC;color:#B42318}
+.queued{background:#EEF2FF;color:#3B4CCA}.idle{background:#EAF7EE;color:#1B7F4B}.cold{background:#F1F3F5;color:#6B7280}
+.progress{width:100%;height:6px;border-radius:3px;background:#EEF1F5;overflow:hidden;margin-top:4px}
+.progress>span{display:block;height:100%;background:#4E86C8}
+.mono{font-size:12px;color:#6B7280;overflow-wrap:anywhere;word-break:break-all}
+.foot{margin-top:24px;font-size:12px;color:#8A94A6}
+.empty{font-size:13px;color:#8A94A6;padding:6px 0}
+@media (max-width:899px){.wrap{padding:16px 12px 32px}}
+`
+
+function statusLabel(status) {
+  const labels = { working: '运行中', 'needs-you': '等你拍板', queued: '排队中', idle: '空闲', cold: '已休眠' }
+  return labels[status] ?? (status ? String(status) : '未知')
+}
+
+function formatWhen(value, now) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return '—'
+  const diff = Math.max(0, (now ?? Date.now()) - value)
+  if (diff < 60000) return `${Math.round(diff / 1000)} 秒前`
+  if (diff < 3600000) return `${Math.round(diff / 60000)} 分钟前`
+  if (diff < 86400000) return `${Math.round(diff / 3600000)} 小时前`
+  const d = new Date(value)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+function pressureText(pressure) {
+  if (!pressure || !pressure.pressureTokens) return '—'
+  if (pressure.contextWindow) return `${pressure.pressureTokens} / ${pressure.contextWindow}`
+  return String(pressure.pressureTokens)
+}
+
+function outlineBlock(row) {
+  const outline = typeof row.outline === 'string' && row.outline.trim() !== '' ? row.outline : null
+  if (!outline) {
+    return `<div class="item"><h3>${xmlEscape(row.display || row.sessionId || '')}</h3><div class="empty">未写提纲</div></div>`
+  }
+  const lines = outline.split('\n').length
+  const long = outline.length > OUTLINE_COLLAPSE_CHARS || lines > OUTLINE_COLLAPSE_LINES
+  const body = outlineBodyHtml(outline)
+  // 短提纲直接展示全文；长提纲收进 <details>（默认收起，点「展开」看全文）。两种都带「展开 / 收起」控件，
+  // 页面里始终可找到，避免用户以为内容只有首行。
+  if (!long) {
+    return `<div class="item"><h3>${xmlEscape(row.display || row.sessionId || '')}</h3>
+<details open><summary>展开 / 收起全文</summary>${body}</details></div>`
+  }
+  return `<div class="item"><h3>${xmlEscape(row.display || row.sessionId || '')}</h3>
+<details><summary>展开全文（${outline.length} 字 / ${lines} 行）</summary>${body}</details></div>`
+}
+
+function progressBlock(row, now) {
+  const pending = Array.isArray(row.pendingInput) ? row.pendingInput.length : 0
+  const queue = typeof row.queueCount === 'number' ? row.queueCount : 0
+  const p = row.pressure && typeof row.pressure === 'object' ? row.pressure : null
+  const ratio = p && p.pressureTokens && p.contextWindow ? Math.min(100, Math.max(0, Math.round((p.pressureTokens / p.contextWindow) * 100))) : null
+  const children = Array.isArray(row.children) ? row.children.length : 0
+  return `<div class="item"><h3>${xmlEscape(row.display || row.sessionId || '')} <span class="badge ${xmlEscape(row.status || 'idle')}">${xmlEscape(statusLabel(row.status))}</span></h3>
+<div class="meta">${row.running ? '运行中' : '未在运行'} · 排队 ${queue} · 待输入 ${pending} · 上下文压力 ${xmlEscape(pressureText(p))}${children > 0 ? ` · 子会话 ${children}` : ''} · 最近活动 ${xmlEscape(formatWhen(row.updatedAt, now))}</div>
+${ratio !== null ? `<div class="progress"><span style="width:${ratio}%"></span></div>` : ''}
+${row.model && row.model.label ? `<div class="mono">${xmlEscape(row.model.label)}</div>` : ''}</div>`
+}
+
+function pendingBlock(rows, now) {
+  const items = []
+  for (const row of rows) {
+    const list = Array.isArray(row.pendingItems) && row.pendingItems.length > 0
+      ? row.pendingItems
+      : (Array.isArray(row.pendingSummary) ? row.pendingSummary.map((text) => ({ kind: 'note', text: String(text) })) : [])
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue
+      const kind = item.kind === 'question' ? '提问' : (item.kind === 'action-card' ? '行动卡' : '待处理')
+      const state = item.kind === 'question' ? (item.state === 'continued' ? '可答' : (item.state === 'open' ? '模型中' : '')) : ''
+      const title = item.title || item.text || item.header || ''
+      const waiting = typeof item.at === 'number' && item.at > 0 ? ` · 已等待 ${formatWhen(item.at, now)}` : ''
+      items.push(`<div class="item"><h3>${xmlEscape(title)}</h3><div class="meta">${xmlEscape(kind)}${state ? ` · ${state}` : ''} · 会话：${xmlEscape(row.display || row.sessionId || '')}${waiting}</div></div>`)
+    }
+  }
+  if (items.length === 0) return '<div class="empty">暂无待拍板事项</div>'
+  return items.join('\n')
+}
+
+/**
+ * 总览面板页（独立 HTML）。owner 与 viewer 共用；viewer 只读，页面里只放只读数据。
+ * 返回完整 HTML 文档字符串。
+ */
+export function buildOverviewHtml(rows, meta = {}) {
+  const now = typeof meta.now === 'number' ? meta.now : Date.now()
+  const list = (Array.isArray(rows) ? rows : []).filter((row) => row && typeof row === 'object')
+  const viewer = meta.viewer === true || meta.readOnly === true
+  const roleText = viewer ? '只读 · 分享连接者（viewer）视角：可查看，不能操作' : '总管家（owner）视角：可操作；只读分享连接者只能查看'
+  const outlineHtml = list.length === 0
+    ? '<div class="empty">暂无常用会话</div>'
+    : list.map(outlineBlock).join('\n')
+  const progressHtml = list.length === 0
+    ? '<div class="empty">暂无常用会话</div>'
+    : list.map((row) => progressBlock(row, now)).join('\n')
+  const pendingHtml = pendingBlock(list, now)
+  const title = meta.title ?? '总管家总览'
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${xmlEscape(title)}</title><style>${OVERVIEW_STYLE}</style></head>
+<body><div class="wrap">
+<h1>${xmlEscape(title)}</h1>
+<div class="sub">${new Date(now).toLocaleString('zh-CN')} · 共 ${list.length} 个常用会话 · 提纲全文、执行进度与待拍板事项</div>
+<div class="role">${xmlEscape(roleText)}</div>
+<div class="grid">
+  <section class="card span2" aria-label="任务提纲"><h2>任务提纲</h2>${outlineHtml}</section>
+  <section class="card" aria-label="执行进度"><h2>执行进度</h2>${progressHtml}</section>
+  <section class="card" aria-label="待拍板事项"><h2>待拍板</h2>${pendingHtml}</section>
+</div>
+<p class="foot">由 dsh-steward 生成。状态口径：运行中=working / 等你拍板=needs-you / 排队中=queued / 空闲=idle / 已休眠=cold。</p>
+</div></body></html>`
+}
+
+// ───────────────────────── HTML 降级（导出行） ─────────────────────────
 
 function buildHtml(rows, meta = {}) {
   const style = `body{font:15px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;margin:24px;color:#1B1F24;background:#fff}
@@ -197,7 +428,7 @@ th{background:#4E86C8;color:#fff;font-size:13px}td.n{font-weight:600}
   )}</p></body></html>`
 }
 
-function outputDir() {
+export function overviewOutputDir() {
   const base = process.env.DSH_HOME && process.env.DSH_HOME.trim() !== ''
     ? process.env.DSH_HOME
     : path.join(os.homedir(), '.dsh')
@@ -214,7 +445,7 @@ function outputDir() {
 export async function renderOverview(rows, options = {}) {
   const wantPng = options.format !== 'html'
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-  const dir = outputDir()
+  const dir = overviewOutputDir()
   const meta = {
     title: '总管家总览',
     subtitle: `${new Date().toLocaleString('zh-CN')} · 共 ${rows.length} 个常用会话`,
@@ -228,7 +459,7 @@ export async function renderOverview(rows, options = {}) {
   }
 
   const htmlFile = path.join(dir, `overview-${stamp}.html`)
-  fs.writeFileSync(htmlFile, buildHtml(rows, meta), 'utf8')
+  fs.writeFileSync(htmlFile, buildOverviewHtml(rows, { ...meta, now: Date.now() }), 'utf8')
 
   if (!wantPng) {
     return { ok: true, path: htmlFile, format: 'html', message: `总览已生成为 HTML：${htmlFile}` }

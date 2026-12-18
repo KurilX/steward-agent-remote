@@ -12,7 +12,7 @@ import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'design')
-const pages = ['index.html', 'desktop.html', 'mobile.html', 'pc-viewer.html', 'overview.html']
+const pages = ['index.html', 'prototype.html', 'desktop.html', 'mobile.html', 'pc-viewer.html', 'overview.html']
 let failures = 0
 const fail = (msg) => { failures++; console.log('FAIL ' + msg) }
 const ok = (msg) => console.log('ok   ' + msg)

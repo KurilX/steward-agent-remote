@@ -1,0 +1,871 @@
+// 0.4.0 飞书分享 / 绑定操控：纯函数 + 网关（注入假 SDK，不联网）。
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import {
+  buildCards,
+  cardsPlainText,
+  clipText,
+  extractMessageText,
+  parseCommand,
+  resolveSessionArg,
+  buildAnswersFromText,
+  renderDetailParts,
+  buildDetailButtons,
+  buildPanelButtons,
+  createFeishuGateway,
+  DEFAULT_FEISHU_SETTINGS,
+} from '../dsh-steward/lib/feishu.js'
+import { createLedgerStub } from './helpers.mjs'
+
+// ───────────── 纯函数 ─────────────
+
+test('0.4.0 飞书：parseCommand 识别面板类指令与参数', () => {
+  assert.deepEqual(parseCommand('面板'), { cmd: 'panel', args: [] })
+  assert.deepEqual(parseCommand('刷新'), { cmd: 'panel', args: [] })
+  assert.deepEqual(parseCommand('列表'), { cmd: 'list', args: [] })
+  assert.deepEqual(parseCommand('汇总'), { cmd: 'summary', args: [] })
+  assert.deepEqual(parseCommand('生成汇总'), { cmd: 'summary.generate', args: [] })
+  assert.deepEqual(parseCommand('看 2'), { cmd: 'view', args: ['2'], full: false })
+  assert.deepEqual(parseCommand('看 总管家 详细'), { cmd: 'view', args: ['总管家'], full: true })
+  assert.deepEqual(parseCommand('问 1 帮我看看日志'), { cmd: 'ask', args: ['1', '帮我看看日志'] })
+  assert.deepEqual(parseCommand('答 1 call-1 A|B'), { cmd: 'answer', args: ['1', 'call-1', 'A|B'] })
+  assert.deepEqual(parseCommand('按 1 call-2'), { cmd: 'decide', args: ['1', 'call-2'] })
+  assert.deepEqual(parseCommand('模型 1 workbuddy/deepseek'), { cmd: 'model', args: ['1', 'workbuddy/deepseek'] })
+  assert.deepEqual(parseCommand('模型 1 workbuddy deepseek v4'), { cmd: 'model', args: ['1', 'workbuddy', 'deepseek v4'] })
+  assert.deepEqual(parseCommand('添加 session-x'), { cmd: 'watch.add', args: ['session-x'] })
+  assert.deepEqual(parseCommand('移除 2'), { cmd: 'watch.remove', args: ['2'] })
+  assert.deepEqual(parseCommand('绑定 ABC12345'), { cmd: 'bind', args: ['ABC12345'] })
+  assert.deepEqual(parseCommand('帮助'), { cmd: 'help', args: [] })
+  assert.deepEqual(parseCommand('随便说点啥'), { cmd: 'chat', args: ['随便说点啥'] })
+  // 只有开头第一个词正好是指令词才走指令；指令词开头的自然语言（带后缀）不算指令
+  assert.deepEqual(parseCommand('帮我看下哪些会话卡住了'), { cmd: 'chat', args: ['帮我看下哪些会话卡住了'] })
+  assert.deepEqual(parseCommand('面板里帮我看看'), { cmd: 'chat', args: ['面板里帮我看看'] })
+  assert.deepEqual(parseCommand('问一下今天的进展'), { cmd: 'chat', args: ['问一下今天的进展'] })
+  assert.deepEqual(parseCommand('看1号会话'), { cmd: 'chat', args: ['看1号会话'] })
+})
+
+test('0.4.0 飞书：extractMessageText 支持 text 与 post，并去掉 @ 占位', () => {
+  assert.equal(extractMessageText({ message_type: 'text', content: JSON.stringify({ text: '@_user_1 面板' }) }), '面板')
+  const post = {
+    zh_cn: {
+      title: '看 2',
+      content: [[{ tag: 'text', text: '看 2' }], [{ tag: 'at', user_id: 'ou_x' }, { tag: 'text', text: ' 你好' }]],
+    },
+  }
+  assert.equal(extractMessageText({ message_type: 'post', content: JSON.stringify(post) }), '看 2\n看 2\n你好')
+  assert.equal(extractMessageText({ message_type: 'image', content: '{}' }), '')
+  assert.equal(extractMessageText(null), '')
+})
+
+test('0.4.0 飞书：resolveSessionArg 支持序号 / 会话 id / 名称', () => {
+  const rows = [
+    { sessionId: 's-1', display: '总管家', title: '管家', alias: null },
+    { sessionId: 's-2', display: '小程序', title: '小程序重构', alias: '小程序' },
+  ]
+  assert.equal(resolveSessionArg(rows, '1').sessionId, 's-1')
+  assert.equal(resolveSessionArg(rows, '2').sessionId, 's-2')
+  assert.equal(resolveSessionArg(rows, 's-2').sessionId, 's-2')
+  assert.equal(resolveSessionArg(rows, '小程序重构').sessionId, 's-2')
+  assert.equal(resolveSessionArg(rows, '没这个'), null)
+  assert.equal(resolveSessionArg(rows, ''), null)
+})
+
+test('0.4.0 飞书：buildAnswersFromText 把序号/标签/自由文本映射成 Host 答案', () => {
+  const attention = [
+    {
+      kind: 'question',
+      callId: 'call-1',
+      questions: [
+        { id: 'q1', question: '选一个', multiSelect: false, options: [{ label: 'A' }, { label: 'B' }] },
+        { id: 'q2', question: '补充', multiSelect: false, options: [] },
+      ],
+    },
+  ]
+  const byIndex = buildAnswersFromText(attention, 'call-1', '2|可以')
+  assert.deepEqual(byIndex, [
+    { id: 'q1', selected: ['B'] },
+    { id: 'q2', selected: [], custom: '可以' },
+  ])
+  const byLabel = buildAnswersFromText(attention, 'call-1', 'A|')
+  assert.deepEqual(byLabel, [
+    { id: 'q1', selected: ['A'] },
+    { id: 'q2', selected: [], custom: '' },
+  ])
+  // 单个问题：直接自由文本
+  const single = buildAnswersFromText([
+    { kind: 'question', callId: 'c2', questions: [{ id: 'q', multiSelect: false, options: [{ label: '是' }] }] },
+  ], 'c2', '是')
+  assert.deepEqual(single, [{ id: 'q', selected: ['是'] }])
+  // 找不到提问 / 空回答 → null
+  assert.equal(buildAnswersFromText(attention, 'call-missing', '1'), null)
+  assert.equal(buildAnswersFromText(attention, 'call-1', ''), null)
+})
+
+test('0.4.0 飞书：buildCards 生成 schema 1.0 卡片，超长会分卡/截断并保留按钮', () => {
+  const cards = buildCards({
+    title: '总管家面板',
+    template: 'blue',
+    parts: ['**状态**：在跑 1', '**常用会话**\n1. 总管家'],
+    buttons: [{ label: '刷新', style: 'primary', value: { a: 'panel' } }],
+  })
+  assert.equal(cards.length, 1)
+  assert.equal(cards[0].header.title.content, '总管家面板')
+  assert.equal(cards[0].elements[0].tag, 'markdown')
+  const action = cards[0].elements[cards[0].elements.length - 1]
+  assert.equal(action.tag, 'action')
+  assert.equal(action.actions[0].value.a, 'panel')
+  assert.equal(action.actions[0].text.content, '刷新')
+
+  // 大量段落：按 24KB 预算分卡，每张卡片都在预算内，按钮只挂最后一张
+  const many = Array.from({ length: 40 }, (_, i) => `第 ${i + 1} 段\n` + 'x'.repeat(600))
+  const big = buildCards({ title: '大面板', parts: many, buttons: [{ label: '刷新', value: { a: 'panel' } }] })
+  assert.ok(big.length > 1, '应分成多张卡片')
+  for (const card of big) {
+    assert.ok(Buffer.byteLength(JSON.stringify(card)) <= 24000 + 200, '单卡应在体量预算内')
+  }
+  const last = big[big.length - 1]
+  assert.equal(last.elements[last.elements.length - 1].tag, 'action')
+  assert.ok(big[0].header.title.content.includes('/'))
+
+  // 超过 maxCards：截断并注明
+  const capped = buildCards({ title: '很长', parts: many, maxCards: 1 })
+  assert.equal(capped.length, 1)
+  assert.ok(capped[0]._truncated === true)
+  assert.ok(capped[0].elements.some((el) => el.tag === 'markdown' && el.content.includes('已省略')))
+
+  // 单行超长：先截断
+  const clipped = buildCards({ title: '长行', parts: ['y'.repeat(20000)], maxChars: 1000 })
+  assert.ok(clipped.length >= 1)
+  assert.ok(clipText('abc', 2).truncated === true)
+})
+
+test('0.4.0 飞书：cardsPlainText 提取卡片正文用于纯文本回退', () => {
+  const cards = buildCards({ title: '总管家面板', parts: ['正文一', '正文二'] })
+  const plain = cardsPlainText(cards)
+  assert.ok(plain.includes('【总管家面板】'))
+  assert.ok(plain.includes('正文一'))
+  assert.ok(plain.includes('正文二'))
+})
+
+test('0.4.0 飞书：renderDetailParts 展示对话、待答问题与行动卡', () => {
+  const parts = renderDetailParts({
+    sessionId: 's-1',
+    totalTurns: 5,
+    transcript: [
+      { turn: 4, blocks: [{ kind: 'user', text: '问题' }, { kind: 'assistant', text: '回答' }] },
+      { turn: 5, blocks: [{ kind: 'system-injection', text: '系统注入' }] },
+    ],
+    attention: [
+      {
+        kind: 'question',
+        callId: 'call-1',
+        text: '要选哪个？',
+        questions: [{ id: 'q1', question: '选一个', multiSelect: false, options: [{ label: 'A', description: '甲' }, { label: 'B' }] }],
+      },
+      { kind: 'action-card', callId: 'call-2', text: '发布说明', action: 'approve' },
+    ],
+  }, { name: '总管家', outline: { outline: '目标：完成' } })
+  const all = parts.join('\n')
+  assert.ok(all.includes('总管家'))
+  assert.ok(all.includes('最近 2 / 5 轮'))
+  assert.ok(all.includes('用户：问题'))
+  assert.ok(all.includes('助手：回答'))
+  assert.ok(all.includes('系统注入'))
+  assert.ok(all.includes('待你回答'))
+  assert.ok(all.includes('1. A（甲）'))
+  assert.ok(all.includes('答 <会话> call-1'))
+  assert.ok(all.includes('行动卡'))
+  assert.ok(all.includes('approve'))
+  assert.ok(all.includes('提纲'))
+  assert.ok(all.includes('目标：完成'))
+})
+
+test('0.4.0 飞书：按钮构建包含待答选项与行动卡，且有上限', () => {
+  const buttons = buildDetailButtons({
+    sessionId: 's-1',
+    attention: [
+      {
+        kind: 'question',
+        callId: 'call-1',
+        questions: [{ id: 'q1', options: [{ label: 'A' }, { label: 'B' }] }],
+      },
+      { kind: 'action-card', callId: 'call-2', action: 'approve' },
+    ],
+  })
+  assert.ok(buttons.some((b) => b.label === '答 A' && b.value.a === 'ans' && b.value.c === 'call-1' && b.value.q === 'q1'))
+  assert.ok(buttons.some((b) => b.label === '按 approve' && b.value.a === 'decide' && b.value.c === 'call-2'))
+  assert.ok(buttons.some((b) => b.value.a === 'panel'))
+  assert.ok(buttons.length <= 21)
+  const panelButtons = buildPanelButtons(['s-1', 's-2'], 's-1')
+  assert.ok(panelButtons.some((b) => b.label === '看总管家' && b.value.a === 'view' && b.value.s === 's-1'))
+  assert.ok(panelButtons.some((b) => b.label === '刷新'))
+})
+
+// ───────────── 网关（假 SDK） ─────────────
+
+function makeFakeSdk(options = {}) {
+  const created = { clients: [], ws: [], dispatchers: [], sent: [] }
+  class Client {
+    constructor(params) { this.params = params; created.clients.push(this); this.im = fakeIm(this) }
+    async request(req) {
+      if (options.botInfoError) throw new Error('network down')
+      return { bot: { open_id: 'ou_bot', app_name: '总管家机器人' } }
+    }
+  }
+  function fakeIm(client) {
+    return {
+      message: {
+        create: async (payload) => {
+          const { receive_id, msg_type, content } = payload.data
+          created.sent.push({ client, receive_id, msg_type, content, at: Date.now() })
+          if (options.rejectCards && msg_type === 'interactive') return { code: 230099, msg: 'card rejected' }
+          return { code: 0, data: { message_id: 'm-' + created.sent.length } }
+        },
+        patch: async () => ({ code: 0 }),
+      },
+      image: { create: async () => ({ image_key: 'img-1' }) },
+    }
+  }
+  class EventDispatcher {
+    constructor() { created.dispatchers.push(this); this.handlers = {} }
+    register(handlers) { this.handlers = { ...this.handlers, ...handlers }; return this }
+  }
+  class WSClient {
+    constructor(params) {
+      this.params = params; created.ws.push(this); this.state = 'idle'
+      this.start = async ({ eventDispatcher }) => { this.dispatcher = eventDispatcher; this.state = 'connected'; if (params.onReady) params.onReady() }
+      this.close = () => { this.state = 'closed'; closed.push(this) }
+      this.getConnectionStatus = () => ({ state: this.state })
+    }
+  }
+  const closed = []
+  return {
+    sdk: {
+      Client, WSClient, EventDispatcher,
+      LoggerLevel: { error: 1 },
+      Domain: { Lark: 'https://open.larksuite.com' },
+    },
+    created,
+    closed,
+  }
+}
+
+function makeCredentialService() {
+  const records = new Map()
+  return {
+    records,
+    async readRecord(key) { return records.get(key) },
+    async modifyRecord(key, mutate) {
+      const next = await mutate(records.get(key))
+      if (next !== undefined) records.set(key, next)
+      return records.get(key)
+    },
+    async deleteRecord(key) { records.delete(key) },
+  }
+}
+
+function makeGateway(options = {}) {
+  const ledger = createLedgerStub()
+  const credentials = options.credentials === undefined ? makeCredentialService() : options.credentials
+  const ctx = { get: (name) => (name === 'credentials' ? credentials : undefined), logger: { warn: () => {} } }
+  const fake = makeFakeSdk(options)
+  const ops = []
+  const handle = options.handle || (async (op, body) => {
+    ops.push({ op, body })
+    if (op === 'snapshot') return { ok: true, value: options.snapshot || SNAP }
+    if (op === 'detail') return { ok: true, value: options.detail || DETAIL }
+    if (op === 'answer') return { ok: true, value: { status: 'answered', message: '已提交答案。' } }
+    if (op === 'decide') return { ok: true, value: { status: 'accepted', message: '已执行 approve（accepted）。' } }
+    if (op === 'ask') return { ok: true, value: { accepted: true } }
+    if (op === 'watch.add' || op === 'watch.remove') return { ok: true, value: {} }
+    if (op === 'summary') return { ok: true, value: { rows: [] } }
+    if (op === 'model.set') return { ok: true, value: { selected: { label: 'workbuddy/deepseek' }, note: '' } }
+    if (op === 'image.render') return { ok: true, value: { path: '', format: 'html' } }
+    return { ok: false, error: { code: 'steward/unknown-op', message: 'unknown op ' + op } }
+  })
+  const gateway = createFeishuGateway({
+    getCtx: () => ctx,
+    ledger,
+    logger: { warn: () => {} },
+    handle,
+    loadSdk: () => fake.sdk,
+  })
+  return { gateway, ledger, credentials, fake, ops, handle }
+}
+
+const SNAP = {
+  stewardId: 's-1',
+  rows: [
+    {
+      sessionId: 's-1', display: '总管家', status: 'working', outlineFirstLine: '目标：A',
+      pendingItems: [],
+    },
+    {
+      sessionId: 's-2', display: '小程序', status: 'needs-you',
+      pendingQuestions: 1, pendingCards: 1,
+      pendingItems: [
+        { kind: 'question', callId: 'call-1', text: '要选哪个？' },
+        { kind: 'action-card', callId: 'call-2', title: '发布' },
+      ],
+    },
+  ],
+  stewardOutline: '目标：A\n已完成：B',
+  summary: {
+    generatedAt: '2026-12-17T10:00:00.000Z', generatedBy: 'manual',
+    rows: [{ sessionId: 's-1', display: '总管家', situation: '在跑', decisions: '无', acceptance: '无' }],
+  },
+  settings: { stewardAvatar: '' },
+  shares: [],
+  feishu: undefined,
+}
+
+const DETAIL = {
+  sessionId: 's-1',
+  totalTurns: 3,
+  transcript: [{ turn: 1, blocks: [{ kind: 'user', text: '问题' }, { kind: 'assistant', text: '回答' }] }],
+  attention: [
+    { kind: 'question', callId: 'call-1', text: '要选哪个？', questions: [{ id: 'q1', question: '选一个', multiSelect: false, options: [{ label: 'A' }, { label: 'B' }] }] },
+    { kind: 'action-card', callId: 'call-2', text: '发布说明', action: 'approve' },
+  ],
+  outline: { outline: '目标：A' },
+}
+
+const CRED = 'cli_0123456789abcdef'
+
+test('0.4.0 飞书：未配置时状态为 unconfigured，push 返回未绑定', async () => {
+  const { gateway } = makeGateway()
+  const status = gateway.status()
+  assert.equal(status.state, 'unconfigured')
+  assert.equal(status.hasSecret, false)
+  assert.equal(status.sdkAvailable, true)
+  assert.equal(status.bound, null)
+  const res = await gateway.push()
+  assert.equal(res.ok, false)
+  assert.equal(res.code, 'steward/feishu-unbound')
+})
+
+test('0.4.0 飞书：configure 保存 App ID/Secret 到 credentials 记录并连上长连接，状态里不出现 Secret', async () => {
+  const { gateway, ledger, credentials, fake } = makeGateway()
+  const res = await gateway.configure({ appId: CRED, appSecret: 'super-secret-value', domain: 'feishu' })
+  assert.equal(res.ok, true)
+  assert.equal(res.restarted, true)
+  assert.equal(gateway.status().state, 'connected')
+  assert.equal(gateway.status().hasSecret, true)
+  assert.equal(gateway.status().bot.openId, 'ou_bot')
+  assert.equal(gateway.status().bot.name, '总管家机器人')
+  // Secret 进了 credentials 记录，没进台账
+  const record = await credentials.readRecord('steward/feishu')
+  assert.equal(record.kind, 'grant')
+  assert.equal(record.payload.appSecret, 'super-secret-value')
+  const ledgerText = JSON.stringify(ledger.snapshot())
+  assert.ok(!ledgerText.includes('super-secret-value'), '台账里不能出现 App Secret')
+  const statusText = JSON.stringify(gateway.status())
+  assert.ok(!statusText.includes('super-secret-value'), '状态里不能出现 App Secret')
+  // 长连接已启动，事件分发器注册了两个入口
+  assert.equal(fake.created.ws.length, 1)
+  const handlers = fake.created.dispatchers[0].handlers
+  assert.equal(typeof handlers['im.message.receive_v1'], 'function')
+  assert.equal(typeof handlers['card.action.trigger'], 'function')
+  assert.equal(ledger.snapshot().settings.feishu.enabled, true)
+})
+
+test('0.4.0 飞书：App ID 格式不对会拒绝，无效 Secret 不会发出连接', async () => {
+  const { gateway, fake } = makeGateway()
+  const bad = await gateway.configure({ appId: 'not-an-app-id', appSecret: 'x' })
+  assert.equal(bad.ok, false)
+  assert.equal(bad.code, 'steward/feishu-bad-app-id')
+  assert.equal(fake.created.ws.length, 0)
+  // credentials 读写都失败 → 降级到本地文件也应可用；这里只验证缺 Secret 时给出可诊断错误
+  const noSecret = await gateway.configure({ appId: CRED })
+  assert.equal(noSecret.ok, true)
+  assert.equal(noSecret.connectError.code, 'steward/feishu-no-secret')
+})
+
+test('0.4.0 飞书：机器人信息拿不到时状态是 error 且带可读原因', async () => {
+  const { gateway } = makeGateway({ botInfoError: true })
+  const res = await gateway.configure({ appId: CRED, appSecret: 'x' })
+  assert.equal(res.ok, true)
+  assert.equal(res.restarted, false)
+  assert.equal(gateway.status().state, 'error')
+  assert.ok(gateway.status().lastError.includes('连接飞书失败'))
+  assert.equal(gateway.status().lastError.includes('x'.repeat(2)), false)
+})
+
+test('0.4.0 飞书：绑定码流程只接受绑定码，绑定后记录 open_id/chat_id；换人绑定被拒', async () => {
+  const { gateway, ledger, fake } = makeGateway()
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  const handler = fake.created.dispatchers[0].handlers['im.message.receive_v1']
+  const msg = (openId, text, chatId = 'oc_chat_1') => ({
+    sender: { sender_id: { open_id: openId }, sender_type: 'user' },
+    message: { chat_id: chatId, chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text }), message_id: 'm1' },
+  })
+  // 未绑定时：普通指令不回内容、不发卡片，只提示未绑定
+  const before = fake.created.sent.length
+  await gateway._internal.handleInbound(msg('ou_stranger', '面板'))
+  assert.equal(fake.created.sent.length, before + 1)
+  assert.equal(fake.created.sent[before].msg_type, 'text')
+  assert.ok(fake.created.sent[before].content.includes('还没有绑定'))
+
+  // 生成绑定码
+  const issued = await gateway.issueBindCode()
+  assert.ok(issued.code && issued.code.length === 8)
+  // 错误的绑定码
+  await gateway._internal.handleInbound(msg('ou_owner', '绑定 WRONGCODE'))
+  assert.ok(JSON.stringify(fake.created.sent).includes('绑定码无效'))
+  assert.equal(ledger.snapshot().settings.feishu.boundOpenId, null)
+  // 正确的绑定码
+  await gateway._internal.handleInbound(msg('ou_owner', '绑定 ' + issued.code, 'oc_chat_2'))
+  const cfg = ledger.snapshot().settings.feishu
+  assert.equal(cfg.boundOpenId, 'ou_owner')
+  assert.equal(cfg.boundChatId, 'oc_chat_2')
+  assert.ok(JSON.stringify(fake.created.sent).includes('绑定成功'))
+  assert.ok(ledger.snapshot().audit.some((entry) => entry.action === 'feishu-bind' && entry.target === 'ou_owner'))
+
+  // 生成绑定码后又被别人错误绑定：已绑定后不受理换人
+  await gateway.issueBindCode()
+  const issued2 = gateway.status().bindCode.code
+  const second = await gateway.configure ? null : null
+  // 用内部路径模拟「已绑定用户 A，B 发绑定码」
+  const before2 = fake.created.sent.length
+  await gateway._internal.handleInbound(msg('ou_other', '绑定 ' + issued2))
+  assert.equal(fake.created.sent.length, before2, '已绑定时陌生人消息应被完全忽略')
+  assert.equal(ledger.snapshot().settings.feishu.boundOpenId, 'ou_owner')
+})
+
+test('0.4.0 飞书：绑定用户的「面板」指令把完整面板推成卡片（提纲/汇总/列表/待拍板/按钮）', async () => {
+  const { gateway, ledger, fake, ops } = makeGateway()
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(gateway, ledger)
+  const before = fake.created.sent.length
+  await gateway._internal.handleInbound({
+    sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+    message: { chat_id: 'oc_chat_1', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text: '面板' }), message_id: 'm2' },
+  })
+  const sent = fake.created.sent.slice(before).filter((item) => item.msg_type === 'interactive')
+  assert.ok(sent.length >= 1, '应发送互动卡片')
+  assert.equal(sent[0].receive_id, 'oc_chat_1')
+  const card = JSON.parse(sent[0].content)
+  assert.equal(card.config.wide_screen_mode, true)
+  assert.ok(card.header.title.content.includes('总管家面板'))
+  const bodyText = JSON.stringify(card)
+  assert.ok(bodyText.includes('总管家'))
+  assert.ok(bodyText.includes('小程序'))
+  assert.ok(bodyText.includes('目标：A'))
+  assert.ok(bodyText.includes('常用会话汇总'))
+  assert.ok(bodyText.includes('待你拍板'))
+  assert.ok(bodyText.includes('要选哪个？'))
+  assert.ok(bodyText.includes('call-1'))
+  assert.ok(ops.some((item) => item.op === 'snapshot'))
+  const action = card.elements.find((el) => el.tag === 'action')
+  assert.ok(action, '面板卡片应带操作按钮')
+  assert.ok(action.actions.some((btn) => btn.value.a === 'panel'))
+  assert.ok(action.actions.some((btn) => btn.value.a === 'view' && btn.value.s === 's-1'))
+})
+
+test('0.4.0 飞书：未绑定用户的卡片按钮回调被忽略；绑定用户的按钮可答题与按行动卡', async () => {
+  const { gateway, ledger, fake, ops } = makeGateway()
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(gateway, ledger)
+  const handler = fake.created.dispatchers[0].handlers['card.action.trigger']
+  // 陌生人点按钮：不应触发任何 op
+  const beforeOps = ops.length
+  await handler({ operator: { open_id: 'ou_stranger' }, action: { value: { a: 'panel' } }, context: { open_chat_id: 'oc_chat_1' } })
+  await wait(30)
+  assert.equal(ops.length, beforeOps, '陌生人按钮不应触发面板 op')
+  // 绑定用户点「答 A」
+  const before = fake.created.sent.length
+  await handler({
+    operator: { open_id: 'ou_owner', name: '主人' },
+    action: { value: { a: 'ans', s: 's-1', c: 'call-1', q: 'q1', v: ['A'] } },
+    context: { open_chat_id: 'oc_chat_1' },
+  })
+  await wait(60)
+  const answerOp = ops.find((item) => item.op === 'answer')
+  assert.ok(answerOp, '按钮应调用 answer op')
+  assert.deepEqual(answerOp.body, { sessionId: 's-1', callId: 'call-1', answers: [{ id: 'q1', selected: ['A'] }] })
+  const texts = fake.created.sent.slice(before).map((item) => item.content).join('\n')
+  assert.ok(texts.includes('回答结果：answered'))
+  // 绑定用户点行动卡按钮
+  await handler({
+    operator: { open_id: 'ou_owner' },
+    action: { value: { a: 'decide', s: 's-2', c: 'call-2', v: 'approve' } },
+    context: { open_chat_id: 'oc_chat_1' },
+  })
+  await wait(60)
+  const decideOp = ops.find((item) => item.op === 'decide')
+  assert.ok(decideOp, '按钮应调用 decide op')
+  assert.equal(decideOp.body.verb, 'approve')
+})
+
+test('0.4.0 飞书：文本指令「看」「问」「答」「按」「模型」「添加」「移除」都走同一套面板 op', async () => {
+  const { gateway, ledger, fake, ops } = makeGateway()
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(gateway, ledger)
+  await run(fake, gateway, '看 1')
+  assert.ok(ops.find((item) => item.op === 'detail' && item.body.sessionId === 's-1'))
+  await run(fake, gateway, '看 s-2 详细')
+  const detailOp = ops.find((item) => item.op === 'detail' && item.body.sessionId === 's-2')
+  assert.ok(detailOp && detailOp.body.includeTools === true)
+  await run(fake, gateway, '问 2 帮我检查一下')
+  const askOp = ops.find((item) => item.op === 'ask')
+  assert.deepEqual(askOp.body, { sessionId: 's-2', text: '帮我检查一下', mode: 'queue' })
+  await run(fake, gateway, '答 1 call-1 2')
+  const answerOp = ops.find((item) => item.op === 'answer')
+  assert.deepEqual(answerOp.body, { sessionId: 's-1', callId: 'call-1', answers: [{ id: 'q1', selected: ['B'] }] })
+  await run(fake, gateway, '按 1 call-2')
+  const decideOp = ops.find((item) => item.op === 'decide')
+  assert.deepEqual(decideOp.body, { sessionId: 's-1', callId: 'call-2', verb: 'approve' })
+  await run(fake, gateway, '模型 1')
+  await run(fake, gateway, '模型 1 workbuddy/deepseek')
+  const modelOp = ops.find((item) => item.op === 'model.set')
+  assert.deepEqual(modelOp.body, { sessionId: 's-1', provider: 'workbuddy', model: 'deepseek' })
+  await run(fake, gateway, '添加 session-new')
+  assert.deepEqual(ops.find((item) => item.op === 'watch.add').body, { sessionId: 'session-new' })
+  await run(fake, gateway, '移除 2')
+  assert.deepEqual(ops.find((item) => item.op === 'watch.remove').body, { sessionId: 's-2' })
+})
+
+test('0.4.2 飞书：自然语言不拦截，自动转给总管家对话（queue），仅指令词开头才执行指令', async () => {
+  const { gateway, ledger, fake, ops } = makeGateway()
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(gateway, ledger)
+  // 正常说一句话：不报「不认识的指令」，转成发给总管家（SNAP.stewardId = s-1）的 ask op
+  await run(fake, gateway, '帮我看下哪些会话卡住了，谢谢')
+  const askOp = ops.find((item) => item.op === 'ask')
+  assert.ok(askOp, '自然语言应转给总管家（ask op）')
+  assert.equal(askOp.body.sessionId, 's-1')
+  assert.equal(askOp.body.text, '帮我看下哪些会话卡住了，谢谢')
+  assert.equal(askOp.body.mode, 'queue')
+  assert.ok(String(askOp.body.requestId).startsWith('steward-feishu-'), '带上本次转发的 requestId，便于认领回复')
+  const said = fake.created.sent.map((item) => item.content).join('\n')
+  assert.equal(said.includes('已转给总管家'), false, '0.4.4：转发成功不再发默认回执')
+  assert.ok(said.includes('总管家正在忙') && said.includes('插队'), '总管家在跑时应提示已排队并告知可插队')
+  assert.equal(said.includes('不认识的指令'), false, '自然语言不应被当成指令拒绝')
+  // 总管家这一轮跑完后，回复自动发回原飞书聊天
+  const sentBefore = fake.created.sent.length
+  const relay = gateway._internal
+  relay.onSessionEvent({ id: 's-1' }, { type: 'user/message', data: { source: { kind: 'user', rpcId: askOp.body.requestId }, content: [{ type: 'text', text: '帮我看下哪些会话卡住了，谢谢' }] } })
+  relay.onSessionEvent({ id: 's-1' }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '有两个会话卡在拍板，已经列在面板里。' }] } } })
+  relay.onSessionEvent({ id: 's-1' }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+  await wait(40)
+  const back = fake.created.sent.slice(sentBefore).map((item) => item.content).join('\n')
+  assert.ok(back.includes('有两个会话卡在拍板'), '回复应回传到原飞书聊天')
+  assert.equal(fake.created.sent[fake.created.sent.length - 1].receive_id, 'oc_chat_1')
+  // 文本以指令词开头时才按指令执行（「看」走 detail，不走 ask）
+  const beforeOps = ops.length
+  await run(fake, gateway, '看 1')
+  assert.ok(ops.slice(beforeOps).some((item) => item.op === 'detail' && item.body.sessionId === 's-1'))
+  assert.equal(ops.slice(beforeOps).some((item) => item.op === 'ask'), false, '指令词开头的不发 ask')
+  // 没有指定总管家时给出可读提示，不乱发 ask
+  const noSteward = makeGateway({ snapshot: { ...SNAP, stewardId: null } })
+  await noSteward.gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(noSteward.gateway, noSteward.ledger)
+  await run(noSteward.fake, noSteward.gateway, '今天有哪些要拍板的？')
+  const noSaid = noSteward.fake.created.sent.map((item) => item.content).join('\n')
+  assert.ok(noSaid.includes('还没有指定总管家'))
+  assert.equal(noSteward.ops.some((item) => item.op === 'ask'), false)
+})
+
+test('0.4.4 飞书：总管家空闲时转发静默成功；「插队 <内容>」传 mode=steer 且不提示排队', async () => {
+  const idleSnap = {
+    ...SNAP,
+    rows: SNAP.rows.map((row) => (row.sessionId === 's-1' ? { ...row, status: 'idle', running: false } : row)),
+  }
+  const { gateway, ledger, fake, ops } = makeGateway({ snapshot: idleSnap })
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(gateway, ledger)
+  const before = fake.created.sent.length
+  await run(fake, gateway, '帮我看下哪些会话卡住了')
+  const askOp = ops.find((item) => item.op === 'ask')
+  assert.ok(askOp)
+  assert.equal(askOp.body.mode, 'queue')
+  assert.equal(fake.created.sent.slice(before).filter((item) => item.msg_type === 'text').length, 0, '空闲转发不应有任何文字回执')
+  // 插队
+  fake.created.sent.length = 0
+  await run(fake, gateway, '插队 马上停下手上的事')
+  const steerOp = ops.filter((item) => item.op === 'ask').pop()
+  assert.ok(steerOp)
+  assert.equal(steerOp.body.mode, 'steer')
+  assert.equal(steerOp.body.text, '马上停下手上的事')
+  assert.equal(steerOp.body.sessionId, 's-1')
+  assert.equal(fake.created.sent.filter((item) => item.msg_type === 'text').length, 0, '插队成功不提示排队')
+  // 空内容给格式提示
+  await run(fake, gateway, '插队')
+  assert.ok(fake.created.sent.some((item) => item.content.includes('格式：插队 <内容>')))
+})
+
+test('0.4.0 飞书：群聊里只有 @机器人 才响应；未绑定的陌生人即使 @ 也不响应', async () => {
+  const { gateway, ledger, fake, ops } = makeGateway()
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(gateway, ledger)
+  const group = (openId, text, mentions) => ({
+    sender: { sender_id: { open_id: openId }, sender_type: 'user' },
+    message: {
+      chat_id: 'oc_group', chat_type: 'group', message_type: 'text',
+      content: JSON.stringify({ text }), message_id: 'm-g',
+      mentions: mentions.map((id) => ({ id: { open_id: id } })),
+    },
+  })
+  const beforeOps = ops.length
+  await gateway._internal.handleInbound(group('ou_owner', '面板', []))
+  await wait(50)
+  assert.equal(ops.length, beforeOps, '群里没 @机器人 不响应')
+  await gateway._internal.handleInbound(group('ou_owner', '面板', ['ou_bot']))
+  await wait(50)
+  assert.ok(ops.some((item) => item.op === 'snapshot'), '群里 @机器人 且是绑定用户才响应')
+  const afterOps = ops.length
+  await gateway._internal.handleInbound(group('ou_stranger', '面板', ['ou_bot']))
+  await wait(30)
+  assert.equal(ops.length, afterOps, '群里陌生人 @机器人 也不响应')
+})
+
+test('0.4.0 飞书：卡片被拒时自动回退纯文本，不丢内容', async () => {
+  const { gateway, ledger, fake } = makeGateway({ rejectCards: true })
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(gateway, ledger)
+  const before = fake.created.sent.length
+  const res = await gateway.push()
+  assert.equal(res.ok, true)
+  assert.equal(res.fallback, true)
+  const sent = fake.created.sent.slice(before)
+  assert.ok(sent.some((item) => item.msg_type === 'text'), '应回退为纯文本消息')
+  assert.ok(sent.filter((item) => item.msg_type === 'text').map((item) => JSON.parse(item.content).text).join('\n').includes('常用会话'))
+})
+
+test('0.4.0 飞书：push 支持推送当前会话详情；没有绑定聊天时返回 no-chat', async () => {
+  const { gateway, ledger, fake } = makeGateway()
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  // 只绑定 openId 没有 chatId（手工造状态）
+  await ledger.mutate((state) => {
+    state.settings.feishu.boundOpenId = 'ou_owner'
+    state.settings.feishu.boundChatId = ''
+  })
+  const noChat = await gateway.push()
+  assert.equal(noChat.ok, false)
+  assert.equal(noChat.code, 'steward/feishu-no-chat')
+  // 补上 chatId 再推详情
+  await ledger.mutate((state) => { state.settings.feishu.boundChatId = 'oc_chat_1' })
+  const before = fake.created.sent.length
+  const res = await gateway.push({ sessionId: 's-1' })
+  assert.equal(res.ok, true)
+  const cards = fake.created.sent.slice(before).filter((item) => item.msg_type === 'interactive')
+  assert.ok(cards.length >= 1)
+  const body = cards.map((item) => item.content).join('\n')
+  assert.ok(body.includes('会话：总管家'))
+  assert.ok(body.includes('用户：问题'))
+  assert.ok(body.includes('待你回答'))
+  assert.ok(body.includes('答 A'))
+})
+
+test('0.4.0 飞书：disconnect / reset / unbind 清掉对应状态与凭据', async () => {
+  const { gateway, ledger, credentials } = makeGateway()
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(gateway, ledger)
+  await gateway.disconnect()
+  assert.equal(gateway.status().state, 'stopped')
+  assert.equal(ledger.snapshot().settings.feishu.enabled, false)
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  assert.equal(gateway.status().state, 'connected')
+  await gateway.unbind()
+  assert.equal(gateway.status().bound, null)
+  assert.equal(ledger.snapshot().settings.feishu.boundOpenId, null)
+  await gateway.reset()
+  assert.equal(gateway.status().state, 'unconfigured')
+  assert.equal(gateway.status().hasSecret, false)
+  assert.equal(ledger.snapshot().settings.feishu.appId, '')
+  assert.equal(await credentials.readRecord('steward/feishu'), undefined)
+})
+
+test('0.4.0 飞书：autoConnect 在 enabled 且有配置/凭据时自动重连，否则保持停止', async () => {
+  const first = makeGateway()
+  await first.gateway.configure({ appId: CRED, appSecret: 'secret' })
+  first.gateway.dispose()
+  const ledgerState = first.ledger
+  // 复用一个带状态的台账与凭据
+  const credentials = makeCredentialService()
+  await credentials.modifyRecord('steward/feishu', async () => ({ kind: 'grant', payload: { appSecret: 'secret' } }))
+  const ledger = createLedgerStub({ settings: { ...ledgerState.snapshot().settings } })
+  const fake = makeFakeSdk()
+  const gateway = createFeishuGateway({
+    getCtx: () => ({ get: (name) => (name === 'credentials' ? credentials : undefined) }),
+    ledger,
+    logger: { warn: () => {} },
+    handle: async () => ({ ok: true, value: {} }),
+    loadSdk: () => fake.sdk,
+  })
+  await gateway.autoConnect()
+  assert.equal(gateway.status().state, 'connected')
+  assert.equal(fake.created.ws.length, 1)
+  // enabled=false 时不自动连接
+  await ledger.mutate((state) => { state.settings.feishu.enabled = false })
+  const credentials2 = makeCredentialService()
+  const fake2 = makeFakeSdk()
+  const gateway2 = createFeishuGateway({
+    getCtx: () => ({ get: (name) => (name === 'credentials' ? credentials2 : undefined) }),
+    ledger,
+    logger: { warn: () => {} },
+    handle: async () => ({ ok: true, value: {} }),
+    loadSdk: () => fake2.sdk,
+  })
+  await gateway2.autoConnect()
+  assert.equal(fake2.created.ws.length, 0)
+  assert.equal(gateway2.status().state, 'stopped')
+})
+
+// ───────────── 0.4.4 提问主动推送与作答 ─────────────
+
+function makeAnswerGateway(answerResults = ['answered', 'answered']) {
+  const queue = [...answerResults]
+  const ops = []
+  const handle = async (op, body) => {
+    ops.push({ op, body })
+    if (op === 'snapshot') return { ok: true, value: SNAP }
+    if (op === 'detail') return { ok: true, value: DETAIL }
+    if (op === 'answer') {
+      const status = queue.length > 0 ? queue.shift() : 'answered'
+      if (status === 'answered') return { ok: true, value: { status: 'answered', message: '已提交答案。' } }
+      return { ok: true, value: { status, message: '这个提问还处于 open（模型仍在跑、尚未挂起），不能提交；等它变成 continued 再答。' } }
+    }
+    if (op === 'ask') return { ok: true, value: { accepted: true } }
+    if (op === 'watch.add' || op === 'watch.remove') return { ok: true, value: {} }
+    return { ok: false, error: { code: 'steward/unknown-op', message: 'unknown op ' + op } }
+  }
+  const base = makeGateway({ handle })
+  return { ...base, ops }
+}
+
+test('0.4.4 飞书：范围内会话出现提问时主动推送到绑定聊天（含选项按钮），不重复推送', async () => {
+  const { gateway, ledger, fake, ops } = makeAnswerGateway()
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(gateway, ledger)
+  const before = fake.created.sent.length
+  gateway._internal.syncQuestions('s-1')
+  await wait(60)
+  const pushed = fake.created.sent.slice(before).filter((item) => item.msg_type === 'interactive')
+  assert.ok(pushed.length >= 1, '应把提问推成互动卡片')
+  assert.equal(pushed[0].receive_id, 'oc_chat_1')
+  const text = pushed.map((item) => item.content).join('\n')
+  assert.ok(text.includes('待你回答'))
+  assert.ok(text.includes('选一个'))
+  assert.ok(text.includes('答 A'))
+  assert.ok(text.includes('答 B'))
+  assert.ok(text.includes('答 <会话>'))
+  assert.equal(text.includes('最近 0'), false)
+  // 按钮带 ans 值
+  const card = JSON.parse(pushed[0].content)
+  const action = card.elements.find((el) => el.tag === 'action')
+  assert.ok(action.actions.some((btn) => btn.value.a === 'ans' && btn.value.s === 's-1' && btn.value.c === 'call-1' && btn.value.q === 'q1'))
+  // 同一次同步或再次同步不会重复推同一提问
+  const countBefore = fake.created.sent.length
+  await gateway._internal.syncQuestions('s-1')
+  await wait(30)
+  assert.equal(fake.created.sent.length, countBefore, '同一提问不应重复推送')
+  // 范围外会话不推
+  const opsBefore = ops.length
+  await gateway._internal.syncQuestions('x-9')
+  await wait(30)
+  assert.equal(ops.slice(opsBefore).some((item) => item.op === 'detail' && item.body.sessionId === 'x-9'), false, '范围外会话不应读取详情')
+})
+
+test('0.4.4 飞书：未绑定聊天时提问不推送也不读详情', async () => {
+  const { gateway, fake, ops } = makeAnswerGateway()
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  const opsBefore = ops.length
+  await gateway._internal.syncQuestions('s-1')
+  await wait(30)
+  assert.equal(ops.slice(opsBefore).length, 0, '未绑定聊天时不做任何 op')
+  assert.equal(fake.created.sent.filter((item) => item.msg_type === 'interactive').length, 0)
+})
+
+test('0.4.4 飞书：tool/call 事件驱动提问推送；无范围限制的会话事件直接忽略', async () => {
+  const { gateway, ledger, fake } = makeAnswerGateway()
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(gateway, ledger)
+  const before = fake.created.sent.length
+  gateway.onSessionEvent({ id: 'x-9' }, { type: 'tool/call', data: { callId: 'call-x', name: 'ask_user_question', arguments: {} } })
+  await wait(180)
+  assert.equal(fake.created.sent.length, before, '范围外会话的提问事件不应推送')
+  gateway.onSessionEvent({ id: 's-1' }, { type: 'tool/call', data: { callId: 'call-1', name: 'ask_user_question', arguments: {} } })
+  await wait(200)
+  const pushed = fake.created.sent.slice(before).filter((item) => item.msg_type === 'interactive')
+  assert.ok(pushed.length >= 1, 'tool/call 应触发一次异步推送')
+})
+
+test('0.4.4 飞书：提问 open 时答案先暂存，后续同步发现可答后自动提交并回执', async () => {
+  const { gateway, ledger, fake, ops } = makeAnswerGateway(['not-ready', 'answered'])
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(gateway, ledger)
+  const handler = fake.created.dispatchers[0].handlers['card.action.trigger']
+  const before = fake.created.sent.length
+  await handler({
+    operator: { open_id: 'ou_owner' },
+    action: { value: { a: 'ans', s: 's-1', c: 'call-1', q: 'q1', v: ['A'] } },
+    context: { open_chat_id: 'oc_chat_1' },
+  })
+  await wait(60)
+  const firstText = fake.created.sent.slice(before).map((item) => item.content).join('\n')
+  assert.ok(firstText.includes('答案已先记下'), 'not-ready 时应告知答案已暂存')
+  assert.equal(gateway._internal.pendingAnswers.size, 1)
+  // 提问挂起后（tool/call 被跟踪、随后 tool/result）自动重提交
+  const answersBefore = ops.filter((item) => item.op === 'answer').length
+  gateway.onSessionEvent({ id: 's-1' }, { type: 'tool/call', data: { callId: 'call-1', name: 'ask_user_question', arguments: {} } })
+  gateway.onSessionEvent({ id: 's-1' }, { type: 'tool/result', data: { message: { toolCallId: 'call-1', content: [] } } })
+  await wait(250)
+  assert.equal(ops.filter((item) => item.op === 'answer').length, answersBefore + 1, 'tool/result 后应重试提交')
+  assert.equal(gateway._internal.pendingAnswers.size, 0, '提交成功后清掉暂存')
+  assert.ok(fake.created.sent.map((item) => item.content).join('\n').includes('回答结果：answered'))
+})
+
+test('0.4.4 飞书：暂存答案在后续同步里自动提交并回执；stale 后清理不再重试', async () => {
+  const { gateway, ledger, fake, ops } = makeAnswerGateway(['not-ready', 'answered', 'stale'])
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(gateway, ledger)
+  const handler = fake.created.dispatchers[0].handlers['card.action.trigger']
+  const before = fake.created.sent.length
+  await handler({
+    operator: { open_id: 'ou_owner' },
+    action: { value: { a: 'ans', s: 's-1', c: 'call-1', q: 'q1', v: ['A'] } },
+    context: { open_chat_id: 'oc_chat_1' },
+  })
+  await wait(60)
+  assert.ok(fake.created.sent.slice(before).map((item) => item.content).join('\n').includes('答案已先记下'))
+  assert.equal(gateway._internal.pendingAnswers.size, 1)
+  const answersBefore = ops.filter((item) => item.op === 'answer').length
+  await gateway._internal.syncQuestions('s-1')
+  await wait(30)
+  assert.equal(ops.filter((item) => item.op === 'answer').length, answersBefore + 1, '暂存答案应自动重提交一次')
+  assert.equal(gateway._internal.pendingAnswers.size, 0, '提交成功后清掉暂存')
+  const afterText = fake.created.sent.slice(before).map((item) => item.content).join('\n')
+  assert.ok(afterText.includes('回答结果：answered'))
+})
+
+test('0.4.4 飞书：文本「答 <会话> <callId> <答案>」走暂存路径，open 时先记下', async () => {
+  const { gateway, ledger, fake } = makeAnswerGateway(['not-ready'])
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(gateway, ledger)
+  const before = fake.created.sent.length
+  await run(fake, gateway, '答 1 call-1 A')
+  const text = fake.created.sent.slice(before).map((item) => item.content).join('\n')
+  assert.ok(text.includes('答案已先记下'))
+  assert.equal(gateway._internal.pendingAnswers.size, 1)
+})
+
+async function seedBinding(gateway, ledger) {
+  await ledger.mutate((state) => {
+    state.settings.feishu.boundOpenId = 'ou_owner'
+    state.settings.feishu.boundChatId = 'oc_chat_1'
+    state.settings.feishu.boundAt = new Date().toISOString()
+  })
+  return ledger.snapshot().settings.feishu
+}
+
+function wait(ms) { return new Promise((resolve) => setTimeout(resolve, ms)) }
+
+async function run(fake, gateway, text) {
+  await gateway._internal.handleInbound({
+    sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+    message: { chat_id: 'oc_chat_1', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text }), message_id: 'm' + Math.random() },
+  })
+  await wait(40)
+}

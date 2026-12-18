@@ -1,0 +1,2049 @@
+// dsh-steward / lib/feishu.js
+// 飞书分享通道：把总管家面板渲染成飞书互动卡片，推送给绑定的飞书用户；
+// 反过来通过飞书长连接（WSClient）接收消息和卡片按钮回调，用同一套面板 op 执行操控。
+//
+// 权限边界（一等需求）：只有绑定过的飞书用户（open_id 白名单）可以读取面板内容或触发操作；
+// 消息事件与卡片回调两条入口都要校验。绑定流程是：面板生成一次性绑定码 → 用户在飞书私聊里
+// 发送「绑定 <码>」→ 记为绑定用户。
+//
+// 依赖策略与 qr.js 一致：@larksuiteoapi/node-sdk 不是本插件的 package 依赖，
+// 运行时用 createRequire 从 DSH profile 根目录解析；找不到就给出可诊断的状态，不崩插件。
+// App Secret 只进宿主的 credentials 记录（scope=steward，id=feishu）；credentials 不可用时
+// 才降级到 0600 权限的本地文件。任何状态 / 快照 / 卡片 / 日志都不会带出 Secret。
+
+import { createRequire } from 'node:module'
+import fs from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { randomBytes } from 'node:crypto'
+import { stateDir } from './ledger.js'
+import { qrSvg } from './qr.js'
+
+export const DEFAULT_FEISHU_SETTINGS = {
+  appId: '',
+  // 'feishu' = 中国版飞书（open.feishu.cn）；'lark' = 国际版 Lark（open.larksuite.com）
+  domain: 'feishu',
+  // 保存配置后是否在插件加载时自动连上长连接
+  enabled: false,
+  boundOpenId: null,
+  boundChatId: null,
+  boundName: null,
+  boundAt: null,
+}
+
+const CREDENTIAL_KEY = 'steward/feishu'
+const BIND_CODE_TTL_MS = 10 * 60 * 1000
+const APP_ID_RE = /^cli_[0-9a-fA-F]{16}$/
+const MAX_CARD_BYTES = 24000
+const MAX_CARD_CHARS = 6000
+const MAX_CARDS = 6
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024
+const SDK_PACKAGE = '@larksuiteoapi/node-sdk'
+const QUESTION_PUSH_TTL_MS = 30 * 60 * 1000
+const PENDING_ANSWER_TTL_MS = 30 * 60 * 1000
+const QUESTION_CHECK_DELAY_MS = 100
+const NO_ABORT_SIGNAL = new AbortController().signal
+
+function dshHome() {
+  const fromEnv = process.env.DSH_HOME
+  if (fromEnv && fromEnv.trim() !== '') return fromEnv
+  return path.join(os.homedir(), '.dsh')
+}
+
+let sdkCache = null
+let sdkTried = false
+
+/** 从 DSH profile 根目录解析 Lark SDK；解析不到返回 null。 */
+export function loadLarkSdk(logger) {
+  if (sdkTried) return sdkCache
+  sdkTried = true
+  const anchors = [
+    path.join(dshHome(), 'profiles', 'desktop', 'package.json'),
+    path.join(dshHome(), 'package.json'),
+    process.env.DSH_FEISHU_SDK_ANCHOR || '',
+    path.join(process.cwd(), 'package.json'),
+  ]
+  for (const anchor of anchors) {
+    if (!anchor) continue
+    try {
+      sdkCache = createRequire(anchor)(SDK_PACKAGE)
+      return sdkCache
+    } catch {
+      /* 换下一个锚点 */
+    }
+  }
+  try {
+    sdkCache = createRequire(import.meta.url)(SDK_PACKAGE)
+    return sdkCache
+  } catch {
+    logger?.warn?.(`[dsh-steward] 找不到 ${SDK_PACKAGE}，飞书分享不可用（请在 profile 里安装它，或改用手机网页分享）`)
+    sdkCache = null
+    return null
+  }
+}
+
+export function resetSdkCacheForTests() {
+  sdkCache = null
+  sdkTried = false
+}
+
+/** 不转发任何可能含敏感信息的 SDK 日志，只留一条脱敏后的摘要。 */
+function createQuietLogger(sink) {
+  const emit = (level) => (args) => {
+    try {
+      const text = (Array.isArray(args) ? args : [args]).map((item) => String(item)).join(' ')
+      const clean = text.replace(/app_secret["':=\s]+[A-Za-z0-9_-]+/gi, 'app_secret=***').slice(0, 300)
+      if (clean.trim() === '') return
+      sink?.(level, clean)
+    } catch {
+      /* 日志失败不影响主流程 */
+    }
+  }
+  return { error: emit('error'), warn: emit('warn'), info: emit('info'), debug: emit('debug') }
+}
+
+// ───────────── 凭据存储（Secret 不落台账、不出状态） ─────────────
+
+function secretFilePath() {
+  return path.join(stateDir(), 'feishu-secret.json')
+}
+
+function createSecretStore(getCtx, logger) {
+  function service() {
+    try {
+      return getCtx()?.get?.('credentials') ?? null
+    } catch {
+      return null
+    }
+  }
+  function readFileSecret() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(secretFilePath(), 'utf8'))
+      return typeof parsed?.appSecret === 'string' && parsed.appSecret !== '' ? parsed.appSecret : ''
+    } catch {
+      return ''
+    }
+  }
+  return {
+    async load() {
+      const svc = service()
+      if (svc && typeof svc.readRecord === 'function') {
+        try {
+          const record = await svc.readRecord(CREDENTIAL_KEY)
+          if (record && record.kind === 'grant' && record.payload && typeof record.payload.appSecret === 'string' && record.payload.appSecret !== '') {
+            return record.payload.appSecret
+          }
+          return ''
+        } catch (err) {
+          logger?.warn?.(`[dsh-steward] 读取飞书凭据记录失败，改用本地凭据文件：${cleanError(err)}`)
+        }
+      }
+      return readFileSecret()
+    },
+    async save(appSecret) {
+      const svc = service()
+      if (svc && typeof svc.modifyRecord === 'function') {
+        try {
+          await svc.modifyRecord(CREDENTIAL_KEY, async () => ({ kind: 'grant', payload: { appSecret } }))
+          return { via: 'credentials' }
+        } catch (err) {
+          logger?.warn?.(`[dsh-steward] 写入飞书凭据记录失败，改用本地凭据文件：${cleanError(err)}`)
+        }
+      }
+      try {
+        fs.mkdirSync(stateDir(), { recursive: true })
+        fs.writeFileSync(secretFilePath(), JSON.stringify({ appSecret }), { encoding: 'utf8', mode: 0o600 })
+        try { fs.chmodSync(secretFilePath(), 0o600) } catch { /* Windows 上 chmod 可能无效 */ }
+      } catch (err) {
+        throw new Error(`保存飞书凭据失败：${cleanError(err)}`)
+      }
+      return { via: 'file' }
+    },
+    async clear() {
+      const svc = service()
+      if (svc && typeof svc.deleteRecord === 'function') {
+        try { await svc.deleteRecord(CREDENTIAL_KEY) } catch { /* 删除失败不阻塞解绑 */ }
+      }
+      try { fs.rmSync(secretFilePath(), { force: true }) } catch { /* 忽略 */ }
+    },
+  }
+}
+
+// ───────────── 卡片构建（纯函数，可测试） ─────────────
+
+/** 把文本压到上限内，并标记截断。 */
+export function clipText(text, maxChars = MAX_CARD_CHARS) {
+  const value = String(text ?? '')
+  if (value.length <= maxChars) return { text: value, truncated: false }
+  return { text: value.slice(0, Math.max(0, maxChars - 1)) + '…', truncated: true }
+}
+
+/**
+ * 把若干 markdown 段落 + 按钮组拼成一张或多张飞书互动卡片（schema 1.0）。
+ * 飞书对卡片 JSON 有体量限制（实测约 30KB 会被拒），这里按 24KB 预算分卡；
+ * 单段过长先截断；所有按钮放在最后一张卡片上，最多 6 张卡片，超出部分截断并注明。
+ */
+export function buildCards({ title, subtitle, template, parts, buttons, maxBytes = MAX_CARD_BYTES, maxChars = MAX_CARD_CHARS, maxCards = MAX_CARDS } = {}) {
+  const normalized = []
+  for (const raw of Array.isArray(parts) ? parts : []) {
+    const value = String(raw ?? '').trim()
+    if (value === '') continue
+    // 先按段落内换行切块，保证任何单块都不会超过 maxChars
+    const lines = value.split('\n')
+    let buffer = ''
+    const flush = () => {
+      if (buffer.trim() !== '') normalized.push(buffer)
+      buffer = ''
+    }
+    for (const line of lines) {
+      if (line.length > maxChars) {
+        flush()
+        for (let i = 0; i < line.length; i += maxChars) normalized.push(line.slice(i, i + maxChars))
+        continue
+      }
+      if (buffer !== '' && buffer.length + 1 + line.length > maxChars) flush()
+      buffer = buffer === '' ? line : `${buffer}\n${line}`
+    }
+    flush()
+  }
+  const buttonList = (Array.isArray(buttons) ? buttons : []).filter((b) => b && typeof b.label === 'string' && b.label.trim() !== '')
+
+  const makeActionRows = (list) => {
+    const rows = []
+    for (let i = 0; i < list.length; i += 4) {
+      const chunk = list.slice(i, i + 4)
+      rows.push({
+        tag: 'action',
+        actions: chunk.map((button) => ({
+          tag: 'button',
+          text: { tag: 'plain_text', content: button.label.trim().slice(0, 30) },
+          type: button.style === 'primary' ? 'primary' : (button.style === 'danger' ? 'danger' : 'default'),
+          value: button.value && typeof button.value === 'object' ? button.value : {},
+        })),
+      })
+    }
+    return rows
+  }
+
+  const cards = []
+  let current = []
+  const bytesOf = (elements, header) => Buffer.byteLength(JSON.stringify({
+    config: { wide_screen_mode: true },
+    ...(header ? { header } : {}),
+    elements,
+  }), 'utf8')
+
+  const headerOf = (index, total) => ({
+    title: { tag: 'plain_text', content: `${title || '总管家面板'}${total > 1 ? `（${index + 1}/${total}）` : ''}`.slice(0, 80) },
+    template: template || 'blue',
+  })
+
+  const flush = () => {
+    if (current.length === 0) return
+    cards.push(current)
+    current = []
+  }
+
+  // 第一遍：按预算打包段落（先按单卡估算，标题多卡编号的额外字节忽略不计）
+  for (const part of normalized) {
+    const element = { tag: 'markdown', content: part }
+    const candidate = [...current, element]
+    if (current.length > 0 && bytesOf(candidate, headerOf(0, 1)) > maxBytes) {
+      flush()
+      current.push(element)
+    } else {
+      current.push(element)
+    }
+  }
+  flush()
+
+  if (cards.length === 0) cards.push([])
+  // 超过上限：砍掉后续段落，在最后一张卡片上注明
+  let truncated = false
+  if (cards.length > maxCards) {
+    truncated = true
+    cards.length = maxCards
+    cards[maxCards - 1] = [...cards[maxCards - 1], { tag: 'markdown', content: '…（内容过长，后续部分已省略）' }]
+  }
+  // 插入副标题
+  if (subtitle && cards.length > 0) {
+    cards[0] = [{ tag: 'markdown', content: String(subtitle).slice(0, 400) }, ...cards[0]]
+  }
+  // 按钮只挂在最后一张卡片；按钮组也做体量检查，放不下就不挂按钮（正文优先）
+  const last = cards[cards.length - 1]
+  const withButtons = buttonList.length > 0 ? [...last, ...makeActionRows(buttonList)] : last
+  if (buttonList.length > 0 && bytesOf(withButtons, headerOf(cards.length - 1, cards.length)) <= maxBytes) {
+    cards[cards.length - 1] = withButtons
+  } else if (buttonList.length > 0) {
+    const half = buttonList.slice(0, Math.min(4, buttonList.length))
+    const rows = makeActionRows(half)
+    if (bytesOf([...last, ...rows], headerOf(cards.length - 1, cards.length)) <= maxBytes) {
+      cards[cards.length - 1] = [...last, ...rows]
+    }
+  }
+
+  const total = cards.length
+  return cards.map((elements, index) => ({
+    config: { wide_screen_mode: true },
+    header: headerOf(index, total),
+    elements,
+    ...(index === total - 1 && truncated ? { _truncated: true } : {}),
+  }))
+}
+
+/** 从卡片里抽出纯文本（卡片被拒时的纯文本回退用）。 */
+export function cardsPlainText(cards) {
+  const lines = []
+  for (const card of Array.isArray(cards) ? cards : []) {
+    const title = card?.header?.title?.content
+    if (title) lines.push(`【${title}】`)
+    for (const element of Array.isArray(card?.elements) ? card.elements : []) {
+      if (element?.tag === 'markdown' && typeof element.content === 'string') lines.push(element.content)
+    }
+  }
+  return lines.join('\n\n')
+}
+
+// ───────────── 网关 ─────────────
+
+function cleanError(err) {
+  const code = err?.code ? `${err.code} ` : ''
+  const message = err?.message ?? String(err ?? '')
+  return `${code}${message}`.replace(/app_secret["':=\s]+[A-Za-z0-9_-]+/gi, 'app_secret=***').slice(0, 300)
+}
+
+function randomBindCode() {
+  return randomBytes(4).toString('hex').toUpperCase()
+}
+
+// ───────────── 扫码创建机器人（飞书设备注册，参考 @michengai/dsh-im-connect） ─────────────
+
+const QR_ACCOUNTS_FEISHU = 'https://accounts.feishu.cn'
+const QR_ACCOUNTS_LARK = 'https://accounts.larksuite.com'
+
+export function accountsBase(domain) {
+  return domain === 'lark' ? QR_ACCOUNTS_LARK : QR_ACCOUNTS_FEISHU
+}
+
+function asRecord(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+}
+
+function cleanString(value) {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+}
+
+/** 解析设备注册 begin 响应；缺字段或带 error 时抛错。 */
+export function parseFeishuQrBegin(body, now = Date.now()) {
+  const record = asRecord(body)
+  const err = cleanString(record.error)
+  if (err) throw new Error(`飞书扫码服务返回错误：${err}`)
+  const deviceCode = cleanString(record.device_code)
+  const qrUrl = cleanString(record.verification_uri_complete)
+  if (!deviceCode || !qrUrl) throw new Error('飞书扫码服务没有返回完整的二维码')
+  const expiresIn = Number(record.expire_in ?? record.expires_in)
+  const interval = Number(record.interval)
+  return {
+    deviceCode,
+    qrUrl,
+    expiresAt: now + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 300) * 1000,
+    pollIntervalMs: (Number.isFinite(interval) && interval > 0 ? interval : 5) * 1000,
+  }
+}
+
+/** 解析 poll 响应：waiting / success / expired / failed，带凭据与可选平台切换。 */
+export function parseFeishuQrPoll(body, currentBase = QR_ACCOUNTS_FEISHU) {
+  const record = asRecord(body)
+  const userInfo = asRecord(record.user_info)
+  const brand = cleanString(userInfo.tenant_brand)
+  let baseUrl = currentBase
+  if (brand && brand.toLowerCase() === 'lark' && currentBase !== QR_ACCOUNTS_LARK) baseUrl = QR_ACCOUNTS_LARK
+  const appId = cleanString(record.client_id)
+  const appSecret = cleanString(record.client_secret)
+  if (appId && appSecret) {
+    const ownerOpenId = cleanString(userInfo.open_id) || ''
+    return { status: 'success', credentials: { appId, appSecret, ownerOpenId }, baseUrl }
+  }
+  const err = cleanString(record.error)
+  if (err === 'authorization_pending') return { status: 'waiting', baseUrl }
+  if (err === 'slow_down') return { status: 'waiting', baseUrl, pollIntervalMs: 10_000 }
+  if (err === 'access_denied') return { status: 'failed', error: '扫码者拒绝了授权', baseUrl }
+  if (err === 'expired_token') return { status: 'expired', error: '二维码已过期，请重新生成', baseUrl }
+  if (err) return { status: 'failed', error: `飞书扫码服务返回错误：${err}`, baseUrl }
+  return { status: 'waiting', baseUrl }
+}
+
+function normalizeText(text) {
+  return String(text ?? '')
+    .replace(/@_user_\d+/g, ' ')
+    .replace(/@_all/g, ' ')
+    .replace(/\u00a0/g, ' ')
+    .trim()
+}
+
+/** 从飞书消息事件里取出文本（只支持 text / post；其它类型返回空串）。 */
+export function extractMessageText(message) {
+  if (!message || typeof message !== 'object') return ''
+  const type = String(message.message_type ?? '')
+  let parsed = message.content
+  if (typeof parsed === 'string') {
+    try { parsed = JSON.parse(parsed) } catch { parsed = null }
+  }
+  if (type === 'text') {
+    if (parsed && typeof parsed === 'object' && typeof parsed.text === 'string') return normalizeText(parsed.text)
+    return typeof message.content === 'string' ? normalizeText(message.content) : ''
+  }
+  if (type === 'post' && parsed && typeof parsed === 'object') {
+    const blocks = parsed.content ? parsed : (parsed.zh_cn ?? parsed.en_us ?? Object.values(parsed)[0])
+    if (!blocks || typeof blocks !== 'object') return ''
+    const out = []
+    if (typeof blocks.title === 'string' && blocks.title.trim() !== '') out.push(blocks.title.trim())
+    for (const row of Array.isArray(blocks.content) ? blocks.content : []) {
+      const parts = []
+      for (const item of Array.isArray(row) ? row : []) {
+        if (item?.tag === 'at') continue
+        if (typeof item?.text === 'string') parts.push(item.text)
+      }
+      if (parts.length > 0) out.push(parts.join('').trim())
+    }
+    return normalizeText(out.join('\n'))
+  }
+  return ''
+}
+
+const STATUS_LABEL = {
+  working: '在跑',
+  'needs-you': '等你拍板',
+  queued: '排队中',
+  idle: '空闲',
+  cold: '已休眠',
+}
+
+const FEISHU_HELP = [
+  '可用指令（只响应绑定的飞书用户）：',
+  '· 直接发自然语言 — 自动转给总管家对话（总管家正忙时会提示已排队）',
+  '· 插队 <内容> — 打断总管家当前回合，立刻发送这条内容',
+  '· 面板 / 刷新 — 推送完整面板（提纲、汇总、常用会话、待你拍板）',
+  '· 列表 — 常用会话清单',
+  '· 看 <会话> — 查看某个会话的对话与待答问题；「看 <会话> 详细」带工具调用',
+  '· 汇总 — 最近一次汇总；「生成汇总」重新让模型生成',
+  '· 提纲 — 总管家提纲',
+  '· 总览图 — 生成并发送总览图',
+  '· 问 <会话> <内容> — 给该会话发消息',
+  '· 答 <会话> <callId> <答案> — 回答问题（多个问题用 | 分隔）',
+  '· 按 <会话> <callId> [动作名] — 执行行动卡（动作名省略时用卡片自带动作）',
+  '· 模型 <会话> [provider/model | provider model] — 查看或切换模型',
+  '· 添加 <sessionId> / 移除 <会话> — 加入或移出常用名单',
+  '',
+  '<会话> 可以写列表里的序号、名称或会话 id。',
+].join('\n')
+
+/** 解析文本指令（纯函数）。 */
+export function parseCommand(rawText) {
+  const text = normalizeText(rawText)
+  if (text === '') return { cmd: 'none', args: [] }
+  const firstMatch = text.match(/^(\S+)(?:\s+([\s\S]*))?$/)
+  const head = firstMatch ? firstMatch[1] : text
+  const restText = firstMatch && firstMatch[2] ? firstMatch[2].trim() : ''
+  const splitRest = (count) => {
+    const tokens = restText.split(/\s+/).filter((item) => item !== '')
+    if (count === Infinity) return tokens
+    const headTokens = tokens.slice(0, count)
+    const tail = tokens.length > count ? tokens.slice(count).join(' ') : ''
+    return [...headTokens, ...(tail === '' ? [] : [tail])]
+  }
+  const lower = head.toLowerCase()
+  if (['帮助', 'help', '?', '？', '菜单'].includes(lower)) return { cmd: 'help', args: [] }
+  if (['面板', '刷新', 'panel', 'refresh'].includes(lower)) return { cmd: 'panel', args: [] }
+  if (['列表', 'list'].includes(lower)) return { cmd: 'list', args: [] }
+  if (['汇总', 'summary'].includes(lower)) return { cmd: 'summary', args: [] }
+  if (['生成汇总', '重新汇总', 'summary.generate'].includes(lower)) return { cmd: 'summary.generate', args: [] }
+  if (['提纲', 'outline'].includes(lower)) return { cmd: 'outline', args: [] }
+  if (['总览图', 'overview'].includes(lower)) return { cmd: 'overview', args: [] }
+  if (['看', '查看', 'view'].includes(lower)) {
+    const args = splitRest(1)
+    const full = args.length > 1 && ['详细', 'full', '详细模式'].includes(args[1].toLowerCase())
+    return { cmd: 'view', args: [args[0] ?? ''], full }
+  }
+  if (['详细', 'full'].includes(lower)) return { cmd: 'view', args: [restText], full: true }
+  if (['问', 'ask'].includes(lower)) return { cmd: 'ask', args: splitRest(1) }
+  if (['插队', 'steer'].includes(lower)) return { cmd: 'steer', args: [restText] }
+  if (['答', 'answer'].includes(lower)) {
+    const args = splitRest(2)
+    return { cmd: 'answer', args }
+  }
+  if (['按', 'decide'].includes(lower)) return { cmd: 'decide', args: splitRest(2) }
+  if (['模型', 'model'].includes(lower)) return { cmd: 'model', args: splitRest(2) }
+  if (['添加', 'add'].includes(lower)) return { cmd: 'watch.add', args: splitRest(1) }
+  if (['移除', 'remove', '删除', 'unwatch'].includes(lower)) return { cmd: 'watch.remove', args: splitRest(1) }
+  if (['绑定', 'bind'].includes(lower)) return { cmd: 'bind', args: splitRest(1) }
+  // 不是指令词开头的内容按自然语言处理：由总管家对话接手，不再回「不认识的指令」。
+  return { cmd: 'chat', args: [text] }
+}
+
+/** 用序号 / 会话 id / 名称解析常用会话。 */
+export function resolveSessionArg(rows, arg) {
+  const top = Array.isArray(rows) ? rows.filter((row) => row && typeof row.sessionId === 'string') : []
+  // 序号只对顶层常用会话（与列表卡片/面板序号一致）；子会话按 id / 名称查找
+  const list = top
+  const raw = String(arg ?? '').trim()
+  if (raw === '') return null
+  if (/^\d+$/.test(raw)) {
+    const index = Number(raw) - 1
+    return index >= 0 && index < list.length ? list[index] : null
+  }
+  const lower = raw.toLowerCase()
+  const exact = list.find((row) => row.sessionId.toLowerCase() === lower)
+  if (exact) return exact
+  const byName = list.find((row) => [row.display, row.alias, row.title].some((name) => typeof name === 'string' && name.trim().toLowerCase() === lower))
+  if (byName) return byName
+  const partial = list.filter((row) => [row.display, row.alias, row.title, row.sessionId].some((name) => typeof name === 'string' && name.toLowerCase().includes(lower)))
+  if (partial.length === 1) return partial[0]
+  if (partial.length > 1) return partial[0]
+  // 子会话兜底：按 id / 名称精确或唯一包含
+  const children = []
+  for (const row of top) for (const child of Array.isArray(row.children) ? row.children : []) if (child?.sessionId) children.push({ ...child, display: child.display || child.label || child.sessionId })
+  const childExact = children.find((child) => child.sessionId.toLowerCase() === lower
+    || [child.display, child.label, child.title].some((name) => typeof name === 'string' && name.trim().toLowerCase() === lower))
+  if (childExact) return childExact
+  const childPartial = children.filter((child) => [child.display, child.label, child.title, child.sessionId].some((name) => typeof name === 'string' && name.toLowerCase().includes(lower)))
+  if (childPartial.length === 1) return childPartial[0]
+  return null
+}
+
+/** 把（带子会话的）常用会话行展开成一维列表，便于在飞书里直接看/问子会话。 */
+export function flattenRows(rows) {
+  const out = []
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || typeof row !== 'object' || typeof row.sessionId !== 'string') continue
+    out.push(row)
+    for (const child of Array.isArray(row.children) ? row.children : []) {
+      if (child && typeof child === 'object' && typeof child.sessionId === 'string') out.push({ ...child, display: child.display || child.label || child.sessionId })
+    }
+  }
+  return out
+}
+
+/** 按指令构建回答；找不到提问时返回 null（由调用方报错）。 */
+export function buildAnswersFromText(attention, callId, answerText) {
+  const list = Array.isArray(attention) ? attention : []
+  const hit = list.find((item) => item && item.kind === 'question' && item.callId === callId)
+  if (!hit) return null
+  const questions = Array.isArray(hit.questions) ? hit.questions.filter((q) => q && typeof q.id === 'string') : []
+  if (questions.length === 0) return null
+  const raw = String(answerText ?? '').trim()
+  if (raw === '') return null
+  const pieces = questions.length > 1 ? raw.split('|').map((item) => item.trim()) : [raw]
+  const answers = questions.map((question, index) => {
+    const pieceRaw = pieces.length === questions.length ? pieces[index] : (questions.length === 1 ? raw : (pieces[index] ?? ''))
+    const piece = String(pieceRaw ?? '').trim()
+    const options = Array.isArray(question.options) ? question.options.map((o) => String(o?.label ?? '')) : []
+    if (piece === '') return { id: question.id, selected: [], custom: '' }
+    // 纯数字：按选项序号选
+    if (/^\d+$/.test(piece) && options.length > 0) {
+      const picked = piece.split(',').map((part) => Number(part) - 1).filter((n) => n >= 0 && n < options.length)
+      if (picked.length > 0 && !question.multiSelect && picked.length === 1) {
+        return { id: question.id, selected: [options[picked[0]]] }
+      }
+      if (picked.length > 0) return { id: question.id, selected: picked.map((n) => options[n]) }
+    }
+    // 精确命中选项标签：算作选中
+    if (options.includes(piece)) return { id: question.id, selected: [piece] }
+    return { id: question.id, selected: [], custom: piece }
+  })
+  return answers
+}
+
+function formatTime(value) {
+  if (!value) return ''
+  const date = typeof value === 'number' ? new Date(value) : new Date(String(value))
+  if (Number.isNaN(date.getTime())) return ''
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${date.getMonth() + 1}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function pendingText(row) {
+  const parts = []
+  const q = typeof row?.pendingQuestions === 'number' ? row.pendingQuestions : 0
+  const c = typeof row?.pendingCards === 'number' ? row.pendingCards : 0
+  const queue = typeof row?.queueCount === 'number' ? row.queueCount : 0
+  if (q > 0) parts.push(`提问 ${q}`)
+  if (c > 0) parts.push(`行动卡 ${c}`)
+  if (queue > 0) parts.push(`队列 ${queue}`)
+  return parts.join(' · ')
+}
+
+function modelLabelOf(row) {
+  if (!row || !row.model) return ''
+  if (row.model.label) return String(row.model.label)
+  return [row.model.provider, row.model.model].filter(Boolean).join('/')
+}
+
+function rowLine(row, index) {
+  const name = row.display || row.alias || row.title || row.sessionId
+  const status = STATUS_LABEL[row.status] ?? row.status ?? ''
+  const extras = []
+  const model = modelLabelOf(row)
+  if (model) extras.push(`模型 ${model}`)
+  const pend = pendingText(row)
+  if (pend) extras.push(pend)
+  if (row.outlineFirstLine) extras.push(`提纲 ${row.outlineFirstLine}`)
+  const lines = [`${index}. **${name}**${status ? ` · ${status}` : ''}${extras.length > 0 ? ` · ${extras.join(' · ')}` : ''}`]
+  for (const child of Array.isArray(row.children) ? row.children : []) {
+    const childName = child.display || child.label || child.sessionId
+    const childParts = []
+    childParts.push(STATUS_LABEL[child.status] ?? child.status ?? '')
+    const childModel = modelLabelOf(child)
+    if (childModel) childParts.push(childModel)
+    const childPend = pendingText(child)
+    if (childPend) childParts.push(childPend)
+    lines.push(`   - 子会话：${childName}${childParts.filter(Boolean).length > 0 ? ` · ${childParts.filter(Boolean).join(' · ')}` : ''}`)
+  }
+  return lines.join('\n')
+}
+
+function summaryBlock(summary) {
+  if (!summary || typeof summary !== 'object') return ''
+  const rows = Array.isArray(summary.rows) ? summary.rows : []
+  if (rows.length === 0) return ''
+  const lines = ['**常用会话汇总**' + (summary.generatedAt ? `（${formatTime(summary.generatedAt)}${summary.generatedBy === 'auto' ? ' · 自动' : summary.generatedBy === 'manual' ? ' · 手动' : ''}）` : '')]
+  for (const row of rows) {
+    const name = row.display || row.sessionId
+    lines.push(`**${name}**`)
+    lines.push(`· 大致情况：${row.situation || '无'}`)
+    lines.push(`· 待拍板：${row.decisions || '无'}`)
+    lines.push(`· 待验收：${row.acceptance || '无'}`)
+    lines.push('')
+  }
+  return lines.join('\n').trim()
+}
+
+function outlineBlock(outline) {
+  const text = String(outline ?? '').trim()
+  if (text === '') return ''
+  return `**总管家提纲**\n${text}`
+}
+
+function questionBodyLines(hit) {
+  const lines = []
+  if (hit?.text) lines.push(String(hit.text))
+  for (const q of Array.isArray(hit?.questions) ? hit.questions : []) {
+    const opts = Array.isArray(q.options) ? q.options.map((o, i) => `${i + 1}. ${o.label}${o.description ? `（${o.description}）` : ''}`) : []
+    lines.push(`· ${q.question}`)
+    if (opts.length > 0) lines.push(opts.join('\n'))
+    if (q.multiSelect) lines.push('（可多选：序号用逗号分隔，或直接回复文字）')
+  }
+  return lines
+}
+
+/** 待答提问段落（详情卡片与主动推送共用）。 */
+export function renderQuestionParts({ hit, sessionId, sessionName } = {}) {
+  if (!hit || hit.kind !== 'question') return []
+  const lines = [`**待你回答** · ${hit.callId}`]
+  if (sessionId) {
+    const label = sessionName && sessionName !== sessionId ? `${sessionName}（${sessionId}）` : String(sessionId)
+    lines.push(`会话：${label}`)
+  }
+  lines.push(...questionBodyLines(hit))
+  if (hit.state === 'open') lines.push('模型还在跑、提问尚未挂起：现在点选/回复会先记下，等挂起后自动提交。')
+  lines.push(`回复：答 <会话> ${hit.callId} <答案>`)
+  return lines
+}
+
+/** 主动推送提问时的按钮：只要该提问的选项按钮；没有选项时只留查看/刷新。 */
+export function buildQuestionButtons(sessionId, hit) {
+  const buttons = []
+  for (const q of Array.isArray(hit?.questions) ? hit.questions : []) {
+    for (const option of Array.isArray(q.options) ? q.options : []) {
+      const label = String(option?.label ?? '')
+      if (label.trim() === '') continue
+      if (buttons.length >= 16) break
+      buttons.push({
+        label: `答 ${label}`,
+        style: 'primary',
+        value: { a: 'ans', s: sessionId, c: hit.callId, q: q.id, v: [label] },
+      })
+    }
+    if (buttons.length >= 16) break
+  }
+  buttons.push({ label: '看本会话', value: { a: 'view', s: sessionId } })
+  buttons.push({ label: '刷新面板', value: { a: 'panel' } })
+  return buttons
+}
+
+/** 待答提问主动推送卡片。 */
+export function buildQuestionCards({ sessionId, sessionName, hit }) {
+  const parts = [renderQuestionParts({ hit, sessionId, sessionName }).join('\n')]
+  return buildCards({
+    title: `提问：${sessionName || sessionId}`.slice(0, 60),
+    template: 'orange',
+    parts,
+    buttons: buildQuestionButtons(sessionId, hit),
+  })
+}
+
+/** 会话详情卡片：渲染成 markdown 段落 + 按钮。 */
+export function renderDetailParts(detail, { name, outline } = {}) {
+  const parts = []
+  const transcript = Array.isArray(detail?.transcript) ? detail.transcript : []
+  const heading = `**${name || detail?.sessionId || '会话'}** · 最近 ${transcript.length} / ${detail?.totalTurns ?? transcript.length} 轮`
+  parts.push(heading)
+  if (outline) parts.push(`**提纲**\n${String(outline.outline ?? outline).trim()}`)
+  for (const turn of transcript) {
+    const lines = []
+    for (const block of Array.isArray(turn?.blocks) ? turn.blocks : []) {
+      const text = String(block?.text ?? '').trim()
+      if (text === '') continue
+      const kind = String(block?.kind ?? '')
+      if (kind === 'user') lines.push(`用户：${text}`)
+      else if (kind === 'assistant') lines.push(`助手：${text}`)
+      else if (kind === 'auto-notify') lines.push(`[自动通知] ${text}`)
+      else if (kind === 'note') lines.push(`（${text}）`)
+      else if (kind === 'tool') lines.push(`工具：${text}`)
+      else if (kind === 'result') lines.push(text)
+      else if (kind === 'system-injection') lines.push(`[系统注入] ${text.slice(0, 600)}`)
+    }
+    if (lines.length > 0) parts.push(`**第 ${turn.turn ?? '?'} 轮**\n${lines.join('\n')}`)
+  }
+  const attention = Array.isArray(detail?.attention) ? detail.attention : []
+  for (const hit of attention) {
+    if (hit?.kind === 'question') {
+      parts.push(renderQuestionParts({ hit }).join('\n'))
+    } else if (hit?.kind === 'action-card') {
+      parts.push(`**行动卡** · ${hit.callId}\n${hit.text || hit.title || ''}\n动作：${hit.action || '（无）'}\n回复：按 <会话> ${hit.callId}${hit.action ? ` ${hit.action}` : ''}`)
+    } else if (hit?.text) {
+      parts.push(`**需要留意**\n${hit.text}`)
+    }
+  }
+  return parts
+}
+
+/** 详情卡片按钮：待答选项 + 行动卡执行 + 刷新/看分组。 */
+export function buildDetailButtons({ sessionId, attention }) {
+  const buttons = []
+  const answer = [
+    { label: '看列表', value: { a: 'list' } },
+    { label: '刷新面板', value: { a: 'panel' } },
+    { label: '刷新本会话', value: { a: 'view', s: sessionId } },
+  ]
+  for (const hit of Array.isArray(attention) ? attention : []) {
+    if (hit?.kind === 'question' && buttons.length < 18) {
+      for (const q of Array.isArray(hit.questions) ? hit.questions : []) {
+        for (const option of Array.isArray(q.options) ? q.options : []) {
+          const label = String(option?.label ?? '')
+          if (label.trim() === '') continue
+          buttons.push({
+            label: `答 ${label}`,
+            style: 'primary',
+            value: { a: 'ans', s: sessionId, c: hit.callId, q: q.id, v: [label] },
+          })
+          if (buttons.length >= 18) break
+        }
+        if (buttons.length >= 18) break
+      }
+    } else if (hit?.kind === 'action-card' && buttons.length < 18) {
+      buttons.push({
+        label: `按 ${hit.action || '执行'}`,
+        style: 'danger',
+        value: { a: 'decide', s: sessionId, c: hit.callId, v: String(hit.action || '') },
+      })
+    }
+  }
+  return [...buttons.slice(0, 18), ...answer]
+}
+
+/** 面板卡片按钮 */
+export function buildPanelButtons(sessionIds, stewardId) {
+  const buttons = [
+    { label: '刷新', style: 'primary', value: { a: 'panel' } },
+    { label: '常用列表', value: { a: 'list' } },
+    { label: '汇总', value: { a: 'summary' } },
+  ]
+  if (stewardId) buttons.push({ label: '看总管家', value: { a: 'view', s: stewardId } })
+  for (const id of (Array.isArray(sessionIds) ? sessionIds : []).slice(0, 6)) {
+    buttons.push({ label: `看 ${id.slice(0, 12)}`, value: { a: 'view', s: String(id) } })
+  }
+  return buttons
+}
+
+export function createFeishuGateway(deps) {
+  if (typeof deps?.ledger?.snapshot !== 'function') throw new Error('createFeishuGateway: 需要 ledger')
+  const { getCtx, ledger, logger } = deps
+  const handleOp = typeof deps.handle === 'function' ? deps.handle : null
+  const secrets = createSecretStore(getCtx, logger)
+  const loadSdk = typeof deps.loadSdk === 'function' ? deps.loadSdk : () => loadLarkSdk(logger)
+  // 扫码注册走 HTTP 表单（不走 SDK），测试可注入假 fetch 与关闭自动轮询
+  const fetchImpl = typeof deps.fetch === 'function' ? deps.fetch : (...args) => fetch(...args)
+  const qrAutoPoll = deps.qrAutoPoll !== false
+
+  let runtime = null // { ws, client, bot, generation, appId, ready, connecting }
+  let generation = 0
+  let bindCode = null
+  let lastError = null
+  let hasSecret = false
+  let disposed = false
+  let serial = Promise.resolve()
+  let qr = null // 设备注册扫码会话（同时只保留一个）
+  let qrTimer = null
+  let qrGeneration = 0
+  // 飞书自然语言转给总管家后，按 requestId 认领对应轮的助手回复，再发回飞书聊天
+  const replyRelays = new Map() // requestId -> { chatId, at, active, assistant }
+  let relayStewardId = null // 最近一次转发时快照里的总管家会话 id
+  const RELAY_TTL_MS = 10 * 60 * 1000
+  // 0.4.4：挂起提问主动推送与「先记下、挂起后自动提交」的暂存答案。
+  const pushedQuestions = new Map() // `${sessionId}:${callId}` -> 推送时间
+  const pendingAnswers = new Map() // `${sessionId}:${callId}` -> { sessionId, callId, answers, chatId, at }
+  const questionCalls = new Map() // `${sessionId}:${callId}` -> 发现时间（ask_user_question 的 tool/call）
+  const questionTimers = new Map() // sessionId -> timer
+  let questionSyncing = null
+  let questionResync = false
+
+  const enqueue = (fn) => {
+    const run = serial.then(fn, fn)
+    serial = run.then(() => {}, () => {})
+    return run
+  }
+
+  function settingsOf() {
+    const state = ledger.snapshot()
+    const raw = state?.settings?.feishu && typeof state.settings.feishu === 'object' ? state.settings.feishu : {}
+    return { ...DEFAULT_FEISHU_SETTINGS, ...raw }
+  }
+
+  async function writeSettings(patch) {
+    await ledger.mutate((state) => {
+      if (!state.settings || typeof state.settings !== 'object') state.settings = {}
+      state.settings.feishu = { ...DEFAULT_FEISHU_SETTINGS, ...(state.settings.feishu && typeof state.settings.feishu === 'object' ? state.settings.feishu : {}), ...patch }
+    })
+  }
+
+  function activeBindCode() {
+    if (!bindCode) return null
+    if (bindCode.expiresAt <= Date.now()) {
+      bindCode = null
+      return null
+    }
+    return { code: bindCode.code, expiresAt: new Date(bindCode.expiresAt).toISOString() }
+  }
+
+  function clearQrTimer() {
+    if (qrTimer) {
+      clearTimeout(qrTimer)
+      qrTimer = null
+    }
+  }
+
+  function expireQrIfDue() {
+    if (qr && qr.status === 'waiting' && qr.expiresAt && Date.now() >= qr.expiresAt) {
+      qr = { ...qr, status: 'expired', error: '二维码已过期，请重新生成', deviceCode: undefined, qrUrl: '', svg: '' }
+      return true
+    }
+    return false
+  }
+
+  /** 对外可见的扫码会话状态（不含 device_code / client_secret）。 */
+  function qrStatus() {
+    if (!qr) return null
+    expireQrIfDue()
+    return {
+      status: qr.status,
+      domain: qr.domain,
+      qrUrl: qr.qrUrl || '',
+      svg: qr.svg || '',
+      expiresAt: qr.expiresAt ? new Date(qr.expiresAt).toISOString() : null,
+      error: qr.error || null,
+      startedAt: qr.startedAt ? new Date(qr.startedAt).toISOString() : null,
+    }
+  }
+
+  async function registrationCall(baseUrl, action, params = {}, signal) {
+    const form = new URLSearchParams({ action, ...params })
+    const response = await fetchImpl(`${baseUrl}/oauth/v1/app/registration`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+      redirect: 'error',
+      signal: signal ?? AbortSignal.timeout(15_000),
+    })
+    if (!response || !response.ok) throw new Error(`飞书扫码服务 HTTP ${response ? response.status : '?'}`)
+    let body
+    try {
+      body = await response.json()
+    } catch {
+      throw new Error('飞书扫码服务返回了非 JSON')
+    }
+    return asRecord(body)
+  }
+
+  function scheduleQrPoll(gen, delayMs) {
+    if (!qrAutoPoll) return
+    clearQrTimer()
+    const delay = typeof delayMs === 'number' && delayMs > 0 ? delayMs : (qr?.pollIntervalMs ?? 5000)
+    qrTimer = setTimeout(() => {
+      qrTimer = null
+      if (gen !== qrGeneration) return
+      void pollQrOnce(gen).catch(() => {}).then(() => {
+        if (gen !== qrGeneration) return
+        if (qr && qr.status === 'waiting') scheduleQrPoll(gen, qr.pollIntervalMs)
+      })
+    }, Math.max(10, delay))
+    if (typeof qrTimer?.unref === 'function') qrTimer.unref()
+  }
+
+  /** 开始扫码创建设备注册：init → begin → 本地渲染二维码；同一时间只保留一个会话。 */
+  async function startQr(input = {}) {
+    if (disposed) return { ok: false, code: 'steward/feishu-disposed', message: '插件已卸载' }
+    cancelQrInternal()
+    qrGeneration += 1
+    const gen = qrGeneration
+    const cfg = settingsOf()
+    const domainRaw = input.domain === undefined ? cfg.domain : input.domain
+    const domain = String(domainRaw || '').toLowerCase() === 'lark' ? 'lark' : 'feishu'
+    const baseUrl = accountsBase(domain)
+    qr = { status: 'starting', domain, baseUrl, deviceCode: null, qrUrl: '', svg: '', expiresAt: null, pollIntervalMs: 5000, error: null, startedAt: Date.now() }
+    try {
+      await registrationCall(baseUrl, 'init')
+      const body = await registrationCall(baseUrl, 'begin', {
+        archetype: 'PersonalAgent',
+        auth_method: 'client_secret',
+        request_user_info: 'open_id',
+      })
+      if (gen !== qrGeneration || disposed) return { ok: false, code: 'steward/feishu-qr-cancelled', message: '扫码已取消' }
+      const begun = parseFeishuQrBegin(body)
+      let svg = ''
+      try { svg = (await qrSvg(begun.qrUrl, { width: 220, margin: 1 }, logger)) || '' } catch { svg = '' }
+      if (gen !== qrGeneration || disposed) return { ok: false, code: 'steward/feishu-qr-cancelled', message: '扫码已取消' }
+      qr = {
+        status: 'waiting',
+        domain,
+        baseUrl,
+        deviceCode: begun.deviceCode,
+        qrUrl: begun.qrUrl,
+        svg,
+        expiresAt: begun.expiresAt,
+        pollIntervalMs: begun.pollIntervalMs,
+        error: null,
+        startedAt: Date.now(),
+      }
+      scheduleQrPoll(gen, begun.pollIntervalMs)
+      return { ok: true, qr: qrStatus() }
+    } catch (err) {
+      if (gen === qrGeneration) {
+        qr = { status: 'failed', domain, baseUrl, deviceCode: null, qrUrl: '', svg: '', expiresAt: null, pollIntervalMs: 5000, error: cleanError(err), startedAt: Date.now() }
+      }
+      return { ok: false, code: 'steward/feishu-qr-failed', message: `无法开始飞书扫码：${cleanError(err)}` }
+    }
+  }
+
+  function cancelQrInternal() {
+    qrGeneration += 1
+    clearQrTimer()
+    if (qr && (qr.status === 'waiting' || qr.status === 'starting')) {
+      qr = { ...qr, status: 'cancelled', deviceCode: undefined, qrUrl: '', svg: '', error: null }
+    }
+  }
+
+  function cancelQr() {
+    cancelQrInternal()
+    return { ok: true, qr: qrStatus() }
+  }
+
+  /** 轮询一次设备注册状态（自动轮询与测试共用）。 */
+  async function pollQrOnce(expectedGen) {
+    if (!qr || qr.status !== 'waiting') return { status: qr?.status ?? 'idle', qr: qrStatus() }
+    if (expectedGen !== undefined && expectedGen !== qrGeneration) return { status: 'stale', qr: qrStatus() }
+    if (expireQrIfDue()) return { status: 'expired', qr: qrStatus() }
+    const gen = qrGeneration
+    const current = qr
+    let body
+    try {
+      body = await registrationCall(current.baseUrl, 'poll', { device_code: current.deviceCode })
+    } catch (err) {
+      if (gen === qrGeneration && qr) qr = { ...qr, error: cleanError(err) }
+      return { status: 'waiting', qr: qrStatus() }
+    }
+    if (gen !== qrGeneration || qr !== current) return { status: 'stale', qr: qrStatus() }
+    const polled = parseFeishuQrPoll(body, current.baseUrl)
+    if (polled.status === 'waiting') {
+      qr = { ...qr, baseUrl: polled.baseUrl, pollIntervalMs: polled.pollIntervalMs || qr.pollIntervalMs, error: null }
+      return { status: 'waiting', qr: qrStatus() }
+    }
+    if (polled.status !== 'success') {
+      qr = { ...qr, status: polled.status === 'expired' ? 'expired' : 'failed', baseUrl: polled.baseUrl, error: polled.error || '扫码失败', deviceCode: undefined, qrUrl: '', svg: '' }
+      return { status: qr.status, qr: qrStatus() }
+    }
+    // 成功：立即进入保存/连接，凭据不经过面板
+    qr = { ...qr, status: 'saving', saving: true, baseUrl: polled.baseUrl }
+    const credentials = polled.credentials || {}
+    const domain = polled.baseUrl === QR_ACCOUNTS_LARK ? 'lark' : 'feishu'
+    const ownerOpenId = String(credentials.ownerOpenId || '')
+    const previousAppId = settingsOf().appId
+    const result = await configure({ appId: credentials.appId, appSecret: credentials.appSecret, domain })
+    if (!result.ok) {
+      qr = { status: 'failed', domain, baseUrl: polled.baseUrl, deviceCode: null, qrUrl: '', svg: '', expiresAt: null, pollIntervalMs: 5000, error: result.message || '保存飞书凭据失败', startedAt: Date.now() }
+      return { status: 'failed', qr: qrStatus() }
+    }
+    // 绑定扫码者：应用换了（App ID 变化）或还没绑定时，扫码者就是新主人；同一应用已绑定他人则不覆盖
+    const before = settingsOf()
+    let bound = false
+    const alreadySame = before.boundOpenId === ownerOpenId
+    if (ownerOpenId) {
+      const appChanged = previousAppId !== credentials.appId
+      if (!before.boundOpenId || appChanged) {
+        await writeSettings({
+          boundOpenId: ownerOpenId,
+          // 应用换了就重新记录私聊（旧 chat 属于旧应用）；同一个扫码者则保留
+          boundChatId: alreadySame && !appChanged ? before.boundChatId : null,
+          boundName: null,
+          boundAt: new Date().toISOString(),
+        })
+        bindCode = null
+        bound = true
+      } else if (alreadySame) {
+        bound = true
+      }
+    }
+    const connected = result.restarted === true
+    qr = { status: 'success', domain, baseUrl: polled.baseUrl, deviceCode: null, qrUrl: '', svg: '', expiresAt: null, pollIntervalMs: 5000, error: null, startedAt: qr?.startedAt ?? Date.now(), bound }
+    if (ownerOpenId && connected) {
+      // 主动给扫码者发一条私聊消息：不用等用户先开口，并顺手记下私聊 chat_id
+      const client = await withClient()
+      if (client) {
+        const text = bound
+          ? '总管家机器人已创建并连接成功，你已被绑定为唯一可操作的用户。回复「面板」即可开始。'
+          : '总管家机器人已连接。这个机器人已经绑定了别的飞书用户，如需更换请先在面板解绑。'
+        try {
+          const res = await client.im.message.create({
+            params: { receive_id_type: 'open_id' },
+            data: { receive_id: ownerOpenId, msg_type: 'text', content: JSON.stringify({ text }) },
+          })
+          const chatId = typeof res?.data?.chat_id === 'string' ? res.data.chat_id : ''
+          if (bound && chatId) {
+            try { await writeSettings({ boundChatId: chatId }) } catch { /* 忽略 */ }
+          }
+        } catch { /* 发欢迎消息失败不影响已完成的绑定与连接 */ }
+      }
+    }
+    await ledger.audit({ action: 'feishu-qr-create', target: 'feishu', after: { appId: credentials.appId, domain, bound, connected }, confirmation: 'once' })
+    return { status: 'success', qr: qrStatus(), bound }
+  }
+
+  function liveConnection() {
+    if (!runtime) return null
+    let wsState = ''
+    try { wsState = String(runtime.ws?.getConnectionStatus?.()?.state ?? '') } catch { wsState = '' }
+    if (wsState === 'connected') return 'connected'
+    if (wsState === 'connecting' || wsState === 'reconnecting') return 'connecting'
+    if (wsState === 'failed') return 'error'
+    if (runtime.ready) return 'connected'
+    if (runtime.connecting) return 'connecting'
+    return 'stopped'
+  }
+
+  function status() {
+    const cfg = settingsOf()
+    let sdkAvailable = true
+    try { sdkAvailable = Boolean(loadSdk()) } catch { sdkAvailable = false }
+    const live = liveConnection()
+    let state = 'unconfigured'
+    if (cfg.appId !== '') {
+      if (live) state = live
+      else if (lastError) state = 'error'
+      else state = 'stopped'
+    }
+    return {
+      state,
+      appId: cfg.appId,
+      domain: cfg.domain,
+      enabled: cfg.enabled === true,
+      sdkAvailable,
+      hasSecret: hasSecret === true,
+      bot: runtime?.bot ? { openId: runtime.bot.openId, name: runtime.bot.name || '' } : null,
+      bound: cfg.boundOpenId
+        ? { openId: cfg.boundOpenId, chatId: cfg.boundChatId ?? '', name: cfg.boundName ?? '', at: cfg.boundAt ?? null }
+        : null,
+      bindCode: activeBindCode(),
+      // 扫码创建机器人的会话状态（无凭据 / 无 device_code）
+      qr: qrStatus(),
+      lastError: lastError || null,
+      // 连接状态只给可读时间，不暴露任何凭据
+      connectedAt: runtime?.ready ? new Date(runtime.startedAt ?? Date.now()).toISOString() : null,
+    }
+  }
+
+  async function stopInternal() {
+    generation += 1
+    const rt = runtime
+    runtime = null
+    if (rt) {
+      try { rt.ws?.close?.({ force: true }) } catch { /* 关闭失败忽略 */ }
+    }
+  }
+
+  async function connectInternal({ autoStart = false } = {}) {
+    if (disposed) return { ok: false, code: 'steward/feishu-disposed', message: '插件已卸载' }
+    await stopInternal()
+    const cfg = settingsOf()
+    if (cfg.appId === '') return { ok: false, code: 'steward/feishu-not-configured', message: '还没保存飞书应用的 App ID' }
+    if (!APP_ID_RE.test(cfg.appId)) {
+      return { ok: false, code: 'steward/feishu-bad-app-id', message: 'App ID 格式看起来不对：飞书应用的 App ID 形如 cli_ 加 16 位十六进制字符（可在开发者后台「凭证与基础信息」里复制）' }
+    }
+    const appSecret = await secrets.load()
+    hasSecret = appSecret !== ''
+    if (!hasSecret) return { ok: false, code: 'steward/feishu-no-secret', message: '还没有填写 App Secret' }
+    let sdk = null
+    try { sdk = loadSdk() } catch { sdk = null }
+    if (!sdk || !sdk.Client || !sdk.WSClient || !sdk.EventDispatcher) {
+      sdkCache = null
+      sdkTried = false
+      return { ok: false, code: 'steward/feishu-no-sdk', message: '这台机器上找不到 @larksuiteoapi/node-sdk（飞书官方 SDK），无法建立长连接；请先安装依赖，或改用手机网页分享' }
+    }
+    const gen = generation + 1
+    generation = gen
+    lastError = null
+    const quiet = createQuietLogger((level, text) => {
+      if (level === 'error') logger?.warn?.(`[dsh-steward] 飞书 SDK：${text}`)
+      else if (level === 'warn') logger?.warn?.(`[dsh-steward] 飞书 SDK：${text}`)
+    })
+    const base = { appId: cfg.appId, appSecret, logger: quiet, loggerLevel: sdk.LoggerLevel?.error ?? 1 }
+    if (cfg.domain === 'lark' && sdk.Domain?.Lark) base.domain = sdk.Domain.Lark
+
+    let client
+    try {
+      client = new sdk.Client(base)
+    } catch (err) {
+      lastError = `初始化飞书客户端失败：${cleanError(err)}`
+      return { ok: false, code: 'steward/feishu-client-failed', message: lastError }
+    }
+    let bot = null
+    try {
+      const info = await client.request({ url: '/open-apis/bot/v3/info', method: 'GET' })
+      const botOpenId = String(info?.bot?.open_id ?? '').trim()
+      if (botOpenId === '') throw new Error('拿不到机器人 open_id（请确认应用已启用「机器人」能力）')
+      bot = { openId: botOpenId, name: String(info?.bot?.app_name ?? '').trim() }
+    } catch (err) {
+      const message = `连接飞书失败：${cleanError(err)}`
+      lastError = message
+      return { ok: false, code: 'steward/feishu-bot-info-failed', message }
+    }
+
+    let ws
+    let dispatcher
+    try {
+      dispatcher = new sdk.EventDispatcher({}).register({
+        'im.message.receive_v1': (data) => {
+          void handleInbound(data, gen).catch((err) => {
+            logger?.warn?.(`[dsh-steward] 处理飞书消息失败：${cleanError(err)}`)
+          })
+          return undefined
+        },
+        'card.action.trigger': (data) => {
+          void handleCardAction(data, gen).catch((err) => {
+            logger?.warn?.(`[dsh-steward] 处理飞书卡片操作失败：${cleanError(err)}`)
+          })
+          return {}
+        },
+      })
+      ws = new sdk.WSClient({
+        ...base,
+        onReady: () => {
+          if (runtime && runtime.generation === gen) runtime.ready = true
+        },
+        onError: (err) => {
+          if (runtime && runtime.generation === gen) lastError = `长连接错误：${cleanError(err)}`
+        },
+      })
+    } catch (err) {
+      const message = `初始化飞书长连接失败：${cleanError(err)}`
+      lastError = message
+      return { ok: false, code: 'steward/feishu-ws-failed', message }
+    }
+
+    runtime = { ws, client, bot, generation: gen, ready: false, connecting: true, startedAt: Date.now(), appId: cfg.appId }
+    try {
+      await ws.start({ eventDispatcher: dispatcher })
+    } catch (err) {
+      runtime = null
+      lastError = `启动飞书长连接失败：${cleanError(err)}`
+      return { ok: false, code: 'steward/feishu-ws-failed', message: lastError }
+    }
+    if (runtime && runtime.generation === gen) runtime.connecting = false
+    // 激活成功后把 enabled 记为 true，下次加载自动重连
+    if (!autoStart && settingsOf().enabled !== true) {
+      try { await writeSettings({ enabled: true }) } catch { /* 状态落库失败不影响本次连接 */ }
+    }
+    if (autoStart) {
+      // 自动重连时不改 settings
+    }
+    if (gen !== generation) {
+      // 启动过程中被 stop() 顶掉了
+      try { ws.close?.({ force: true }) } catch { /* 忽略 */ }
+      return { ok: false, code: 'steward/feishu-superseded', message: '连接被新的配置覆盖' }
+    }
+    return { ok: true, status: status() }
+  }
+
+  function connect() {
+    if (disposed) return Promise.resolve({ ok: false, code: 'steward/feishu-disposed', message: '插件已卸载' })
+    return enqueue(() => connectInternal())
+  }
+
+  function disconnect() {
+    return enqueue(async () => {
+      await stopInternal()
+      lastError = null
+      try { await writeSettings({ enabled: false }) } catch { /* 忽略 */ }
+      return { ok: true, status: status() }
+    })
+  }
+
+  async function configure(input = {}) {
+    // 手动保存配置时，放弃还在等待的扫码会话，避免它稍后覆盖手动填的凭据
+    if (qr && qr.saving !== true) {
+      const pending = qr.status === 'starting' || qr.status === 'waiting'
+      if (pending) cancelQrInternal()
+    }
+    const appIdRaw = Object.prototype.hasOwnProperty.call(input, 'appId') ? input.appId : undefined
+    const domainRaw = input.domain
+    const secretRaw = input.appSecret
+    const cfg = settingsOf()
+    const nextAppId = appIdRaw === undefined ? cfg.appId : String(appIdRaw ?? '').trim()
+    const nextDomain = domainRaw === undefined ? cfg.domain : (String(domainRaw).toLowerCase() === 'lark' ? 'lark' : 'feishu')
+    if (nextAppId !== '' && !APP_ID_RE.test(nextAppId)) {
+      return { ok: false, code: 'steward/feishu-bad-app-id', message: 'App ID 格式看起来不对：形如 cli_ 加 16 位十六进制字符' }
+    }
+    if (typeof secretRaw === 'string' && secretRaw.trim() !== '') {
+      try {
+        await secrets.save(secretRaw.trim())
+        hasSecret = true
+      } catch (err) {
+        return { ok: false, code: 'steward/feishu-secret-failed', message: cleanError(err) }
+      }
+    } else if (nextAppId === '' && cfg.appId !== '') {
+      // 清空 App ID 时连凭据一起清掉，避免留下孤儿 Secret
+      await secrets.clear()
+      hasSecret = false
+    }
+    try {
+      await writeSettings({ appId: nextAppId, domain: nextDomain })
+    } catch (err) {
+      return { ok: false, code: 'steward/feishu-save-failed', message: `保存配置失败：${cleanError(err)}` }
+    }
+    if (nextAppId === '') {
+      await enqueue(() => stopInternal())
+      lastError = null
+      return { ok: true, status: status(), restarted: false }
+    }
+    const started = await connect()
+    if (!started.ok) return { ok: true, status: status(), restarted: false, connectError: started }
+    return { ok: true, status: status(), restarted: true }
+  }
+
+  async function bindOwner({ openId, chatId }) {
+    const current = settingsOf()
+    if (current.boundOpenId && current.boundOpenId !== openId) {
+      return { ok: false, code: 'steward/feishu-already-bound', message: '已经绑定了另一个飞书用户，先在面板里解绑再重新绑定' }
+    }
+    await writeSettings({
+      boundOpenId: openId,
+      boundChatId: chatId || current.boundChatId || null,
+      boundName: current.boundOpenId === openId ? current.boundName : null,
+      boundAt: new Date().toISOString(),
+    })
+    return { ok: true }
+  }
+
+  async function issueBindCode() {
+    const code = randomBindCode()
+    bindCode = { code, expiresAt: Date.now() + BIND_CODE_TTL_MS }
+    return { ok: true, ...activeBindCode() }
+  }
+
+  async function unbind() {
+    bindCode = null
+    await writeSettings({ boundOpenId: null, boundChatId: null, boundName: null, boundAt: null })
+    return { ok: true, status: status() }
+  }
+
+  async function reset() {
+    await enqueue(async () => {
+      cancelQrInternal()
+      qr = null
+      await stopInternal()
+      lastError = null
+      bindCode = null
+      await secrets.clear()
+      hasSecret = false
+      await writeSettings({ ...DEFAULT_FEISHU_SETTINGS })
+    })
+    return { ok: true, status: status() }
+  }
+
+  /** 插件加载时：有配置且 enabled 就尝试重连（失败只记状态，不影响宿主）。 */
+  async function autoConnect() {
+    if (disposed) return
+    const cfg = settingsOf()
+    if (cfg.appId === '' || !cfg.enabled) {
+      try { hasSecret = (await secrets.load()) !== '' } catch { hasSecret = false }
+      return
+    }
+    try {
+      hasSecret = (await secrets.load()) !== ''
+    } catch {
+      hasSecret = false
+    }
+    if (!hasSecret) return
+    try {
+      await enqueue(() => connectInternal({ autoStart: true }))
+    } catch (err) {
+      lastError = `自动连接失败：${cleanError(err)}`
+    }
+  }
+
+  function dispose() {
+    disposed = true
+    bindCode = null
+    cancelQrInternal()
+    qr = null
+    replyRelays.clear()
+    pushedQuestions.clear()
+    pendingAnswers.clear()
+    questionCalls.clear()
+    for (const timer of questionTimers.values()) clearTimeout(timer)
+    questionTimers.clear()
+    void enqueue(() => stopInternal()).catch(() => {})
+  }
+
+  // ── 自然语言转给总管家：转发与回复回传 ──
+
+  function pruneRelays(now) {
+    for (const [key, value] of replyRelays) {
+      if (!value || now - value.at > RELAY_TTL_MS) replyRelays.delete(key)
+    }
+  }
+
+  function messageTextOf(content) {
+    if (!content) return ''
+    if (typeof content === 'string') return content
+    const blocks = Array.isArray(content) ? content : Array.isArray(content.content) ? content.content : []
+    return blocks
+      .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+      .map((block) => block.text)
+      .join('\n')
+  }
+
+  function pruneQuestionState(now) {
+    for (const [key, at] of pushedQuestions) {
+      if (now - at > QUESTION_PUSH_TTL_MS) pushedQuestions.delete(key)
+    }
+    for (const [key, entry] of pendingAnswers) {
+      if (!entry || now - entry.at > PENDING_ANSWER_TTL_MS) pendingAnswers.delete(key)
+    }
+    for (const [key, at] of questionCalls) {
+      if (now - at > QUESTION_PUSH_TTL_MS) questionCalls.delete(key)
+    }
+  }
+
+  /** 需要推送提问的会话范围：总管家 + 常用名单（含子会话）。 */
+  function questionScopeFromSnapshot(snap) {
+    const ids = new Set()
+    const names = new Map()
+    const stewardId = typeof snap?.stewardId === 'string' && snap.stewardId.trim() !== '' ? snap.stewardId.trim() : ''
+    if (stewardId !== '') ids.add(stewardId)
+    for (const row of Array.isArray(snap?.rows) ? snap.rows : []) {
+      if (!row || typeof row.sessionId !== 'string' || row.sessionId === '') continue
+      ids.add(row.sessionId)
+      names.set(row.sessionId, row.display || row.alias || row.title || row.sessionId)
+      for (const child of Array.isArray(row.children) ? row.children : []) {
+        if (!child || typeof child.sessionId !== 'string' || child.sessionId === '') continue
+        ids.add(child.sessionId)
+        names.set(child.sessionId, child.display || child.label || child.title || child.sessionId)
+      }
+    }
+    return { ids, names, stewardId }
+  }
+
+  async function submitAnswer({ sessionId, callId, answers, chatId }) {
+    let result
+    try {
+      result = await callOp('answer', { sessionId, callId, answers })
+    } catch (err) {
+      await sendText(chatId, `回答失败：${cleanError(err)}`).catch(() => {})
+      return { status: 'failed' }
+    }
+    const status = result?.status ?? 'unknown'
+    const key = `${sessionId}:${callId}`
+    if (status === 'not-ready') {
+      pendingAnswers.set(key, { sessionId, callId, answers, chatId, at: Date.now() })
+      await sendText(chatId, '这个提问还处于 open（模型仍在跑、尚未挂起），答案已先记下，挂起后会自动提交。').catch(() => {})
+      return result
+    }
+    pendingAnswers.delete(key)
+    await sendText(chatId, `回答结果：${status}${result?.message ? `（${result.message}）` : ''}`).catch(() => {})
+    return result
+  }
+
+  /**
+   * 检查范围内会话的挂起提问：没推过的推到绑定飞书聊天；暂存的答案在挂起后自动提交。
+   * 由会话事件驱动（tool/call、tool/result、turn/end）；测试可直接调用。
+   */
+  async function syncQuestions(onlySessionId) {
+    if (disposed) return
+    if (questionSyncing) { questionResync = true; return questionSyncing }
+    questionSyncing = (async () => {
+      const now = Date.now()
+      pruneQuestionState(now)
+      const cfg = settingsOf()
+      const chatId = typeof cfg.boundChatId === 'string' ? cfg.boundChatId.trim() : ''
+      if (chatId === '') return
+      let snap
+      try {
+        snap = await callOp('snapshot', {})
+      } catch {
+        return
+      }
+      const scope = questionScopeFromSnapshot(snap)
+      const targets = [...scope.ids].filter((id) => !onlySessionId || id === onlySessionId)
+      for (const sessionId of targets) {
+        let detail
+        try {
+          detail = await callOp('detail', { sessionId, turns: 1, includeTools: false })
+        } catch {
+          continue
+        }
+        const name = scope.names.get(sessionId) || sessionId
+        const questions = (Array.isArray(detail?.attention) ? detail.attention : [])
+          .filter((hit) => hit && hit.kind === 'question' && typeof hit.callId === 'string' && hit.callId !== '')
+        for (const hit of questions) {
+          const key = `${sessionId}:${hit.callId}`
+          if (pushedQuestions.has(key)) continue
+          try {
+            await deliverCards(chatId, buildQuestionCards({ sessionId, sessionName: name, hit }))
+            pushedQuestions.set(key, Date.now())
+          } catch (err) {
+            logger?.warn?.(`[dsh-steward] 飞书推送提问失败：${cleanError(err)}`)
+          }
+        }
+        // 暂存的答案：提问挂起（continued）后自动提交；提问已经不在了就丢弃
+        for (const [key, entry] of [...pendingAnswers.entries()]) {
+          if (entry.sessionId !== sessionId) continue
+          const result = await submitAnswer({
+            sessionId,
+            callId: entry.callId,
+            answers: entry.answers,
+            chatId: entry.chatId || chatId,
+          })
+          if (result?.status === 'not-ready') continue
+          pendingAnswers.delete(key)
+        }
+      }
+    })().catch((err) => {
+      logger?.warn?.(`[dsh-steward] 飞书提问同步失败：${cleanError(err)}`)
+    }).finally(() => {
+      questionSyncing = null
+      if (questionResync && !disposed) {
+        questionResync = false
+        void syncQuestions()
+      }
+    })
+    return questionSyncing
+  }
+
+  function scheduleQuestionSync(sessionId) {
+    if (disposed) return
+    const key = typeof sessionId === 'string' ? sessionId : ''
+    if (key !== '' && questionTimers.has(key)) return
+    const timer = setTimeout(() => {
+      if (key !== '') questionTimers.delete(key)
+      void syncQuestions(key === '' ? undefined : key)
+    }, QUESTION_CHECK_DELAY_MS)
+    if (typeof timer?.unref === 'function') timer.unref()
+    if (key !== '') questionTimers.set(key, timer)
+  }
+
+  /**
+   * 宿主 session/event：总管家会话的事件里，认领由飞书转进去的那条消息，
+   * 把对应这一轮最后一段助手文字发回原来的飞书聊天。
+   */
+  function onSessionEvent(session, event) {
+    if (disposed || !event || typeof event !== 'object') return
+    const sessionId = session?.id
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    // 0.4.4：总管家或常用会话里出现 ask_user_question 时，主动把问题推到飞书。
+    if (event.type === 'tool/call' && event.data?.name === 'ask_user_question') {
+      const callId = typeof event.data?.callId === 'string' ? event.data.callId : ''
+      if (callId !== '') questionCalls.set(`${sessionId}:${callId}`, Date.now())
+      scheduleQuestionSync(sessionId)
+      return
+    }
+    if (event.type === 'tool/result') {
+      const callId = typeof event.data?.message?.toolCallId === 'string'
+        ? event.data.message.toolCallId
+        : (typeof event.data?.callId === 'string' ? event.data.callId : '')
+      if (callId !== '' && questionCalls.has(`${sessionId}:${callId}`)) scheduleQuestionSync(sessionId)
+    }
+    if (event.type === 'turn/end' && [...pendingAnswers.values()].some((entry) => entry.sessionId === sessionId)) {
+      scheduleQuestionSync(sessionId)
+    }
+    const stewardId = (ledger.snapshot().settings?.stewardId ?? null) || relayStewardId
+    if (!stewardId || sessionId !== stewardId) return
+    if (replyRelays.size === 0) return
+    const now = Date.now()
+    pruneRelays(now)
+    if (event.type === 'user/message') {
+      const rpcId = typeof event.data?.source?.rpcId === 'string' ? event.data.source.rpcId : ''
+      const entry = rpcId !== '' ? replyRelays.get(rpcId) : null
+      if (entry) {
+        for (const value of replyRelays.values()) value.active = false
+        entry.active = true
+      }
+      return
+    }
+    const active = [...replyRelays.entries()].find(([, value]) => value.active === true)
+    if (!active) return
+    const [requestId, entry] = active
+    if (event.type === 'assistant/message') {
+      const text = messageTextOf(event.data?.message?.content ?? event.data?.content)
+      if (text.trim() !== '') entry.assistant = text
+      return
+    }
+    if (event.type !== 'turn/end') return
+    replyRelays.delete(requestId)
+    const text = String(entry.assistant ?? '').trim()
+    const reason = typeof event.data?.reason === 'string'
+      ? event.data.reason
+      : (typeof event.data?.reason?.kind === 'string' ? event.data.reason.kind : '')
+    const body = text !== '' ? text : (reason !== '' && reason !== 'completed' ? `（总管家这一轮结束了，原因：${reason}）` : '')
+    if (body === '') return
+    void sendText(entry.chatId, body).catch((err) => {
+      logger?.warn?.(`[dsh-steward] 飞书回传总管家回复失败：${cleanError(err)}`)
+    })
+  }
+
+  // ── 对外发送 ──
+
+  function currentClient() {
+    if (!runtime?.client) return null
+    if (liveConnection() === null) return null
+    return runtime.client
+  }
+
+  async function withClient() {
+    const client = currentClient()
+    if (client) return client
+    // 未连上 WS 时，只要有配置与凭据也能用 HTTP 发消息：按需建一个客户端（不启动长连接）
+    const cfg = settingsOf()
+    if (cfg.appId === '' || !APP_ID_RE.test(cfg.appId)) return null
+    const appSecret = await secrets.load()
+    if (appSecret === '') return null
+    let sdk = null
+    try { sdk = loadSdk() } catch { sdk = null }
+    if (!sdk?.Client) return null
+    const base = { appId: cfg.appId, appSecret, logger: createQuietLogger(() => {}), loggerLevel: sdk.LoggerLevel?.error ?? 1 }
+    if (cfg.domain === 'lark' && sdk.Domain?.Lark) base.domain = sdk.Domain.Lark
+    return new sdk.Client(base)
+  }
+
+  async function sendRaw(client, chatId, msgType, content, { receiveIdType = 'chat_id' } = {}) {
+    const res = await client.im.message.create({
+      params: { receive_id_type: receiveIdType },
+      data: { receive_id: chatId, msg_type: msgType, content },
+    })
+    const code = res && typeof res === 'object' ? res.code : undefined
+    if (typeof code === 'number' && code !== 0) {
+      const error = new Error(`飞书拒绝了消息（code=${code}${res.msg ? `：${res.msg}` : ''}）`)
+      error.code = code
+      throw error
+    }
+    return res?.data?.message_id ?? ''
+  }
+
+  async function sendText(chatId, text) {
+    const client = await withClient()
+    if (!client) throw new Error('飞书未连接，无法发送消息')
+    const value = String(text ?? '')
+    const chunks = []
+    for (let i = 0; i < value.length; i += 4000) chunks.push(value.slice(i, i + 4000))
+    if (chunks.length === 0) chunks.push('')
+    let last = ''
+    for (const chunk of chunks) last = await sendRaw(client, chatId, 'text', JSON.stringify({ text: chunk }))
+    return last
+  }
+
+  async function sendCards(client, chatId, cards) {
+    let count = 0
+    try {
+      for (const card of cards) {
+        const payload = { ...card }
+        delete payload._truncated
+        await sendRaw(client, chatId, 'interactive', JSON.stringify(payload))
+        count += 1
+      }
+      return { count, fallback: false }
+    } catch (err) {
+      if (count > 0) throw err
+      // 第一张卡片就被拒：退化为纯文本分片发送，不丢内容
+      const plain = cardsPlainText(cards)
+      const chunks = []
+      for (let i = 0; i < plain.length; i += 4000) chunks.push(plain.slice(i, i + 4000))
+      for (const chunk of chunks) await sendRaw(client, chatId, 'text', JSON.stringify({ text: chunk }))
+      return { count: chunks.length, fallback: true, error: cleanError(err) }
+    }
+  }
+
+  // ── 渲染（调用面板 op）──
+
+  async function callOp(op, body) {
+    if (!handleOp) throw new Error('飞书面板未接入面板 op')
+    const res = await handleOp(op, body ?? {})
+    if (!res || res.ok !== true) {
+      const err = res?.error ?? {}
+      const error = new Error(err.message || '操作失败')
+      error.code = err.code
+      throw error
+    }
+    return res.value
+  }
+
+  async function renderPanelCards() {
+    const snap = await callOp('snapshot', {})
+    const rows = Array.isArray(snap.rows) ? snap.rows : []
+    const stewardId = snap.stewardId ?? null
+    const stewardRow = stewardId ? rows.find((row) => row.sessionId === stewardId) : null
+    const parts = []
+    const working = rows.filter((row) => row.status === 'working').length
+    const needsYou = rows.filter((row) => row.status === 'needs-you').length
+    const partsLines = [
+      `**状态**：在跑 ${working} · 待拍板 ${needsYou} · 常用 ${rows.length}${stewardRow ? ` · 总管家：${stewardRow.display || stewardId}` : ''}`,
+    ]
+    if (stewardRow?.display || stewardRow?.title) partsLines.push(`总管家会话：${stewardRow.display || stewardRow.title}（${stewardRow.sessionId}）`)
+    parts.push(partsLines.join('\n'))
+    const outline = outlineBlock(snap.stewardOutline)
+    if (outline) parts.push(outline)
+    const sum = summaryBlock(snap.summary)
+    if (sum) parts.push(sum)
+    const listLines = ['**常用会话**']
+    rows.forEach((row, index) => listLines.push(rowLine(row, index + 1)))
+    parts.push(listLines.join('\n'))
+    // 待你拍板明细（来自快照行 pendingItems）
+    const pending = []
+    for (const row of rows) {
+      for (const item of Array.isArray(row.pendingItems) ? row.pendingItems : []) {
+        if (!item || typeof item !== 'object') continue
+        const name = row.display || row.alias || row.title || row.sessionId
+        if (item.kind === 'question') pending.push(`· ${name}：提问 ${item.text || item.header || ''}（callId ${item.callId}）`)
+        else if (item.kind === 'action-card') pending.push(`· ${name}：行动卡 ${item.title || item.text || ''}（callId ${item.callId}）`)
+      }
+    }
+    parts.push(pending.length > 0 ? `**待你拍板**\n${pending.join('\n')}` : '**待你拍板**\n暂无')
+    parts.push('发送「帮助」查看全部指令；点按钮可直接操作。')
+    const buttons = buildPanelButtons(rows.map((row) => row.sessionId), stewardId)
+    return buildCards({ title: '总管家面板', subtitle: null, template: 'blue', parts, buttons })
+  }
+
+  async function renderListCards() {
+    const snap = await callOp('snapshot', {})
+    const rows = Array.isArray(snap.rows) ? snap.rows : []
+    const lines = ['**常用会话**']
+    rows.forEach((row, index) => lines.push(rowLine(row, index + 1)))
+    if (rows.length === 0) lines.push('常用名单还是空的。')
+    lines.push('发送「看 <序号或名称>」查看详情。')
+    return buildCards({ title: '常用会话', template: 'blue', parts: [lines.join('\n')], buttons: [{ label: '刷新面板', style: 'primary', value: { a: 'panel' } }, { label: '汇总', value: { a: 'summary' } }] })
+  }
+
+  async function renderSummaryCards() {
+    const snap = await callOp('snapshot', {})
+    const sum = summaryBlock(snap.summary)
+    const parts = sum !== '' ? [sum] : ['还没有生成过汇总。发送「生成汇总」让模型生成一次。']
+    return buildCards({ title: '常用会话汇总', template: 'blue', parts, buttons: [{ label: '刷新面板', value: { a: 'panel' } }, { label: '常用列表', value: { a: 'list' } }] })
+  }
+
+  async function renderOutlineCards() {
+    const snap = await callOp('snapshot', {})
+    const outline = outlineBlock(snap.stewardOutline)
+    return buildCards({ title: '总管家提纲', template: 'blue', parts: [outline !== '' ? outline : '总管家还没有提纲。'], buttons: [{ label: '刷新面板', value: { a: 'panel' } }] })
+  }
+
+  async function renderDetailCards(sessionId, { includeTools = false, turns = 20 } = {}) {
+    const snap = await callOp('snapshot', {})
+    const rows = Array.isArray(snap.rows) ? snap.rows : []
+    const row = rows.find((item) => item.sessionId === sessionId)
+    const detail = await callOp('detail', { sessionId, turns: Math.max(1, Math.min(40, turns)), includeTools: includeTools === true })
+    const name = row ? (row.display || row.alias || row.title || row.sessionId) : sessionId
+    const parts = renderDetailParts(detail, { name, outline: detail.outline })
+    const buttons = buildDetailButtons({ sessionId, attention: detail.attention })
+    return buildCards({ title: `会话：${name}`.slice(0, 60), template: 'blue', parts, buttons })
+  }
+
+  // ── 入站处理 ──
+
+  function isCurrent(gen) {
+    return !disposed && runtime !== null && runtime.generation === gen
+  }
+
+  async function deliverCards(chatId, cards) {
+    const client = await withClient()
+    if (!client) throw new Error('飞书未连接，无法发送消息')
+    return sendCards(client, chatId, cards)
+  }
+
+  async function handleInbound(data, gen) {
+    if (!isCurrent(gen)) return
+    const openId = String(data?.sender?.sender_id?.open_id ?? '').trim()
+    const message = data?.message
+    if (openId === '' || !message) return
+    if (String(data?.sender?.sender_type ?? '').toLowerCase() === 'app') return
+    const chatId = String(message.chat_id ?? '').trim()
+    const chatType = String(message.chat_type ?? '').trim()
+    const botOpenId = runtime?.bot?.openId ?? ''
+    if (chatType === 'group') {
+      const mentions = Array.isArray(message.mentions) ? message.mentions : []
+      const addressed = mentions.some((item) => String(item?.id?.open_id ?? item?.id?.openId ?? '') === botOpenId)
+      if (!addressed) return
+    }
+    const text = extractMessageText(message)
+    if (text === '') return
+    const cfg = settingsOf()
+    const parsed = parseCommand(text)
+
+    // 未绑定：只接受绑定码
+    if (!cfg.boundOpenId) {
+      if (parsed.cmd === 'bind') {
+        const active = activeBindCode()
+        const code = String(parsed.args[0] ?? '').toUpperCase()
+        if (active && code === active.code) {
+          const bound = await bindOwner({ openId, chatId })
+          if (!bound.ok) {
+            await sendText(chatId, bound.message).catch(() => {})
+            return
+          }
+          bindCode = null
+          await writeSettings({ boundChatId: chatId })
+          await ledger.audit({ action: 'feishu-bind', target: openId, after: { chatId }, confirmation: 'once' })
+          await sendText(chatId, '绑定成功。以后只有你可以通过飞书操作这个面板。发送「面板」或「帮助」开始。').catch(() => {})
+          return
+        }
+        await sendText(chatId, '绑定码无效或已过期，请回到面板重新生成。').catch(() => {})
+        return
+      }
+      await sendText(chatId, '这个机器人还没有绑定。请在总管家面板的「分享 → 飞书机器人」里生成绑定码，然后在飞书里发送：绑定 <绑定码>').catch(() => {})
+      return
+    }
+    // 已绑定：只认绑定的 open_id
+    if (openId !== cfg.boundOpenId) return
+    // 私聊里顺手同步 chatId（用户可能换了会话窗口）；群聊不覆盖，避免面板内容被推到群里
+    if (chatType !== 'group' && chatId && chatId !== cfg.boundChatId) {
+      try { await writeSettings({ boundChatId: chatId }) } catch { /* 忽略 */ }
+    }
+    await runCommand(parsed, { openId, chatId })
+  }
+
+  async function runCommand(parsed, ctx) {
+    const { chatId } = ctx
+    const reply = async (text) => {
+      try { await sendText(chatId, text) } catch (err) {
+        logger?.warn?.(`[dsh-steward] 飞书回复发送失败：${cleanError(err)}`)
+      }
+    }
+    const forwardToSteward = async (text, { mode = 'queue' } = {}) => {
+      const value = String(text ?? '').trim()
+      if (value === '') return
+      const snap = await callOp('snapshot', {})
+      const stewardId = typeof snap?.stewardId === 'string' && snap.stewardId.trim() !== '' ? snap.stewardId.trim() : ''
+      if (stewardId === '') {
+        await reply('还没有指定总管家，无法转交消息。请先在面板里指定一个会话做总管家。')
+        return
+      }
+      const stewardRow = (Array.isArray(snap?.rows) ? snap.rows : []).find((row) => row.sessionId === stewardId) || null
+      const busy = Boolean(stewardRow && (stewardRow.running === true || stewardRow.status === 'working'))
+      relayStewardId = stewardId
+      const requestId = `steward-feishu-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+      pruneRelays(Date.now())
+      replyRelays.set(requestId, { chatId, at: Date.now(), active: false, assistant: '' })
+      try {
+        await callOp('ask', { sessionId: stewardId, text: value, mode, requestId })
+      } catch (err) {
+        replyRelays.delete(requestId)
+        await reply(`发送失败：${cleanError(err)}`)
+        return
+      }
+      // 0.4.4：转发成功不再回执；只有总管家正忙、走排队时才提示一句，并告知插队方式。
+      if (mode === 'queue' && busy) {
+        await reply('总管家正在忙，消息已排队；要插队请发送：插队 <内容>')
+      }
+    }
+    try {
+      switch (parsed.cmd) {
+        case 'chat':
+          await forwardToSteward(parsed.args[0] ?? '')
+          return
+        case 'steer': {
+          const value = String(parsed.args[0] ?? '').trim()
+          if (value === '') { await reply('格式：插队 <内容>'); return }
+          await forwardToSteward(value, { mode: 'steer' })
+          return
+        }
+        case 'help':
+          await reply(FEISHU_HELP)
+          return
+        case 'panel':
+          await deliverCards(chatId, await renderPanelCards())
+          return
+        case 'list':
+          await deliverCards(chatId, await renderListCards())
+          return
+        case 'summary':
+          await deliverCards(chatId, await renderSummaryCards())
+          return
+        case 'summary.generate': {
+          await reply('正在让模型生成汇总，稍候…')
+          const value = await callOp('summary', {})
+          await deliverCards(chatId, await renderSummaryCards())
+          if (!value) await reply('汇总为空。')
+          return
+        }
+        case 'outline':
+          await deliverCards(chatId, await renderOutlineCards())
+          return
+        case 'overview':
+          await sendOverview(chatId)
+          return
+        case 'view': {
+          const snap = await callOp('snapshot', {})
+          const row = resolveSessionArg(snap.rows, parsed.args[0])
+          if (!row) {
+            await reply('找不到这个会话。发送「列表」看序号，或用会话 id。')
+            return
+          }
+          await deliverCards(chatId, await renderDetailCards(row.sessionId, { includeTools: parsed.full === true }))
+          return
+        }
+        case 'ask': {
+          const [sessionArg, message] = parsed.args
+          const snap = await callOp('snapshot', {})
+          const row = resolveSessionArg(snap.rows, sessionArg)
+          if (!row) { await reply('找不到这个会话。格式：问 <会话> <内容>'); return }
+          if (!message || message.trim() === '') { await reply('格式：问 <会话> <内容>'); return }
+          await callOp('ask', { sessionId: row.sessionId, text: message, mode: 'queue' })
+          await reply(`已发送给 ${row.display || row.sessionId}。`)
+          return
+        }
+        case 'answer': {
+          const [sessionArg, callId, answerText] = parsed.args
+          const snap = await callOp('snapshot', {})
+          const row = resolveSessionArg(snap.rows, sessionArg)
+          if (!row) { await reply('找不到这个会话。格式：答 <会话> <callId> <答案>'); return }
+          if (!callId || !answerText) { await reply('格式：答 <会话> <callId> <答案>'); return }
+          const detail = await callOp('detail', { sessionId: row.sessionId, turns: 1, includeTools: false })
+          const answers = buildAnswersFromText(detail.attention, callId, answerText)
+          if (!answers) { await reply('找不到这个提问，或这个提问已经不在挂起状态。'); return }
+          await submitAnswer({ sessionId: row.sessionId, callId, answers, chatId })
+          await deliverCards(chatId, await renderDetailCards(row.sessionId, { turns: 5 }))
+          return
+        }
+        case 'decide': {
+          const [sessionArg, callId, verbArg] = parsed.args
+          const snap = await callOp('snapshot', {})
+          const row = resolveSessionArg(snap.rows, sessionArg)
+          if (!row) { await reply('找不到这个会话。格式：按 <会话> <callId> [动作名]'); return }
+          if (!callId) { await reply('格式：按 <会话> <callId> [动作名]'); return }
+          let verb = String(verbArg ?? '').trim()
+          if (verb === '') {
+            const detail = await callOp('detail', { sessionId: row.sessionId, turns: 1, includeTools: false })
+            const hit = (Array.isArray(detail.attention) ? detail.attention : []).find((item) => item?.kind === 'action-card' && item.callId === callId)
+            verb = String(hit?.action ?? '').trim()
+          }
+          if (verb === '') { await reply('这张行动卡没有动作名，请写明：按 <会话> <callId> <动作名>'); return }
+          const result = await callOp('decide', { sessionId: row.sessionId, callId, verb })
+          await reply(`行动卡结果：${result?.status ?? 'unknown'}${result?.message ? `（${result.message}）` : ''}`)
+          return
+        }
+        case 'model': {
+          const [sessionArg, ...restArgs] = parsed.args
+          const snap = await callOp('snapshot', {})
+          const row = resolveSessionArg(snap.rows, sessionArg)
+          if (!row) { await reply('找不到这个会话。格式：模型 <会话> [provider/model]'); return }
+          if (restArgs.length === 0) {
+            const label = modelLabelOf(row)
+            await reply(`${row.display || row.sessionId} 当前模型：${label || '（未知）'}\n切换：模型 <会话> <provider/model> 或 模型 <会话> <provider> <model>`)
+            return
+          }
+          let provider = ''
+          let model = ''
+          if (restArgs.length >= 2) {
+            provider = restArgs[0]
+            model = restArgs.slice(1).join(' ')
+          } else {
+            const raw = restArgs[0]
+            const cut = raw.indexOf('/')
+            if (cut <= 0 || cut === raw.length - 1) { await reply('格式：模型 <会话> <provider>/<model> 或 模型 <会话> <provider> <model>'); return }
+            provider = raw.slice(0, cut)
+            model = raw.slice(cut + 1)
+          }
+          await reply(`正在切换 ${row.display || row.sessionId} 的模型为 ${provider}/${model}…`)
+          const result = await callOp('model.set', { sessionId: row.sessionId, provider, model })
+          await reply(`已切换为 ${result?.selected?.label || `${provider}/${model}`}${result?.note ? `（${result.note}）` : ''}`)
+          return
+        }
+        case 'watch.add': {
+          const [sessionArg] = parsed.args
+          const sessionId = String(sessionArg ?? '').trim()
+          if (sessionId === '') { await reply('格式：添加 <sessionId>'); return }
+          await callOp('watch.add', { sessionId })
+          await reply(`已加入常用名单：${sessionId}`)
+          return
+        }
+        case 'watch.remove': {
+          const snap = await callOp('snapshot', {})
+          const row = resolveSessionArg(snap.rows, parsed.args[0])
+          if (!row) { await reply('找不到这个会话。格式：移除 <会话>'); return }
+          await callOp('watch.remove', { sessionId: row.sessionId })
+          await reply(`已移出常用名单：${row.display || row.sessionId}`)
+          return
+        }
+        case 'bind':
+          await reply('已经绑定过了。要换绑请先在面板里解绑。')
+          return
+        default:
+          await reply(`不认识的指令。\n${FEISHU_HELP}`)
+      }
+    } catch (err) {
+      await reply(`操作失败：${cleanError(err)}`)
+    }
+  }
+
+  async function sendOverview(chatId) {
+    const client = await withClient()
+    if (!client) { await sendText(chatId, '飞书未连接，无法发送总览图'); return }
+    await sendText(chatId, '正在生成总览图…')
+    const result = await callOp('image.render', { format: 'png' })
+    if (result?.format === 'png' && typeof result.path === 'string' && fs.existsSync(result.path)) {
+      const size = fs.statSync(result.path).size
+      if (size > MAX_IMAGE_BYTES) {
+        await replyWithPath(chatId, result.path)
+        return
+      }
+      const uploaded = await client.im.image.create({ data: { image_type: 'message', image: fs.readFileSync(result.path) } })
+      const imageKey = uploaded?.image_key ?? uploaded?.data?.image_key
+      if (!imageKey) throw new Error('总览图上传失败（没有拿到 image_key）')
+      await sendRaw(client, chatId, 'image', JSON.stringify({ image_key: imageKey }))
+      return
+    }
+    await replyWithPath(chatId, result?.path ?? '')
+  }
+
+  async function replyWithPath(chatId, filePath) {
+    await sendText(chatId, `总览图生成好了，但这台机器没能发送 PNG（可能没有渲染服务或图片过大）。\n文件路径：${filePath}`)
+  }
+
+  async function handleCardAction(data, gen) {
+    if (!isCurrent(gen)) return {}
+    const openId = String(data?.operator?.open_id ?? data?.operator?.openId ?? '').trim()
+    const cfg = settingsOf()
+    if (openId === '' || openId !== cfg.boundOpenId) return {}
+    let value = data?.action?.value ?? data?.value
+    if (typeof value === 'string') {
+      try { value = JSON.parse(value) } catch { value = null }
+    }
+    if (!value || typeof value !== 'object') return {}
+    const chatId = String(data?.context?.open_chat_id ?? data?.context?.openChatId ?? cfg.boundChatId ?? '').trim()
+    const ctxName = String(data?.operator?.name ?? '').trim()
+    void processAction(value, { chatId, openId, ctxName }).catch((err) => {
+      logger?.warn?.(`[dsh-steward] 飞书按钮操作失败：${cleanError(err)}`)
+    })
+    return {}
+  }
+
+  async function processAction(value, ctx) {
+    // 回执和后续卡片优先发回绑定的聊天，避免绑定用户在别的群点了卡片后把面板内容发到群里
+    const chatId = settingsOf().boundChatId || ctx.chatId || ''
+    if (chatId === '') return
+    try {
+      switch (value.a) {
+        case 'panel':
+          await deliverCards(chatId, await renderPanelCards())
+          return
+        case 'list':
+          await deliverCards(chatId, await renderListCards())
+          return
+        case 'summary':
+          await deliverCards(chatId, await renderSummaryCards())
+          return
+        case 'view':
+          if (typeof value.s !== 'string' || value.s === '') return
+          await deliverCards(chatId, await renderDetailCards(value.s, { includeTools: value.full === true }))
+          return
+        case 'ans': {
+          if (typeof value.s !== 'string' || typeof value.c !== 'string') return
+          const answers = [{ id: String(value.q ?? ''), selected: (Array.isArray(value.v) ? value.v : [String(value.v ?? '')]).map(String) }]
+          await submitAnswer({ sessionId: value.s, callId: value.c, answers, chatId })
+          await deliverCards(chatId, await renderDetailCards(value.s, { turns: 5 }))
+          return
+        }
+        case 'decide': {
+          if (typeof value.s !== 'string' || typeof value.c !== 'string') return
+          const result = await callOp('decide', { sessionId: value.s, callId: value.c, verb: String(value.v ?? '') })
+          await sendText(chatId, `行动卡结果：${result?.status ?? 'unknown'}${result?.message ? `（${result.message}）` : ''}`)
+          await deliverCards(chatId, await renderDetailCards(value.s, { turns: 5 }))
+          return
+        }
+        default:
+          return
+      }
+    } catch (err) {
+      try { await sendText(chatId, `操作失败：${cleanError(err)}`) } catch { /* 忽略 */ }
+    }
+  }
+
+  /** 把当前面板推送到绑定的聊天（面板按钮 / 手动触发）。 */
+  async function push(input = {}) {
+    const cfg = settingsOf()
+    if (cfg.boundOpenId === null) return { ok: false, code: 'steward/feishu-unbound', message: '还没有绑定飞书用户：先生成绑定码并在飞书里发送「绑定 <绑定码>」' }
+    if (cfg.boundChatId === null || cfg.boundChatId === '') return { ok: false, code: 'steward/feishu-no-chat', message: '还没有和机器人私聊过：先在飞书里给机器人发一条消息完成绑定' }
+    const client = await withClient()
+    if (!client) return { ok: false, code: 'steward/feishu-not-connected', message: '飞书未连接：先保存 App ID / App Secret 并连上长连接' }
+    const sessionId = typeof input.sessionId === 'string' && input.sessionId.trim() !== '' ? input.sessionId.trim() : ''
+    const cards = sessionId !== '' ? await renderDetailCards(sessionId) : await renderPanelCards()
+    try {
+      const result = await sendCards(client, cfg.boundChatId, cards)
+      return { ok: true, sent: result.count, fallback: result.fallback === true, to: cfg.boundChatId, cards: cards.length }
+    } catch (err) {
+      return { ok: false, code: 'steward/feishu-send-failed', message: `推送失败：${cleanError(err)}` }
+    }
+  }
+
+  return {
+    status,
+    configure,
+    connect,
+    disconnect,
+    push,
+    issueBindCode,
+    unbind,
+    reset,
+    autoConnect,
+    dispose,
+    startQr,
+    cancelQr,
+    onSessionEvent,
+    // 测试/诊断用
+    _internal: {
+      parseCommand,
+      handleInbound: (data) => handleInbound(data, runtime?.generation ?? generation),
+      handleCardAction: (data) => handleCardAction(data, runtime?.generation ?? generation),
+      processAction,
+      settingsOf,
+      status,
+      liveConnection,
+      pollQrOnce,
+      startQr,
+      cancelQr,
+      onSessionEvent,
+      replyRelays,
+      syncQuestions,
+      pushedQuestions,
+      pendingAnswers,
+      questionCalls,
+    },
+  }
+}

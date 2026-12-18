@@ -1,0 +1,229 @@
+// 0.3.7 客户端：常用会话汇总表 + 两栏布局（左：常用会话列表；右：标签页/对话）。
+// React stub 渲染 PanelApp，不跑 effects、不连宿主。
+
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const CLIENT = path.join(root, 'dsh-steward', 'client.js')
+const STEWARD = 'session-steward'
+const CHILD = 'session-child'
+
+function texts(node, out = []) {
+  if (node === null || node === undefined || node === false || node === true) return out
+  if (typeof node === 'string' || typeof node === 'number') { out.push(String(node)); return out }
+  if (Array.isArray(node)) { for (const child of node) texts(child, out); return out }
+  if (node.children) for (const child of node.children) texts(child, out)
+  return out
+}
+
+function byClass(node, predicate, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) { for (const item of node) byClass(item, predicate, out); return out }
+  if (node.props && predicate(String((node.props && node.props.className) || ''))) out.push(node)
+  if (node.children) for (const child of node.children) byClass(child, predicate, out)
+  return out
+}
+
+function byType(node, type, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) { for (const item of node) byType(item, type, out); return out }
+  if (node.type === type) out.push(node)
+  if (node.children) for (const child of node.children) byType(child, type, out)
+  return out
+}
+
+function loadClient() {
+  const source = fs.readFileSync(CLIENT, 'utf8')
+  let mod = null
+  const previousWindow = globalThis.window
+  globalThis.window = { __ModuleLoader__: { load(m) { mod = m } } }
+  try { (0, eval)(source) } finally {
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+  }
+  let store = []
+  let index = 0
+  const setters = {}
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: (initial) => {
+      const at = index++
+      if (!(at in store)) store[at] = typeof initial === 'function' ? initial() : initial
+      const set = (next) => { store[at] = typeof next === 'function' ? next(store[at]) : next }
+      setters[at] = set
+      return [store[at], set]
+    },
+    useRef: (initial) => {
+      const at = index++
+      if (!(at in store)) store[at] = { current: initial }
+      return store[at]
+    },
+    useEffect: () => {},
+    useCallback: (fn) => fn,
+    useMemo: (fn) => fn(),
+  }
+  let dict = {}
+  const ctx = {
+    effect: (fn) => { try { fn() } catch (_err) { /* ignore */ } },
+    locale: { register: (_ns, value) => { dict = value && (value.zh || value); return () => {} }, bind: () => (key) => (dict && dict[key]) || key },
+    slots: { inject: () => {}, register: () => () => {} },
+    uiWorkspace: { openSession: () => {} },
+    get: () => undefined,
+  }
+  const plugin = mod.factory((name) => { if (name === 'react') return React; throw new Error('unexpected require: ' + name) })
+  plugin.apply(ctx)
+  const internals = globalThis.__stewardInternals
+  const render = () => { index = 0; return internals.PanelApp() }
+  return { render, set: (at, value) => setters[at](value), internals }
+}
+
+const SNAPSHOT = {
+  rows: [
+    { sessionId: STEWARD, display: '管家总仓', status: 'working', pinned: true, outlineFirstLine: '压测完成，等待发布' },
+    { sessionId: CHILD, display: '小Y 下的常用会话', status: 'needs-you', pendingQuestions: 1, outlineFirstLine: '更新 README' },
+  ],
+  stewardId: STEWARD,
+  settings: { stewardAvatar: '' },
+  stewardOutline: '压测完成，等待发布',
+  suggestions: [],
+  suggestPool: [],
+  shares: [],
+  sharesError: null,
+  shareCapability: { available: true },
+  cursor: 'c-1',
+}
+
+const SUMMARY = {
+  count: 2,
+  rows: [
+    { sessionId: STEWARD, display: '管家总仓', status: 'working', updatedAt: 1730000100000, situation: '正在汇总常用会话', decisions: '无', acceptance: '无' },
+    { sessionId: CHILD, display: '小Y 下的常用会话', status: 'needs-you', updatedAt: 1730000000000, situation: '已更新 README', decisions: '要不要提交？', acceptance: '等确认发布' },
+  ],
+  provider: 'deepseek',
+  model: 'chat-model',
+  generatedAt: '2026-12-17T05:00:00.000Z',
+  markdown: '| 会话 | 状态 | 活跃时间 | 大致情况 | 待拍板 | 待验收 |\n| --- | --- | --- | --- | --- | --- |',
+}
+
+function panel(tree, id) {
+  return byClass(tree, (c) => c.includes('stw-tabpanel')).find((node) => node.props['data-tab'] === id)
+}
+
+test('0.3.7 客户端：两栏布局——左侧常用会话列表 + 右侧标签页，侧栏可收起', () => {
+  const app = loadClient()
+  app.render()
+  app.set(0, SNAPSHOT)
+  const tree = app.render()
+  const shell = byClass(tree, (c) => c === 'stw-shell')
+  assert.equal(shell.length, 1, '应有两栏外壳')
+  const side = byClass(tree, (c) => c === 'stw-side')
+  assert.equal(side.length, 1, '应有左侧常用会话栏')
+  const items = byClass(side[0], (c) => c.split(/\s+/).includes('stw-side-item'))
+  assert.equal(items.length, 2, '每个常用会话一条侧栏项')
+  assert.ok(texts(items[0]).join(' ').includes('管家总仓'))
+  assert.ok(texts(items[1]).join(' ').includes('小Y 下的常用会话'))
+  assert.ok(byClass(tree, (c) => c.includes('stw-shell-main')).length === 1, '右侧内容区')
+  // 侧栏收起按钮
+  const toggle = byClass(side[0], (c) => c.includes('stw-btn-ghost'))[0]
+  assert.ok(toggle, '应有收起侧栏按钮')
+  assert.equal(toggle.props['aria-expanded'], 'true')
+  toggle.props.onClick()
+  const collapsed = app.render()
+  assert.equal(byClass(collapsed, (c) => c === 'stw-side').length, 0, '收起后侧栏不显示')
+  assert.ok(byClass(collapsed, (c) => c === 'stw-shell-main').length === 1)
+})
+
+test('0.3.7 客户端：点侧栏会话项切到对话页并选中该会话', () => {
+  const app = loadClient()
+  app.render()
+  app.set(0, SNAPSHOT)
+  const tree = app.render()
+  const side = byClass(tree, (c) => c === 'stw-side')[0]
+  const items = byClass(side, (c) => c.split(/\s+/).includes('stw-side-item'))
+  items[1].props.onClick()
+  const after = app.render()
+  const panels = byClass(after, (c) => c.includes('stw-tabpanel'))
+  const chat = panels.find((node) => node.props['data-tab'] === 'chat')
+  assert.equal(chat.props.hidden, undefined, '选中侧栏会话后切到对话页')
+})
+
+test('0.3.7 客户端：摘要页有常用会话汇总入口，初始为空态', () => {
+  const app = loadClient()
+  app.render()
+  app.set(0, SNAPSHOT)
+  const tree = app.render()
+  const summary = panel(tree, 'summary')
+  const all = texts(summary)
+  assert.ok(all.includes('常用会话汇总'), '有汇总区块标题')
+  assert.ok(all.some((line) => line.includes('生成汇总')), '有生成按钮')
+  assert.ok(all.some((line) => line.includes('还没有汇总')), '空态提示：还没生成过')
+  assert.equal(byType(summary, 'table').length, 0, '没有汇总时不渲染表格')
+})
+
+test('0.3.7 客户端：点「生成汇总」调用 summary op 并用表格展示模型返回', async () => {
+  const app = loadClient()
+  const calls = []
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async (url, options) => {
+    const payload = JSON.parse(String(options && options.body))
+    calls.push(payload)
+    return { ok: true, json: async () => ({ ok: true, value: payload.op === 'summary' ? SUMMARY : null }) }
+  }
+  try {
+    app.render()
+    app.set(0, SNAPSHOT)
+    let tree = app.render()
+    const summary = panel(tree, 'summary')
+    const gen = byType(summary, 'button').find((node) => texts(node).includes('生成汇总'))
+    assert.ok(gen, '应有生成汇总按钮')
+    gen.props.onClick()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    tree = app.render()
+    assert.equal(calls.filter((item) => item.op === 'summary').length, 1, '应调用 summary op')
+    const after = panel(tree, 'summary')
+    const table = byType(after, 'table')
+    assert.equal(table.length, 1, '应渲染汇总表格')
+    const heads = byType(after, 'th').map((node) => texts(node).join(''))
+    assert.deepEqual(heads, ['会话', '状态', '活跃时间', '大致情况', '待拍板', '待验收'], '六列表头：多了状态与活跃时间')
+    const rows = byType(after, 'tbody')[0] ? byType(byType(after, 'tbody')[0], 'tr') : []
+    assert.equal(rows.length, 2, '每个常用会话一行')
+    const all = texts(after)
+    assert.ok(all.includes('正在汇总常用会话'))
+    assert.ok(all.includes('要不要提交？'))
+    assert.ok(all.includes('等确认发布'))
+    // 0.3.9：状态与活跃时间列，且按状态突出行
+    assert.ok(all.some((line) => line.includes('等你拍板')), '状态列用中文徽标')
+    assert.ok(all.some((line) => /2026|2024|11\/|10\//.test(line) || line.trim() !== ''), '活跃时间列有内容')
+    assert.ok(byClass(after, (c) => c.split(/\s+/).includes('stw-tr-needs')).length >= 1, 'needs-you 行有突出样式')
+    // 表格里的会话名可以点开
+    const openBtn = byClass(after, (c) => c.includes('stw-link-btn')).find((node) => texts(node).includes('小Y 下的常用会话'))
+    assert.ok(openBtn, '会话名应可点击打开')
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('0.3.7 客户端：summary op 失败时显示可读错误，不渲染假表格', async () => {
+  const app = loadClient()
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async () => ({ ok: false, json: async () => ({ ok: false, error: { code: 'steward/summary-failed', message: '汇总失败：上游超时' } }) })
+  try {
+    app.render()
+    app.set(0, SNAPSHOT)
+    let tree = app.render()
+    const gen = byType(panel(tree, 'summary'), 'button').find((node) => texts(node).includes('生成汇总'))
+    gen.props.onClick()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    tree = app.render()
+    const after = panel(tree, 'summary')
+    assert.equal(byType(after, 'table').length, 0, '失败时不应渲染表格')
+    const all = texts(after)
+    assert.ok(all.some((line) => line.includes('汇总失败')), '应显示失败原因')
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})

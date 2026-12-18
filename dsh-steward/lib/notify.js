@@ -1,0 +1,242 @@
+// dsh-steward / lib/notify.js
+// 0.3.5：子会话完成后自动通知总管家。
+//
+// 监听宿主 session/event 里的 turn/end：
+//   - 目标是总管家名下常用的会话，或它们的 agent 子会话（subagents.listDescendants）；
+//   - 总管家自己的回合结束不触发（否则会自己通知自己，形成循环）；
+//   - 同一会话在冷却时间内只通知一次；短时间多个会话完成时合并成一条通知；
+//   - 通知通过 sessionController.prompt 以 queue 模式发给总管家会话，由总管家决定是否调工具去看、去总结。
+// 默认开启；台账 settings.autoNotify.enabled === false 时关闭。
+
+import { readEvents, readTitle, NO_ABORT_SIGNAL } from './observe.js'
+
+// 合并窗口：等一小会儿把同时完成的会话合并成一条，减少对总管家的打扰
+export const NOTIFY_BATCH_MS = 1200
+// 同一会话的冷却时间：几秒内反复 turn/end 只通知一次
+export const NOTIFY_COOLDOWN_MS = 8000
+// 两次通知之间的最小间隔
+export const NOTIFY_GAP_MS = 1500
+
+function getService(ctx, name) {
+  try {
+    return ctx && typeof ctx.get === 'function' ? ctx.get(name) ?? null : null
+  } catch {
+    return null
+  }
+}
+
+function textOfContent(content) {
+  if (!content) return ''
+  if (typeof content === 'string') return content
+  const blocks = Array.isArray(content) ? content : Array.isArray(content.content) ? content.content : []
+  return blocks
+    .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n')
+}
+
+function reasonKind(reason) {
+  if (typeof reason === 'string') return reason
+  if (reason && typeof reason === 'object') {
+    if (typeof reason.kind === 'string') return reason.kind
+    if (typeof reason.message === 'string') return reason.message
+  }
+  return 'completed'
+}
+
+/** 把一批完成的会话排成一条可读通知。 */
+export function formatCompletionNotice(items) {
+  const list = Array.isArray(items) ? items.filter((item) => item && typeof item.sessionId === 'string' && item.sessionId !== '') : []
+  if (list.length === 0) return ''
+  const lines = [
+    `[自动通知] ${list.length} 个子会话刚刚完成了一轮，请查看并总结进展。`,
+    '需要细节时用 steward_detail 读会话内容；已经总结过就不必重复打扰用户。',
+  ]
+  for (const item of list) {
+    const label = item.label && item.label !== item.sessionId ? `${item.label}（${item.sessionId}）` : item.sessionId
+    const kind = item.reason && item.reason !== 'completed' ? `，结束原因 ${item.reason}` : ''
+    lines.push(`- ${label}${kind}`)
+  }
+  return lines.join('\n')
+}
+
+export function createAutoNotify({ getCtx, ledger, logger }) {
+  let timer = null
+  let flushing = false
+  let lastPromptAt = 0
+  const pending = new Map()
+  const lastNotified = new Map()
+  const lastAssistant = new Map()
+  const lastTurn = new Map()
+  let disposed = false
+
+  const enabled = () => {
+    const settings = ledger.snapshot().settings
+    return !(settings && settings.autoNotify && settings.autoNotify.enabled === false)
+  }
+
+  /**
+   * 宿主 subagent/end：子代理运行结束。只关心「常用会话（及其子会话）」下面的子代理；
+   * 总管家自己直接派出的子代理不通知——它的结果本来就会回到总管家，再通知会形成自激循环。
+   */
+  function onSubagentEnd(info) {
+    if (disposed || !info || typeof info !== 'object') return
+    if (!enabled()) return
+    const id = typeof info.id === 'string' ? info.id : ''
+    const parent = typeof info.parentSessionId === 'string' ? info.parentSessionId : ''
+    if (id === '' || parent === '') return
+    const stewardId = ledger.snapshot().settings.stewardId ?? null
+    if (!stewardId || id === stewardId) return
+    // 防循环：总管家自己派的子代理完成后不再回头通知总管家
+    if (parent === stewardId) return
+    const reply = textOfContent(info.lastAssistantMessage)
+    pending.set(id, {
+      sessionId: id,
+      turn: null,
+      reason: reasonKind(info.stopReason),
+      reply,
+      parent,
+      via: 'subagent',
+    })
+    if (timer === null) timer = setTimeout(() => { void flush() }, NOTIFY_BATCH_MS)
+  }
+
+  async function watchedTargets(ctx) {
+    const ids = new Set(Object.keys(ledger.snapshot().watch ?? {}))
+    const subagents = getService(ctx, 'subagents')
+    if (subagents?.listDescendants) {
+      for (const id of [...ids]) {
+        try {
+          const entries = await subagents.listDescendants(id, NO_ABORT_SIGNAL)
+          for (const entry of Array.isArray(entries) ? entries : []) {
+            const childId = entry?.sessionId ?? entry?.id
+            if (typeof childId === 'string' && childId !== '') ids.add(childId)
+          }
+        } catch {
+          /* 目录读不到就只按常用名单算 */
+        }
+      }
+    }
+    return ids
+  }
+
+  function recordAssistant(sessionId, text) {
+    if (typeof text === 'string' && text.trim() !== '') lastAssistant.set(sessionId, text)
+  }
+
+  async function flush() {
+    timer = null
+    if (disposed || flushing) return
+    flushing = true
+    try {
+      const ctx = getCtx()
+      const stewardId = ledger.snapshot().settings.stewardId ?? null
+      if (!stewardId) {
+        pending.clear()
+        return
+      }
+      if (!enabled()) {
+        pending.clear()
+        return
+      }
+      const controller = getService(ctx, 'sessionController')
+      if (!controller?.prompt) {
+        pending.clear()
+        return
+      }
+      const allowed = await watchedTargets(ctx)
+      const now = Date.now()
+      const items = []
+      for (const [sessionId, info] of [...pending.entries()]) {
+        pending.delete(sessionId)
+        if (sessionId === stewardId) continue
+        // subagent/end 到达时该子代理可能已经从目录里消失：父会话在常用范围内也算
+        if (!allowed.has(sessionId) && !(info.parent && allowed.has(info.parent))) continue
+        const previous = lastNotified.get(sessionId)
+        if (previous && previous.turn === info.turn && now - previous.at < NOTIFY_COOLDOWN_MS) continue
+        if (previous && info.turn === null && now - previous.at < NOTIFY_COOLDOWN_MS) continue
+        // 通知正文不再塞「最后回复」全文（会很长、还带 Markdown 链接，灌进总管家会话里很吵）。
+        // 这里不再为回复额外读一份事件流；总管家收到通知后自己用 steward_detail 看细节。
+        const reply = info.reply ?? ''
+        const alias = ledger.snapshot().watch?.[sessionId]?.alias
+        let label = typeof alias === 'string' && alias.trim() !== '' ? alias.trim() : null
+        if (!label) {
+          const title = await readTitle(ctx, sessionId, null)
+          label = typeof title === 'string' && title.trim() !== '' ? title.trim() : sessionId
+        }
+        lastNotified.set(sessionId, { turn: info.turn, at: now })
+        items.push({ sessionId, label, reason: info.reason, reply })
+      }
+      if (items.length === 0) return
+      const text = formatCompletionNotice(items)
+      if (text === '') return
+      // 两次通知之间留出间隔，避免连续轰炸总管家
+      const wait = Math.max(0, lastPromptAt + NOTIFY_GAP_MS - Date.now())
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait))
+      if (disposed) return
+      lastPromptAt = Date.now()
+      try {
+        await controller.prompt(
+          {
+            requestId: `steward-auto-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+            sessionId: stewardId,
+            mode: 'queue',
+            content: [{ type: 'text', text }],
+            clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          },
+          NO_ABORT_SIGNAL,
+        )
+        try {
+          await ledger.audit({ action: 'auto-notify', target: stewardId, after: { sessions: items.map((item) => item.sessionId) }, confirmation: 'n/a' })
+        } catch {
+          /* 审计失败不影响通知 */
+        }
+      } catch (err) {
+        logger?.warn?.(`steward: auto-notify failed: ${err?.message ?? String(err)}`)
+      }
+    } catch (err) {
+      logger?.warn?.(`steward: auto-notify flush failed: ${err?.message ?? String(err)}`)
+    } finally {
+      flushing = false
+      if (!disposed && pending.size > 0 && timer === null) timer = setTimeout(() => { void flush() }, NOTIFY_BATCH_MS)
+    }
+  }
+
+  function onSessionEvent(session, event) {
+    if (disposed || !event || typeof event !== 'object') return
+    const sessionId = session?.id
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    const stewardId = ledger.snapshot().settings.stewardId ?? null
+    if (stewardId && sessionId === stewardId) return
+    if (event.type === 'assistant/message') {
+      const text = textOfContent(event.data?.message?.content ?? event.data?.content)
+      if (text.trim() !== '') recordAssistant(sessionId, text)
+      return
+    }
+    if (event.type !== 'turn/end') return
+    if (!enabled()) return
+    const turn = typeof event.data?.turn === 'number' ? event.data.turn : null
+    if (turn !== null && lastTurn.get(sessionId) === turn) return
+    if (turn !== null) lastTurn.set(sessionId, turn)
+    const reply = lastAssistant.get(sessionId) ?? ''
+    lastAssistant.delete(sessionId)
+    pending.set(sessionId, {
+      sessionId,
+      turn,
+      reason: reasonKind(event.data?.reason),
+      reply,
+    })
+    if (timer === null) timer = setTimeout(() => { void flush() }, NOTIFY_BATCH_MS)
+  }
+
+  function dispose() {
+    disposed = true
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+    pending.clear()
+  }
+
+  return { onSessionEvent, onSubagentEnd, flush, dispose, enabled, pending }
+}

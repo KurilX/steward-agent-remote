@@ -1,14 +1,15 @@
 // dsh-steward / lib/tools.js
-// 模型面的 11 个工具。全部注册在 ctx.tools 上，用 when 限定「只有总管家会话可见」。
+// 模型面的 12 个工具。全部注册在 ctx.tools 上，用 when 限定「只有总管家会话可见」。
 //
 // 约定：
 // - 读工具直接执行；写工具里 ask/answer/decide 属于「一次执行类」直接执行；
 //   model/share/adopt 属于「二次确认类」，不带 confirmToken 时只回计划 + 口令。
 
-import { clip, buildRows, buildDetail, detectAttention } from './observe.js'
-import { buildOutlineMaterial, draftOutline, outlineKey } from './outline.js'
+import { clip, buildRows, buildDetail, detectAttention, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
+import { buildOutlineMaterial, draftOutline, outlineKey, generateOutline } from './outline.js'
+import { generateSessionSummaries } from './summary.js'
 import { answerQuestion, decideCard } from './act.js'
-import { createStewardShare, errorText } from './share.js'
+import { createStewardShare, errorText, probeLiveshare } from './share.js'
 
 const READ_TIMEOUT = 30_000
 const RENDER_TIMEOUT = 60_000
@@ -52,7 +53,7 @@ function ok(schemaProps, extra = {}) {
 }
 
 export function createTools(deps) {
-  const { getCtx, ledger, confirms, getStewardId, setStewardId, renderOverview, share, logger } = deps
+  const { getCtx, ledger, confirms, getStewardId, setStewardId, renderOverview, share, feishu, logger } = deps
 
   const disposers = []
 
@@ -80,6 +81,35 @@ export function createTools(deps) {
       return rows.filter((row) => row.status === 'needs-you' || row.pendingInput.length > 0)
     }
     return rows
+  }
+
+  // ─────────────────────────── 0.4.4 常用会话范围 ───────────────────────────
+  // 总管家只能查看 / 操作常用名单里的会话及其子会话；范围外一律拒绝，不读不写不审计。
+  // 总管家自己的会话也算在范围内（否则没法看自己的待答提问）。
+  async function allowedSessionIds() {
+    const ids = new Set()
+    const stewardId = getStewardId()
+    if (typeof stewardId === 'string' && stewardId !== '') ids.add(stewardId)
+    const state = ledger.snapshot()
+    const subagents = getCtx().get?.('subagents')
+    for (const entry of Object.values(state.watch ?? {})) {
+      const rootId = typeof entry?.sessionId === 'string' ? entry.sessionId : ''
+      if (rootId === '') continue
+      ids.add(rootId)
+      if (!subagents?.listDescendants) continue
+      try {
+        const list = await subagents.listDescendants(rootId, NO_ABORT_SIGNAL)
+        for (const desc of Array.isArray(list) ? list : []) {
+          if (desc?.kind === 'child' && typeof desc.id === 'string' && desc.id !== '') ids.add(desc.id)
+        }
+      } catch { /* 目录读不到时只放宽到顶层 */ }
+    }
+    return ids
+  }
+
+  function outOfScopeMessage(toolName, sessionId, ids) {
+    if (typeof sessionId !== 'string' || sessionId === '' || ids.has(sessionId)) return ''
+    return `${toolName}：会话 ${sessionId} 不在常用会话范围内（总管家只能查看/操作常用名单及其子会话）。如认为值得盯，先用 steward_watch 的 suggest 动作记一条建议，等用户在面板批准。`
   }
 
   // ─────────────────────────── steward_overview ───────────────────────────
@@ -114,7 +144,7 @@ export function createTools(deps) {
           summary:
             only === 'attention'
               ? '目前没有需要你介入的会话。'
-              : '常用名单还是空的。用 steward_watch 的 add 动作把要盯的会话加进来。',
+              : '常用名单还是空的。用 steward_watch 的 suggest 动作记下想盯的会话，等用户在面板上批准后再加入。',
         }
       }
       const lines = rows.map((row, index) => {
@@ -131,11 +161,83 @@ export function createTools(deps) {
     presentCall: () => ({ card: 'generic', title: '查看会话总览', kind: 'read' }),
   })
 
+  // ─────────────────────────── steward_summary ───────────────────────────
+  // 0.3.7：用户问「常用会话都在干啥 / 什么情况 / 要汇总」时，总管家用它生成一张
+  // 每个常用会话一行的表格：大致情况 / 待拍板 / 待验收。内容全部由模型（LLM）生成。
+  register({
+    name: 'steward_summary',
+    description:
+      '汇总常用会话的执行情况：让模型逐个读常用会话最近几轮对话，输出一张 Markdown 表格，每个常用会话一行，列为「大致情况 / 待拍板 / 待验收」。用户问各会话在干啥、什么情况、要汇总时用这个工具，直接把返回的表格贴给用户，不要自己写脚本拼内容。结果会自动保存到台账，面板摘要页刷新后仍能看到同一份汇总。',
+    parameters: {
+      session: { type: 'string', description: '可选：用哪个会话的模型来生成（默认用总管家或第一个常用会话的模型）。' },
+    },
+    output: {
+      ...ok({
+        count: { type: 'integer', required: true },
+        markdown: { type: 'string', required: true },
+        rows: { type: 'array', required: true, items: { type: 'object', additionalProperties: true, properties: {} } },
+        provider: { type: 'string', required: true },
+        model: { type: 'string', required: true },
+        generatedAt: { type: 'string', required: true },
+        generatedBy: { type: 'string', required: true },
+      }),
+      render: (_args, value) => textBlocks(value.markdown),
+    },
+    timeoutMs: RENDER_TIMEOUT,
+    isConcurrencySafe: () => false,
+    async execute(args) {
+      const entries = await watchedEntries()
+      if (entries.length === 0) throw new Error('常用名单还是空的，没有可汇总的会话')
+      const rows = await buildRows(getCtx(), entries)
+      const targets = rows.map((row) => ({
+        sessionId: row.sessionId,
+        display: row.display || row.sessionId,
+        status: row.status,
+        modelLabel: row.model ? (row.model.label || [row.model.provider, row.model.model].filter(Boolean).join('/')) : '',
+        pendingQuestions: row.pendingQuestions ?? 0,
+        pendingCards: row.pendingCards ?? 0,
+        queueCount: row.queueCount ?? 0,
+        updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : null,
+      }))
+      const anchor = (typeof args.session === 'string' && args.session.trim() !== '')
+        ? args.session.trim()
+        : (getStewardId() || targets[0].sessionId)
+      if (!(await allowedSessionIds()).has(anchor)) {
+        const denied = `steward_summary：会话 ${anchor} 不在常用会话范围内，不能读取也不能用它生成汇总。`
+        return { count: 0, markdown: denied, rows: [], provider: '', model: '', generatedAt: '', generatedBy: '' }
+      }
+      const result = await generateSessionSummaries(getCtx(), targets, { anchorSessionId: anchor })
+      // 0.4.1：工具生成的结果与面板手动生成走同一个落库位置，刷新 / 重开面板后仍能看到；
+      // 之前这里只返回结果不写台账，总管家“汇总”完面板摘要页还是空的，用户只能再点一次按钮。
+      const stored = { ...result, generatedBy: 'manual' }
+      await ledger.mutate((s) => {
+        s.digest = s.digest && typeof s.digest === 'object' ? s.digest : {}
+        s.digest.summary = stored
+      })
+      await ledger.audit({
+        action: 'summary',
+        target: 'steward',
+        after: { count: stored.count, provider: stored.provider, model: stored.model, generatedAt: stored.generatedAt, by: 'tool' },
+        confirmation: 'n/a',
+      })
+      return {
+        count: result.count,
+        markdown: result.markdown,
+        rows: result.rows,
+        provider: result.provider,
+        model: result.model,
+        generatedAt: result.generatedAt,
+        generatedBy: stored.generatedBy,
+      }
+    },
+    presentCall: () => ({ card: 'generic', title: '汇总常用会话', kind: 'read' }),
+  })
+
   // ─────────────────────────── steward_watch ───────────────────────────
   register({
     name: 'steward_watch',
     description:
-      '维护「常用会话名单」：add 加入、remove 移出、list 列出、rename 改别名、suggest 记一条建议（不会自动加入，等用户决定）。名单是总管家的唯一数据来源。',
+      '维护「常用会话名单」：add 加入（必须用户批准，带确认口令才写入）、remove 移出、list 列出、rename 改别名、suggest 记一条建议（不会自动加入，等用户决定）。名单是总管家的唯一数据来源；范围外的会话只能用 suggest 提建议，不能直接 add。',
     parameters: {
       action: {
         type: 'string',
@@ -147,6 +249,7 @@ export function createTools(deps) {
       alias: { type: 'string', description: '给会话起的短名，或 suggest 时的建议理由说明。' },
       reason: { type: 'string', description: 'suggest 时为什么建议加它。' },
       pinned: { type: 'boolean', description: 'add 时是否置顶。' },
+      confirmToken: { type: 'string', description: 'add 的二次确认口令；不带就先返回计划 + 口令，不写名单。' },
     },
     output: {
       ...ok({
@@ -180,10 +283,12 @@ export function createTools(deps) {
 
       if (action === 'remove') {
         const existed = Boolean(ledger.snapshot().watch[sessionId])
-        await ledger.mutate((state) => {
-          delete state.watch[sessionId]
-        })
-        await ledger.audit({ action: 'unwatch', target: sessionId, confirmation: 'n/a' })
+        if (existed) {
+          await ledger.mutate((state) => {
+            delete state.watch[sessionId]
+          })
+          await ledger.audit({ action: 'unwatch', target: sessionId, confirmation: 'n/a' })
+        }
         return {
           done: existed,
           message: existed ? `已把 ${sessionId} 移出常用名单。` : `${sessionId} 本来就不在名单里。`,
@@ -235,6 +340,23 @@ export function createTools(deps) {
           items: [],
         }
       }
+      if (state.watch[sessionId]) {
+        return { done: true, message: `${sessionId} 已经在常用名单里了。`, items: [] }
+      }
+      // 0.4.4：新增常用会话必须用户批准：先返回计划 + 口令，带有效口令才写名单。
+      const check = confirms.consume(args.confirmToken, 'watch')
+      if (!check.ok || (check.payload && check.payload.sessionId !== sessionId)) {
+        const token = confirms.issue('watch', { sessionId, alias: alias || null, pinned: args.pinned === true })
+        return {
+          done: false,
+          message: [
+            `要执行：把会话 ${sessionId} 加入常用名单${alias ? `，名字「${alias}」` : ''}。`,
+            '影响：加入后总管家就可以查看并操作这个会话（以及它的子会话）；名单是总管家唯一的数据来源。',
+            `请先向用户说明并征得同意。同意后带 confirmToken:"${token}" 重新调用。`,
+          ].join('\n'),
+          items: [],
+        }
+      }
       await ledger.mutate((s) => {
         const existing = s.watch[sessionId]
         s.watch[sessionId] = {
@@ -253,7 +375,7 @@ export function createTools(deps) {
         action: 'watch',
         target: sessionId,
         after: { addedBy: 'manual', alias: alias || null },
-        confirmation: 'n/a',
+        confirmation: 'twice',
       })
       return {
         done: true,
@@ -275,7 +397,7 @@ export function createTools(deps) {
       '看某个会话最近几轮到底说了什么、做了什么工具、哪里失败了。用来回答「它现在在忙什么」「为什么卡住了」。',
     parameters: {
       session: { type: 'string', required: true, description: '会话 id。' },
-      turns: { type: 'integer', description: '看最近几轮，默认 6，最多 20。' },
+      turns: { type: 'integer', description: '看最近几轮，默认 6，最多 500。' },
       includeTools: { type: 'boolean', description: '是否展开工具调用与结果，默认 false。' },
     },
     output: {
@@ -292,6 +414,10 @@ export function createTools(deps) {
     isConcurrencySafe: () => false,
     async execute(args) {
       const sessionId = String(args.session ?? '').trim()
+      const denied = outOfScopeMessage('steward_detail', sessionId, await allowedSessionIds())
+      if (denied !== '') {
+        return { sessionId, turns: [], totalTurns: 0, includeTools: false, transcript: [], text: denied, truncated: false }
+      }
       const detail = await buildDetail(getCtx(), sessionId, {
         turns: typeof args.turns === 'number' ? args.turns : 6,
         includeTools: args.includeTools === true,
@@ -310,13 +436,13 @@ export function createTools(deps) {
   register({
     name: 'steward_outline',
     description:
-      '提纲。get 读已经存下的提纲；generate 先返回「提纲素材」（最近几轮原文 + 待处理迹象），你把提纲写好后再用 save 存回去。第一版按需生成，不做后台自动算。',
+      '提纲。get 读已经存下的提纲；generate 直接用模型总结会话最近几轮，返回提纲文本（模型不可用时回退为素材 + 骨架）；可以改完再用 save 存回去。',
     parameters: {
       session: { type: 'string', required: true, description: '会话 id。' },
       action: {
         type: 'string',
         enum: ['get', 'generate', 'save'],
-        description: 'get 读、generate 取素材、save 存。默认 get。',
+        description: 'get 读、generate 让模型总结、save 存。默认 get。',
       },
       outline: { type: 'string', description: 'save 时的提纲正文。' },
       turnsCovered: { type: 'integer', description: 'save 时这份提纲覆盖到第几轮。' },
@@ -336,6 +462,8 @@ export function createTools(deps) {
     async execute(args) {
       const sessionId = String(args.session ?? '').trim()
       const action = args.action === 'generate' || args.action === 'save' ? args.action : 'get'
+      const denied = outOfScopeMessage('steward_outline', sessionId, await allowedSessionIds())
+      if (denied !== '') return { action, outline: '', material: '', stale: false, message: denied }
       const state = ledger.snapshot()
       const stored = state.outline[sessionId]
 
@@ -377,21 +505,26 @@ export function createTools(deps) {
         return { action, outline, material: '', stale: false, message: `提纲已存下（覆盖第 ${turnsCovered} 轮）。` }
       }
 
-      // generate
+      // generate（0.3.5：直接走真实模型总结；模型不可用时回退为素材 + 骨架，让总管家自己写）
       const detail = await buildDetail(getCtx(), sessionId, { turns: 8, includeTools: false })
       const attention = await detectAttention(getCtx(), sessionId)
       const material = buildOutlineMaterial(detail, attention)
-      const draft = draftOutline(detail, attention)
+      let outline = ''
+      let modelNote = ''
+      try {
+        const result = await generateOutline(getCtx(), sessionId, { detail, attention })
+        outline = result.outline
+        modelNote = `已由模型 ${result.provider}/${result.model} 生成提纲：\n\n${outline}\n\n可以再用 steward_outline({action:"save", outline:"…"}) 修订后存回去。`
+      } catch (err) {
+        outline = draftOutline(detail, attention)
+        modelNote = `模型生成提纲失败（${err?.message ?? String(err)}），下面是骨架，请据此整理成「目标 / 已完成 / 正在做 / 阻碍」四节提纲（每节以对应标签开头；每节内按项目分点，每个项目单独一行、以「- 【项目名】」开头，不同项目不要合并），然后用 steward_outline({action:"save", outline:"…"}) 存回去。`
+      }
       return {
         action,
-        outline: draft,
+        outline,
         material,
         stale: false,
-        message: [
-          '下面是素材，请据此写 3–6 行提纲（目标/已做/在做/卡点），然后用 steward_outline({action:"save", outline:"…"}) 存回去。',
-          '',
-          material,
-        ].join('\n'),
+        message: modelNote,
       }
     },
     presentCall: (args) => ({ card: 'generic', title: `提纲：${args.action ?? 'get'}`, kind: 'read' }),
@@ -419,19 +552,25 @@ export function createTools(deps) {
     isConcurrencySafe: () => false,
     async execute(args) {
       const sessionId = String(args.session ?? '').trim()
+      const denied = outOfScopeMessage('steward_ask', sessionId, await allowedSessionIds())
+      if (denied !== '') return { accepted: false, sessionId, message: denied }
       const text = String(args.text ?? '')
       const mode = args.mode === 'steer' ? 'steer' : 'queue'
       if (text.trim() === '') throw new Error('steward_ask 需要非空的 text')
       const controller = getCtx().get('sessionController')
       const requestId = `steward-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
       try {
-        await controller.prompt({
-          requestId,
-          sessionId,
-          mode,
-          content: [{ type: 'text', text }],
-          clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-        })
+        // signal 是宿主的必填参数（正文第一行 signal.throwIfAborted()）
+        await controller.prompt(
+          {
+            requestId,
+            sessionId,
+            mode,
+            content: [{ type: 'text', text }],
+            clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          },
+          NO_ABORT_SIGNAL,
+        )
       } catch (err) {
         return { accepted: false, sessionId, message: `发送失败：${err?.code ?? ''} ${err?.message ?? String(err)}` }
       }
@@ -477,6 +616,8 @@ export function createTools(deps) {
     isConcurrencySafe: () => false,
     async execute(args) {
       const sessionId = String(args.session ?? '').trim()
+      const denied = outOfScopeMessage('steward_decide', sessionId, await allowedSessionIds())
+      if (denied !== '') return { status: 'refused', message: denied }
       const callId = String(args.callId ?? '').trim()
       const verb = String(args.verb ?? '').trim()
       const payload = args.payload && typeof args.payload === 'object' ? args.payload : undefined
@@ -526,6 +667,8 @@ export function createTools(deps) {
     isConcurrencySafe: () => false,
     async execute(args) {
       const sessionId = String(args.session ?? '').trim()
+      const denied = outOfScopeMessage('steward_answer', sessionId, await allowedSessionIds())
+      if (denied !== '') return { status: 'refused', message: denied }
       const callId = String(args.callId ?? '').trim()
       if (callId === '') throw new Error('steward_answer 需要 callId')
       const raw = Array.isArray(args.answers) ? args.answers : []
@@ -552,7 +695,7 @@ export function createTools(deps) {
   register({
     name: 'steward_model',
     description:
-      '查看可切换的模型目录（list）、看某会话当前模型（get）、给某会话切模型（set，二次确认）。注意：宿主切会话模型时会顺手把全局默认也存一次，所以 set 之后要跟用户说明这一点。',
+      '查看可切换的模型目录（list）、看某会话当前模型（get）、给某会话切模型（set，二次确认）。常用会话和它的子代理会话都能切：普通会话走宿主 sessionController.selectModel（会顺手把全局默认也存一次，set 之后要跟用户说明这一点）；子代理会话走 subagents.selectModel（只改这一个子代理，不动全局默认）。只在用户明确要求切换某个会话/子代理的模型时才调 set，不要自己主动改。',
     parameters: {
       action: { type: 'string', enum: ['list', 'get', 'set'], required: true, description: '要做的动作。' },
       session: { type: 'string', description: 'get/set 时的会话 id。' },
@@ -577,7 +720,8 @@ export function createTools(deps) {
       const controller = getCtx().get('sessionController')
 
       if (action === 'list') {
-        const catalog = await controller.modelCatalog()
+        // 宿主真实入口是 modelController.catalog()（0.3.1 修）
+        const catalog = await readModelCatalog(getCtx())
         const lines = []
         lines.push(`全局默认：${catalog.default?.provider ?? '?'} / ${catalog.default?.model ?? '?'}`)
         for (const group of catalog.groups ?? []) {
@@ -594,9 +738,11 @@ export function createTools(deps) {
 
       const sessionId = String(args.session ?? '').trim()
       if (sessionId === '') return { action, done: false, message: 'get/set 需要带 session。', catalog: {} }
+      const denied = outOfScopeMessage('steward_model', sessionId, await allowedSessionIds())
+      if (denied !== '') return { action, done: false, message: denied, catalog: {} }
 
       if (action === 'get') {
-        const value = await controller.list({})
+        const value = await controller.list({}, NO_ABORT_SIGNAL)
         const row = (value.items ?? []).find((item) => item.sessionId === sessionId)
         if (!row) return { action, done: false, message: `找不到会话 ${sessionId}。`, catalog: {} }
         const sel = row.projections?.values?.modelSelection
@@ -633,25 +779,27 @@ export function createTools(deps) {
         }
       }
       try {
-        const result = await controller.selectModel({
-          sessionId,
+        const result = await setSessionModel(getCtx(), sessionId, {
           provider,
           model,
           ...(typeof args.reasoningEffort === 'string' && args.reasoningEffort !== ''
             ? { reasoningEffort: args.reasoningEffort }
             : {}),
         })
+        if (!result.ok) {
+          return { action, done: false, message: `${result.message}（${result.code}）`, catalog: {} }
+        }
         await ledger.audit({
           action: 'model',
           target: sessionId,
           before: check.payload,
-          after: { provider, model, selected: result?.selected },
+          after: { provider, model, selected: result.selected, kind: result.kind },
           confirmation: 'twice',
         })
         return {
           action,
           done: true,
-          message: `已执行：${plan}。注意全局默认也已被顺带更新。`,
+          message: `已执行：${plan}。${result.note}`,
           catalog: {},
         }
       } catch (err) {
@@ -686,7 +834,11 @@ export function createTools(deps) {
     async execute(args) {
       const action = ['list', 'stop', 'test'].includes(args.action) ? args.action : 'create'
       const shares = getCtx().get('liveshareShares')
-      if (!shares) return { done: false, message: '这个 profile 没装 liveshare 能力，手机入口不可用。', link: '' }
+      if (!shares) {
+        // 0.3（US-001）：探测结果带阶段，明确指出是没装/没启用还是服务出错，不笼统说「不可用」。
+        const probe = await probeLiveshare(shares)
+        return { done: false, message: `${probe.message}（阶段 ${probe.stage}）`, link: '' }
+      }
 
       if (action === 'list') {
         try {
@@ -696,7 +848,7 @@ export function createTools(deps) {
           const lines = items.map((share) => `- ${share.shareId} · ${share.link ?? '(无链接)'} · 会话 ${share.sessionId ?? '?'}`)
           return { done: true, message: ['现有分享：', ...lines].join('\n'), link: '' }
         } catch (err) {
-          return { done: false, message: `读分享列表失败：${err?.message ?? String(err)}`, link: '' }
+          return { done: false, message: `读分享列表失败（阶段 list）：${errorText(err)}`, link: '' }
         }
       }
 
@@ -708,7 +860,7 @@ export function createTools(deps) {
           await ledger.audit({ action: 'share', target: shareId, after: { stopped: true }, confirmation: 'n/a' })
           return { done: true, message: `已停止分享 ${shareId}，原链接立即失效。`, link: '' }
         } catch (err) {
-          return { done: false, message: `停止失败：${err?.message ?? String(err)}`, link: '' }
+          return { done: false, message: `停止失败（阶段 stop）：${errorText(err)}`, link: '' }
         }
       }
 
@@ -721,7 +873,7 @@ export function createTools(deps) {
             link: '',
           }
         } catch (err) {
-          return { done: false, message: `relay 自检失败：${err?.message ?? String(err)}`, link: '' }
+          return { done: false, message: `relay 自检失败（阶段 test-relay）：${errorText(err)}`, link: '' }
         }
       }
 
@@ -750,7 +902,14 @@ export function createTools(deps) {
       }
       try {
         const result = await createStewardShare({ service: shares, ledger, stewardId, mode, ttlMinutes, logger })
-        if (!result.ok) return { done: false, message: result.error.message, link: '' }
+        if (!result.ok) {
+          // 阶段 + 错误码都写出来，和面板的诊断口径一致（US-001）。
+          return {
+            done: false,
+            message: `${result.error.message}（阶段 ${result.error.details?.stage ?? 'unknown'}，${result.error.code}）`,
+            link: '',
+          }
+        }
         const { created, capabilities, warnings, others } = result
         await ledger.audit({
           action: 'share',
@@ -763,7 +922,7 @@ export function createTools(deps) {
           created?.link ?? '(没有返回链接)',
         ]
         if (warnings.length > 0) {
-          lines.push('', '⚠ 这次分享没有完全就绪：', ...warnings.map((item) => `- ${item}`))
+          lines.push('', '注意：这次分享没有完全就绪：', ...warnings.map((item) => `- ${item}`))
           lines.push('链接本身已创建；可先打开链接试试，或停止该分享后重试。')
         } else {
           lines.push('', '已授权手机 viewer 的面板 Remote（steward/call）。扫码或打开链接进入总管家面板。')
@@ -774,10 +933,85 @@ export function createTools(deps) {
           link: created?.link ?? '',
         }
       } catch (err) {
-        return { done: false, message: `创建失败：${errorText(err)}`, link: '' }
+        return { done: false, message: `创建失败（阶段 create）：${errorText(err)}`, link: '' }
       }
     },
     presentCall: (args) => ({ card: 'generic', title: `手机分享：${args.action ?? 'create'}`, kind: 'other' }),
+  })
+
+  // ─────────────────────────── steward_feishu（0.4.0）───────────────────────────
+  register({
+    name: 'steward_feishu',
+    description:
+      '把总管家面板推到飞书机器人，并在飞书里操控。只有绑定的飞书用户能看和操作。' +
+      'action=status 查看状态；push 把完整面板（提纲、汇总、常用列表、待你拍板）推到绑定聊天；' +
+      'bind 生成一次性绑定码（用户在飞书私聊机器人发「绑定 <码>」完成绑定）；push_session 推某个会话详情；' +
+      'unbind 解绑；disconnect 断开长连接。',
+    parameters: {
+      action: { type: 'string', enum: ['status', 'push', 'push_session', 'bind', 'unbind', 'disconnect'], description: '默认 status。' },
+      session: { type: 'string', description: 'push_session 时的会话 id。' },
+    },
+    output: {
+      ...ok({
+        done: { type: 'boolean', required: true },
+        message: { type: 'string', required: true },
+      }),
+      render: (_args, value) => textBlocks(value.message),
+    },
+    timeoutMs: RENDER_TIMEOUT,
+    isConcurrencySafe: () => false,
+    async execute(args) {
+      if (!feishu) return { done: false, message: '飞书通道未初始化。' }
+      const action = ['push', 'push_session', 'bind', 'unbind', 'disconnect'].includes(args.action) ? args.action : 'status'
+      if (action === 'status') {
+        const s = feishu.status()
+        const stateLabel = { connected: '已连接', connecting: '连接中', stopped: '已停止', error: '出错', unconfigured: '未配置' }[s.state] || s.state
+        const lines = [
+          `飞书状态：${stateLabel}`,
+          `App ID：${s.appId || '（未配置）'}`,
+          `平台：${s.domain === 'lark' ? 'Lark 国际版' : '飞书中国版'}`,
+          `凭据：${s.hasSecret ? '已保存（不回显）' : '未保存'}`,
+          s.bot ? `机器人：${s.bot.name || ''}（${s.bot.openId}）` : '',
+          s.bound ? `绑定用户：${s.bound.openId}` : '绑定用户：未绑定',
+          s.sdkAvailable === false ? 'SDK：这台机器上没有 @larksuiteoapi/node-sdk' : '',
+          s.lastError ? `最近错误：${s.lastError}` : '',
+          s.bindCode ? `当前绑定码：${s.bindCode.code}（10 分钟内有效，给用户在飞书里发「绑定 ${s.bindCode.code}」）` : '',
+        ].filter(Boolean)
+        return { done: true, message: lines.join('\n') }
+      }
+      if (action === 'bind') {
+        if (!getStewardId()) return { done: false, message: '还没设总管家。' }
+        const result = await feishu.issueBindCode()
+        await ledger.audit({ action: 'feishu-bind-code', target: 'feishu', after: { expiresAt: result.expiresAt }, confirmation: 'n/a' })
+        return {
+          done: true,
+          message: `绑定码：${result.code}（10 分钟内有效）。请在飞书里私聊机器人，发送：绑定 ${result.code}。绑定后只有这个人能看面板和操作。`,
+        }
+      }
+      if (action === 'push') {
+        const result = await feishu.push({})
+        await ledger.audit({ action: 'feishu-push', target: 'panel', after: { ok: result.ok === true, sent: result.sent ?? 0 }, confirmation: 'n/a' })
+        return { done: result.ok === true, message: result.ok ? `已推送 ${result.sent} 张卡片${result.fallback ? '（纯文本回退）' : ''}到绑定聊天。` : result.message || '推送失败' }
+      }
+      if (action === 'push_session') {
+        const sessionId = String(args.session ?? '').trim()
+        if (sessionId === '') return { done: false, message: 'push_session 需要 session。' }
+        const denied = outOfScopeMessage('steward_feishu', sessionId, await allowedSessionIds())
+        if (denied !== '') return { done: false, message: denied }
+        const result = await feishu.push({ sessionId })
+        await ledger.audit({ action: 'feishu-push', target: sessionId, after: { ok: result.ok === true, sent: result.sent ?? 0 }, confirmation: 'n/a' })
+        return { done: result.ok === true, message: result.ok ? `已推送会话 ${sessionId} 的详情（${result.sent} 张卡片）到绑定聊天。` : result.message || '推送失败' }
+      }
+      if (action === 'unbind') {
+        const result = await feishu.unbind()
+        await ledger.audit({ action: 'feishu-unbind', target: 'feishu', confirmation: 'n/a' })
+        return { done: result.ok === true, message: '已解除飞书绑定；在那个用户重新绑定前，飞书端不会再响应任何指令。' }
+      }
+      // disconnect
+      const result = await feishu.disconnect()
+      return { done: result.ok === true, message: result.ok ? '已断开飞书长连接。' : result.message || '断开失败' }
+    },
+    presentCall: (args) => ({ card: 'generic', title: `飞书分享：${args.action ?? 'status'}`, kind: 'other' }),
   })
 
   // ─────────────────────────── steward_adopt ───────────────────────────

@@ -31,6 +31,15 @@
   .outline-full summary { cursor: pointer; font-size: 12px; color: var(--dsw-alias-brand-primary); padding: 4px 0; min-height: 28px; }
   .outline-full summary:hover { text-decoration: underline; }
   .outline-full .clamp-note { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+  /* 0.3.11：提纲四节（目标 / 已完成 / 正在做 / 阻碍）——彩色标签开头，字号与间距加大 */
+  .outline-sections { display: flex; flex-direction: column; gap: 10px; margin-top: 6px; }
+  .outline-sec { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l1); border-left-width: 4px; background: var(--dsw-alias-bg-base); min-width: 0; }
+  .outline-tag { display: inline-flex; align-items: center; padding: 2px 10px; border-radius: 999px; font-size: 13px; line-height: 1.5; font-weight: 700; white-space: nowrap; }
+  .outline-sec .outline-text { font-size: 14px; line-height: 1.8; color: var(--dsw-alias-label-primary); width: 100%; }
+  .outline-sec-goal { border-left-color: #35b36b; } .outline-tag-goal { background: rgba(53, 179, 107, 0.22); color: #7ce0a0; }
+  .outline-sec-done { border-left-color: #5b8cff; } .outline-tag-done { background: rgba(91, 140, 255, 0.22); color: #9db8ff; }
+  .outline-sec-doing { border-left-color: #e2a548; } .outline-tag-doing { background: rgba(226, 165, 72, 0.22); color: #f2c37e; }
+  .outline-sec-blocked { border-left-color: #ef6b6b; } .outline-tag-blocked { background: rgba(239, 107, 107, 0.22); color: #ff9c9c; }
   .bar { height: 4px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); overflow: hidden; }
   .bar > i { display: block; height: 100%; background: var(--dsw-alias-brand-primary); border-radius: 999px; }
   .decision-row { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
@@ -90,12 +99,12 @@
       </div>
       <details class="outline-full">
         <summary>展开提纲全文（6 行）</summary>
-        <p class="outline-text">1. 写 PRD（6 个问题 + 布局重做 + 提问卡片）
-2. 写 TDD 计划与红灯测试（S1–S11 / T1–T10）
-3. 做可预览 HTML（桌面 / 手机 / PC viewer / 总览页）
-4. 等鱼片评审后进入实施
-5. 实施后补真实浏览器验收
-6. 最后一行标记：OUTLINE-END-标记-演示</p>
+        <div class="outline-sections">
+          <div class="outline-sec outline-sec-goal"><span class="outline-tag outline-tag-goal">目标</span><p class="outline-text">把总管家面板做到一眼看清各会话进展，并能直接传话派活。</p></div>
+          <div class="outline-sec outline-sec-done"><span class="outline-tag outline-tag-done">已完成</span><p class="outline-text">PRD / TDD 与红灯测试写好；桌面、手机、PC viewer、总览页预览完成。</p></div>
+          <div class="outline-sec outline-sec-doing"><span class="outline-tag outline-tag-doing">正在做</span><p class="outline-text">按评审意见重做面板布局；补真实浏览器验收。</p></div>
+          <div class="outline-sec outline-sec-blocked"><span class="outline-tag outline-tag-blocked">阻碍</span><p class="outline-text">等鱼片确认是否重启；最后一行标记：OUTLINE-END-标记-演示。</p></div>
+        </div>
         <div class="clamp-note">（演示：默认只显示前两行 +「展开 / 收起」；这里用原生 details 展示展开态）</div>
       </details>
       <p class="outline-text" style="color:var(--dsw-alias-label-tertiary)">默认折叠态显示：1. 写 PRD… / 2. 写 TDD…（共 6 行）</p>

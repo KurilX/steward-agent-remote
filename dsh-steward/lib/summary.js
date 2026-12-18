@@ -1,0 +1,232 @@
+// dsh-steward / lib/summary.js
+// 0.3.7：常用会话汇总。默认走真实模型（ctx.llm.stream）生成每个会话的
+// 「大致情况 / 待拍板 / 待验收」三列内容，不用脚本模板拼文字。
+// 只有表格排版（把结构化行拼成 Markdown 表格）是确定性的。
+
+import { buildDetail, detectAttention, NO_ABORT_SIGNAL } from './observe.js'
+import { resolveOutlineModel, resolveLlmService } from './outline.js'
+
+const SUMMARY_TIMEOUT_MS = 90_000
+const SUMMARY_DETAIL_TURNS = 6
+const MATERIAL_PER_SESSION = 1400
+
+export const SUMMARY_COLUMNS = ['会话', '状态', '活跃时间', '大致情况', '待拍板', '待验收']
+
+const STATUS_LABELS = {
+  working: '进行中',
+  'needs-you': '等你拍板',
+  queued: '排队中',
+  idle: '空闲',
+  cold: '已休眠',
+}
+
+/** 状态键转中文标签（汇总表是中文表头；面板里另有本地化徽标）。 */
+export function summaryStatusLabel(status) {
+  return STATUS_LABELS[status] || (status ? String(status) : '—')
+}
+
+/** 最近活跃时间：以本地时间 YYYY-MM-DD HH:mm 展示；读不到给「—」。 */
+export function formatActiveAt(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return '—'
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return '—'
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+const SUMMARY_SYSTEM_PROMPT = [
+  '你是总管家助手，负责根据给出的常用会话最近几轮对话与待处理迹象，为每个会话写三列结构化进展。',
+  '状态与最近活跃时间由程序按事实填写，你只写「大致情况 / 待拍板 / 待验收」三列文字。',
+  '只输出一个 JSON 对象，不要输出任何解释、Markdown 围栏或其它文字：',
+  '{"rows":[{"sessionId":"会话 id","situation":"大致情况","decisions":"待拍板","acceptance":"待验收"}]}',
+  '要求：',
+  '- 每个输入会话恰好一行，sessionId 必须原样照抄；不要增加、合并或遗漏会话。',
+  '- situation（大致情况）：这个会话最近在做什么、做到哪一步，一两句话，60 字以内。',
+  '- decisions（待拍板）：现在需要用户拍板/回答/确认的事；没有就写「无」。',
+  '- acceptance（待验收）：已经做完、等用户验收/查看结果的事；没有就写「无」。',
+  '- 只能依据给出的素材，不要编造素材里没有的进展、数字或链接。',
+  '- 三个字段都是纯文本，不要放换行符；不要用 Markdown 表格语法。',
+].join('\n')
+
+function clipText(text, max) {
+  const value = String(text ?? '')
+  return value.length > max ? `${value.slice(0, max)}…` : value
+}
+
+/** 把每个会话的元信息、最近对话与待处理迹象拼成一份给模型的素材。 */
+export function buildSummaryMaterial(items) {
+  const list = Array.isArray(items) ? items : []
+  const lines = ['【常用会话素材】']
+  list.forEach((item, index) => {
+    lines.push('')
+    lines.push(`## 会话 ${index + 1}`)
+    lines.push(`sessionId: ${item.sessionId}`)
+    lines.push(`名称: ${item.display || item.sessionId}`)
+    if (item.status) lines.push(`状态: ${item.status}`)
+    if (item.updatedAt !== undefined && item.updatedAt !== null) lines.push(`最近活跃: ${formatActiveAt(item.updatedAt)}`)
+    if (item.modelLabel) lines.push(`模型: ${item.modelLabel}`)
+    if (Number(item.pendingQuestions) > 0) lines.push(`待答提问数: ${item.pendingQuestions}`)
+    if (Number(item.pendingCards) > 0) lines.push(`待处理行动卡数: ${item.pendingCards}`)
+    if (Number(item.queueCount) > 0) lines.push(`排队消息数: ${item.queueCount}`)
+    lines.push('【最近对话摘录】')
+    const text = String(item.materialText ?? '').trim()
+    lines.push(text === '' ? '（最近几轮没有可读的对话内容）' : clipText(text, MATERIAL_PER_SESSION))
+    const attention = Array.isArray(item.attention) ? item.attention : []
+    if (attention.length > 0) {
+      lines.push('【待处理迹象】')
+      for (const hit of attention.slice(0, 8)) {
+        lines.push(`- ${hit.kind}: ${clipText(hit.text, 160)}`)
+      }
+    }
+  })
+  lines.push('')
+  lines.push('【要求】按系统要求只输出 JSON，rows 的条数与顺序与上面的会话一一对应。')
+  return lines.join('\n')
+}
+
+function cleanModelText(raw) {
+  let text = String(raw ?? '').replace(/\r\n?/g, '\n').trim()
+  const fenced = /^```[a-zA-Z0-9_-]*\n([\s\S]*?)\n```$/.exec(text)
+  if (fenced) text = fenced[1].trim()
+  return text
+}
+
+/** 从模型输出里提取 JSON 对象：容错前后多余文字。 */
+function parseSummaryJson(raw) {
+  const text = cleanModelText(raw)
+  if (text === '') throw new Error('模型没有返回可用的汇总内容')
+  const start = text.indexOf('{')
+  const end = text.lastIndexOf('}')
+  const candidate = start !== -1 && end > start ? text.slice(start, end + 1) : text
+  let data
+  try {
+    data = JSON.parse(candidate)
+  } catch {
+    throw new Error('模型返回的汇总不是有效 JSON，无法解析')
+  }
+  const rows = Array.isArray(data?.rows) ? data.rows : (Array.isArray(data) ? data : null)
+  if (!Array.isArray(rows) || rows.length === 0) throw new Error('模型返回的汇总里没有 rows')
+  return rows
+}
+
+function cellText(value) {
+  const text = String(value ?? '').replace(/\r?\n/g, ' ').trim()
+  return text === '' ? '无' : text
+}
+
+/** 把结构化汇总行拼成 Markdown 表格（只做排版与转义，不生成内容）。 */
+export function summaryTableMarkdown(rows) {
+  const list = Array.isArray(rows) ? rows : []
+  const esc = (value) => cellText(value).replace(/\|/g, '\\|')
+  const lines = [
+    `| ${SUMMARY_COLUMNS.join(' | ')} |`,
+    '| --- | --- | --- | --- | --- | --- |',
+  ]
+  for (const row of list) {
+    lines.push(`| ${esc(row.display || row.sessionId)} | ${esc(summaryStatusLabel(row.status))} | ${esc(formatActiveAt(row.updatedAt))} | ${esc(row.situation)} | ${esc(row.decisions)} | ${esc(row.acceptance)} |`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * 真实模型调用：让模型为每个会话写三列结构化汇总。
+ * 失败时抛出可读错误——不退回脚本模板（需求：默认都走 LLM 生成）。
+ * @param {object} ctx 宿主 context（通过 ctx.get('llm') 取模型服务）
+ * @param {string} anchorSessionId 用来解析模型的会话 id（通常是总管家）
+ * @param {object[]} items [{ sessionId, display, status, modelLabel, pendingQuestions, pendingCards, queueCount, materialText, attention }]
+ */
+export async function summarizeSessionsWithModel(ctx, anchorSessionId, items) {
+  const list = Array.isArray(items) ? items.filter((item) => item && typeof item.sessionId === 'string' && item.sessionId !== '') : []
+  if (list.length === 0) throw new Error('没有可汇总的常用会话')
+  const llm = resolveLlmService(ctx)
+  if (!llm || typeof llm.stream !== 'function') {
+    throw new Error('宿主没有提供模型服务（ctx.get("llm")），无法生成汇总')
+  }
+  const { provider, model } = await resolveOutlineModel(ctx, anchorSessionId || list[0].sessionId)
+  const material = buildSummaryMaterial(list)
+  const controller = new AbortController()
+  const timer = setTimeout(() => {
+    try { controller.abort() } catch { /* ignore */ }
+  }, SUMMARY_TIMEOUT_MS)
+  if (typeof timer.unref === 'function') timer.unref()
+  const parts = []
+  let finish = null
+  try {
+    const options = {
+      provider,
+      model,
+      system: SUMMARY_SYSTEM_PROMPT,
+      messages: [{ role: 'user', content: [{ type: 'text', text: material }] }],
+      maxTokens: Math.min(4000, 300 + list.length * 260),
+      signal: controller.signal,
+    }
+    for await (const chunk of llm.stream(options)) {
+      if (!chunk || typeof chunk !== 'object') continue
+      if (chunk.type === 'text-delta' && typeof chunk.text === 'string') parts.push(chunk.text)
+      else if (chunk.type === 'finish') finish = chunk.reason ?? null
+    }
+  } catch (err) {
+    const message = err && err.message ? String(err.message) : String(err)
+    throw new Error(`模型调用失败：${message}`)
+  } finally {
+    clearTimeout(timer)
+  }
+  const kind = finish && typeof finish === 'object' && typeof finish.kind === 'string' ? finish.kind : (typeof finish === 'string' ? finish : '')
+  if (kind === 'error' || kind === 'aborted') {
+    const failure = finish && typeof finish === 'object' && finish.failure ? finish.failure : null
+    const reason = failure && (failure.message || failure.code) ? String(failure.message || failure.code) : (controller.signal.aborted ? '超时或已取消' : kind)
+    throw new Error(`模型调用失败：${reason}`)
+  }
+  if (kind === 'max-tokens') throw new Error('模型输出被截断（max-tokens），请减少常用会话数或稍后重试')
+  const parsed = parseSummaryJson(parts.join(''))
+  const byId = new Map(parsed.map((row) => [String(row?.sessionId ?? ''), row]))
+  const rows = list.map((item) => {
+    const hit = byId.get(item.sessionId) ?? {}
+    return {
+      sessionId: item.sessionId,
+      display: item.display || item.sessionId,
+      status: item.status || '',
+      updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : null,
+      situation: cellText(hit.situation ?? hit['大致情况'] ?? ''),
+      decisions: cellText(hit.decisions ?? hit['待拍板'] ?? ''),
+      acceptance: cellText(hit.acceptance ?? hit['待验收'] ?? ''),
+    }
+  })
+  return { rows, provider, model, markdown: summaryTableMarkdown(rows) }
+}
+
+/**
+ * 读取每个常用会话的最近对话与待处理迹象，再交给模型汇总。
+ * @param {object[]} targets [{ sessionId, display, status, modelLabel, pendingQuestions, pendingCards, queueCount }]
+ */
+export async function generateSessionSummaries(ctx, targets, options = {}) {
+  const list = Array.isArray(targets) ? targets.filter((item) => item && typeof item.sessionId === 'string' && item.sessionId !== '') : []
+  if (list.length === 0) throw new Error('常用名单还是空的，没有可汇总的会话')
+  const materialItems = []
+  for (const target of list) {
+    let detail = null
+    let attention = []
+    try {
+      detail = await buildDetail(ctx, target.sessionId, { turns: SUMMARY_DETAIL_TURNS, includeTools: false })
+    } catch {
+      detail = null
+    }
+    try {
+      attention = await detectAttention(ctx, target.sessionId)
+    } catch {
+      attention = []
+    }
+    materialItems.push({
+      ...target,
+      materialText: detail && typeof detail.text === 'string' ? detail.text : '',
+      attention: Array.isArray(attention) ? attention : [],
+    })
+  }
+  const anchorSessionId = options.anchorSessionId || list[0].sessionId
+  const result = await summarizeSessionsWithModel(ctx, anchorSessionId, materialItems)
+  return {
+    ...result,
+    generatedAt: new Date().toISOString(),
+    count: result.rows.length,
+  }
+}

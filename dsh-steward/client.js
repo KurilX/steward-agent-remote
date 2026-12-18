@@ -10,8 +10,9 @@
  * 拿不到 owner-only 的 /api/steward 路由，只能用 Remote；桌面端 owner 也能用同一条 Remote。
  * 没有 connection 服务时退回 POST /api/steward。
  *
- * 窄屏（< 900px）：单列；选中会话后列表让位给详情，返回按钮回总览。
- * 宽屏（>= 900px）：左列表 + 右详情，两栏各自滚动。
+ * 0.3.4：面板拆成三个并行标签页（摘要 / 列表 / 对话），各自全宽展示；
+ * 不再提供 A/B/C 布局选择。对话页按聊天软件样式：用户消息靠右、管家消息靠左并带头像、
+ * 双方不显示昵称；总管家消息做 Markdown 渲染；侧边轮次小方块可点击跳转。
  */
 window.__ModuleLoader__.load({
   id: '@local/dsh-steward',
@@ -22,11 +23,47 @@ window.__ModuleLoader__.load({
     const NS = 'steward';
     const PANEL_ID = 'steward';
     const API = '/api/steward';
-    const REFRESH_MS = 5000;
-    const MAX_TURNS = 20;
-    const TURN_STEP = 10;
+    // 0.3：轮询降级时 ≤2s 一次，且走增量游标（cursor + items/removed），不整表替换。
+    const REFRESH_MS = 2000;
+    const STREAM_RETRY_MS = 3000;
+    // 0.3.10：默认最近 20 轮，顶部可继续加载更早上下文；上限只做保护，不再锁死在 20。
+    const MAX_TURNS = 500;
+    const TURN_STEP = 20;
     const MAX_TTL = 10080;
     const TTL_PRESETS = [30, 120, 720, 1440, 10080];
+    // 与 buildDetail 同一口径（FR-5）：长消息默认折叠阈值；服务端已标 collapsed，这里只做兜底。
+    const COLLAPSE_CHARS = 600;
+    const COLLAPSE_LINES = 8;
+    // 0.3.8：侧栏小红点——按会话记住「上次看过的管家回复签名」。
+    const SEEN_REPLIES_KEY = 'dsh-steward.seenReplies.v1';
+
+    function loadSeenReplies() {
+      try {
+        const storage = typeof globalThis !== 'undefined' ? globalThis.localStorage : null;
+        if (!storage || typeof storage.getItem !== 'function') return {};
+        const raw = storage.getItem(SEEN_REPLIES_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+        const out = {};
+        for (const [id, sig] of Object.entries(parsed)) {
+          if (typeof sig === 'string' && sig !== '') out[id] = sig;
+        }
+        return out;
+      } catch (_err) {
+        return {};
+      }
+    }
+
+    function saveSeenReplies(map) {
+      try {
+        const storage = typeof globalThis !== 'undefined' ? globalThis.localStorage : null;
+        if (!storage || typeof storage.setItem !== 'function') return;
+        storage.setItem(SEEN_REPLIES_KEY, JSON.stringify(map && typeof map === 'object' ? map : {}));
+      } catch (_err) {
+        /* 存不下只影响刷新后的红点，不阻断面板 */
+      }
+    }
 
     // ───────────────────────────── 文案 ─────────────────────────────
 
@@ -59,7 +96,7 @@ window.__ModuleLoader__.load({
       unpin: '取消置顶',
       renamed: '名字已更新',
       detail: '详情',
-      back: '← 返回总览',
+      back: '← 返回列表',
       close: '关闭',
       retry: '重试',
       turns: '轮次',
@@ -85,15 +122,28 @@ window.__ModuleLoader__.load({
       cardDone: '已执行',
       scanTitle: '手机扫码进入',
       qrMissing: '这台机器上没有二维码库，直接打开链接即可。',
-      outlineTitle: '提纲（手动生成、可改、持久化）',
-      outlineEmpty: '还没生成过提纲。点「生成骨架」拿一版，改完点「保存」。',
-      outlineDraft: '生成骨架',
-      outlineDrafting: '生成中…',
-      outlineDraftDone: '骨架已生成，改完记得保存。',
+      outlineTitle: '提纲（自动生成或手动生成、可改、持久化）',
+      outlineEmpty: '还没生成过提纲。点「生成提纲」让模型总结一版，改完再保存。',
+      outlineDraft: '生成提纲',
+      outlineDrafting: '模型总结中…',
+      outlineDraftDone: '提纲已由模型生成，改完记得保存。',
       outlineSave: '保存提纲',
       outlineSaving: '保存中…',
       outlineSaved: '提纲已保存',
       outlineDirty: '有还没保存的改动',
+      // 0.3.13：子会话完成后自动重生成提纲与汇总（默认开启，可在设置里关）
+      autoDigestTitle: '自动生成提纲与汇总',
+      autoDigestHint: '默认开启：每次有常用会话（或其子会话）完成一轮，就自动重新生成总管家提纲和常用会话汇总。生成期间又有子任务完成时，会丢弃旧的待办、按最新一次完成再跑一轮，不会积压重复调用；短时间内的多次完成会合并成一次。关闭后回退为手动点按钮生成。',
+      autoDigestOn: '已开启（自动生成）',
+      autoDigestOff: '已关闭（手动生成）',
+      autoDigestEnable: '开启自动生成',
+      autoDigestDisable: '关闭自动生成',
+      autoDigestBusy: '保存中…',
+      autoDigestSaved: '自动生成设置已保存',
+      autoDigestFail: '保存自动生成设置失败：',
+      summaryAutoHint: '由模型读每个常用会话最近几轮对话后生成；只汇总常用名单里的顶层会话。默认每次子会话完成会自动重新生成，也可以在设置里关闭后手动点按钮。',
+      summaryGeneratedByAuto: '自动生成',
+      summaryGeneratedByManual: '手动生成',
       askTitle: '给这个会话发消息',
       askPlaceholder: '要发过去的话…',
       askSend: '发送',
@@ -132,6 +182,7 @@ window.__ModuleLoader__.load({
       confirmAdoptClear: '取消 {id} 的总管家身份？',
       confirmModel: '把 {id} 的模型切换为：',
       modelGlobalWarn: '宿主会同时把这个选择更新为全局默认模型。',
+      modelSubagentWarn: '这是子代理会话：只改它自己的模型，不改全局默认。',
       confirmCard: '要执行「{title}」吗？',
       confirmCardHint: '按下确认后会立即执行这个动作。',
       confirmShareStop: '停止这个分享？手机上的对应链接会失效。',
@@ -195,8 +246,7 @@ window.__ModuleLoader__.load({
       turnsShown: '已显示 {shown} / 共 {total} 轮',
       turnsShownUnknown: '已显示 {shown} 轮',
       truncated: '更早的内容被截断了，只保留了最近的原文。',
-      loadMore: '加载更多轮次',
-      turnsMax: '一次最多显示 20 轮。',
+      loadMore: '加载更多之前的上下文',
       roleUser: '用户',
       roleAssistant: '助手',
       roleTool: '工具调用',
@@ -212,7 +262,7 @@ window.__ModuleLoader__.load({
       answerFail: '提交答案失败：',
       unknown: '未知结果',
       outlineDraftSkipped: '生成期间你又改了文字，没覆盖你的版本。',
-      outlineDraftFail: '生成骨架失败：',
+      outlineDraftFail: '生成提纲失败：',
       outlineSaveFail: '保存提纲失败：',
       modelFail: '切换模型失败：',
       childNoWatchOps: '这是子会话：由父会话的展开列表带出来，不能单独加入常用名单。',
@@ -226,6 +276,200 @@ window.__ModuleLoader__.load({
       shareNoLink: '服务端没有返回分享链接；请重试或看下面的警告。',
       sideHint: '在左边点一张会话卡片，这里会显示详情、轮次和可做的事。',
       stewardBadge: '当前总管家',
+      // 0.3.2 子会话往来卡片
+      interactionsTitle: '子会话往来',
+      interactionsHint: '总管家给子会话发过去的内容，以及子会话返回了什么。点卡片展开查看。',
+      interactionSent: '发过去',
+      interactionReply: '子会话返回',
+      interactionNoReply: '还没有返回内容',
+      interactionCount: '发送 {n} 条',
+      interactionReplyHas: '已返回',
+      interactionReplyNone: '暂无返回',
+      interactionFailed: '发送失败',
+      interactionOpen: '打开会话',
+      interactionAction_ask: '发消息',
+      interactionAction_answer: '代答提问',
+      interactionAction_decide: '执行行动卡',
+      // 0.3.3 摘要条 / 简洁对话 / 头像
+      summaryOutline: '摘要',
+      summaryNone: '还没有总管家。',
+      summaryWorking: '在跑 {n}',
+      summaryPending: '待拍板 {n}',
+      summaryTotal: '常用 {n}',
+      detailSimple: '简洁',
+      detailFull: '详细',
+      detailModeHint: '简洁：只看对话与子会话卡片；详细：显示系统注入、工具调用与结束原因。',
+      avatarTitle: '总管家头像',
+      avatarPlaceholder: '图片地址（http/https），或 8 个字符以内的文字',
+      avatarPick: '选图片',
+      avatarSave: '保存头像',
+      avatarClear: '清除头像',
+      avatarSaved: '头像已保存',
+      avatarCleared: '头像已清除',
+      avatarTooBig: '图片太大了，请换一张约 300KB 以内的图片。',
+      avatarFail: '设置头像失败：',
+      avatarDefault: '管',
+      avatarHint: '头像会显示在总管家卡片、详情标题和顶部摘要条上；只存在本机台账里。',
+      avatarBadType: '只支持 PNG、JPEG、WebP、GIF 图片。',
+      avatarReadFail: '读取图片失败，请重试或改用图片地址。',
+      summaryLabel: '总管家摘要',
+      detailMode: '对话显示模式',
+      // 0.3.4 三标签页 / 聊天式对话
+      tabLabel: '面板标签页',
+      tabSummary: '摘要',
+      tabList: '列表',
+      tabChat: '对话',
+      tabMore: '更多',
+      tabSettings: '设置',
+      tabChatHint: '先在「列表」里点一张会话卡片，这里就会显示对话。',
+      settingsHint: '先在「列表」里点一张会话卡片，这里就会显示它的设置。',
+      settingsTitle: '会话设置',
+      morePageTitle: '更多',
+      summaryOutlineTitle: '总管家提纲',
+      summaryOutlineEmpty: '总管家还没有提纲。可以在「设置」里生成。',
+      // 0.3.11：提纲四节标签
+      outlineGoal: '目标',
+      outlineDone: '已完成',
+      outlineDoing: '正在做',
+      outlineBlocked: '阻碍',
+      outlineEmptySection: '暂无',
+      summaryStatLabel: '会话状态统计',
+      // 0.3.7：常用会话汇总（表格：大致情况 / 待拍板 / 待验收，内容由模型生成）
+      summaryTableTitle: '常用会话汇总',
+      summaryGenerate: '生成汇总',
+      summaryRegenerate: '重新生成',
+      summaryGenerating: '正在汇总常用会话…',
+      summaryHint: '由模型读每个常用会话最近几轮对话后生成；只汇总常用名单里的顶层会话。',
+      summaryEmpty: '还没有汇总。点「生成汇总」让模型读一遍常用会话。',
+      summaryFailed: '汇总失败：',
+      summaryColSituation: '大致情况',
+      summaryColDecisions: '待拍板',
+      summaryColAcceptance: '待验收',
+      summaryColSession: '会话',
+      summaryColStatus: '状态',
+      summaryColActive: '活跃时间',
+      summaryGeneratedAt: '生成于 {t}',
+      summaryOpen: '打开会话',
+      summaryActiveJust: '刚刚活跃',
+      summaryActiveNone: '—',
+      unreadNew: '有新消息',
+      askEnterHint: 'Enter 发送 · Shift+Enter 换行',
+      turnRail: '轮次跳转',
+      turnJump: '跳到这一轮',
+      turnUserMark: '用户发言的轮次',
+      mdLink: '链接',
+      // 0.3 新增
+      sysInject: '系统注入',
+      sysInjectLines: '系统注入 · {n} 行',
+      autoNotifyTitle: '子会话完成了任务',
+      autoNotifyTitlePlural: '{n} 个子会话完成了任务',
+      autoNotifyExpand: '展开通知详情',
+      autoNotifyCollapse: '收起通知详情',
+      expandFull: '展开全文',
+      collapseFull: '收起',
+      more: '更多',
+      less: '收起更多',
+      overviewPage: '总览页面',
+      overviewLoading: '正在生成总览页面…',
+      overviewFail: '打开总览页面失败：',
+      exportImage: '导出总览图（PNG/HTML）',
+      overviewOpenFile: '打开总览图',
+      overviewOpenFolder: '打开所在文件夹',
+      overviewOpenFail: '打开总览图失败：',
+      overviewNoneYet: '还没有生成过总览图',
+      overviewOpened: '已打开',
+      overviewLastAt: '最近一次总览图',
+      pollingNote: '轮询更新',
+      liveNote: '实时连接',
+      reconnectNote: '实时连接断开，正在重连…',
+      disconnectedNote: '连接断开',
+      msgPending: '发送中…',
+      msgFailed: '发送失败，点击重试',
+      retrySend: '重试',
+      answerNotReady: '这个提问还在模型中（open），等它挂起后再答。',
+      answerDelegated: '这个子对话由另一个活代理（子代理）托管，人不能代答；请把问题写进子代理的最终结果，或由父会话回答。',
+      answerCallerNotLive: '这个会话当前没有活实例，暂时不能代答。',
+      answerElsewhere: '已在原生界面回答',
+      answerReadOnly: '只读分享连接者不能提交答案。',
+      readOnlyBanner: '只读模式：分享连接者只能查看，不能发消息或提交答案。',
+      writeBanner: '可写模式：分享连接者可以发消息和回答问题。',
+      readOnlyAction: '只读分享里不能执行这个操作。',
+      questionOpen: '模型中，等待挂起',
+      questionChild: '子对话',
+      shareProbeFail: 'liveshare 能力探测：',
+      shareRetry: '重试',
+      shareDiagCopy: '复制诊断信息',
+      shareDiagnostic: '诊断信息',
+      shareCopied: '已复制诊断信息',
+      shareDiagTitle: '分享失败诊断',
+      shareNoServiceHint: '未安装或未启用 liveshare；请到插件页确认已安装并启用。',
+      // 提问/代答错误码
+      status_delegated: '子代理托管，不能代答',
+      status_caller_not_live: '会话不在运行',
+      status_bad_answer: '答案与问题对不上',
+      status_reply_queued: '回复已排队',
+      status_not_ready: '提问尚未挂起',
+      status_stale: '提问已失效',
+      // 0.4.0 飞书分享
+      feishuTitle: '飞书机器人',
+      feishuHint: '把总管家面板（提纲、汇总、常用会话、待你拍板）推到飞书，并能在飞书里操作；只有绑定的飞书用户能看和操控。',
+      feishuUnavailable: '飞书通道未初始化。',
+      feishuNoSdk: '这台机器没有飞书 SDK（@larksuiteoapi/node-sdk），无法建立长连接。',
+      feishuAppId: 'App ID',
+      feishuAppIdPlaceholder: 'cli_ 开头的 App ID',
+      feishuAppSecret: 'App Secret',
+      feishuAppSecretPlaceholder: '粘贴 App Secret（不会回显）',
+      feishuSecretSaved: '已保存凭据（留空 = 不修改）',
+      feishuDomain: '平台',
+      feishuDomainFeishu: '飞书（中国版）',
+      feishuDomainLark: 'Lark（国际版）',
+      feishuSaveConnect: '保存并连接',
+      feishuQrTitle: '用飞书扫码创建并绑定机器人',
+      feishuQrHint: '打开飞书扫描二维码，按提示确认后会自动创建机器人、保存凭据并绑定你的飞书账号，不用再填 App ID 和 App Secret。',
+      feishuQrStart: '生成扫码二维码',
+      feishuQrRefresh: '重新生成二维码',
+      feishuQrCancel: '取消扫码',
+      feishuQrScanHint: '请使用飞书扫描二维码，将自动创建机器人',
+      feishuQrWaiting: '等待扫码…',
+      feishuQrStarting: '正在向飞书申请二维码…',
+      feishuQrSaving: '已扫码，正在保存凭据并连接…',
+      feishuQrSuccess: '机器人已创建并连接，你的飞书账号已绑定。',
+      feishuQrExpired: '二维码已过期，请重新生成。',
+      feishuQrCancelled: '扫码已取消。',
+      feishuQrFailed: '扫码创建失败：',
+      feishuQrLink: '打不开扫码？点这里在飞书里打开',
+      feishuQrManual: '手动填写 App ID / App Secret（高级，用于已有企业自建应用）',
+      feishuReconnect: '重新连接',
+      feishuDisconnect: '断开连接',
+      feishuConnected: '已连接',
+      feishuConnecting: '连接中…',
+      feishuStopped: '已停止',
+      feishuErrorState: '出错',
+      feishuUnconfigured: '未配置',
+      feishuBindCode: '生成绑定码',
+      feishuBindHint: '在飞书里私聊机器人，发送：绑定 <绑定码>。只有完成绑定的人能看面板和操作。',
+      feishuBound: '已绑定飞书用户',
+      feishuUnbound: '还没有绑定飞书用户',
+      feishuUnbind: '解除绑定',
+      feishuPush: '推送当前面板到飞书',
+      feishuPushDetail: '推送当前会话到飞书',
+      feishuSaved: '飞书配置已保存',
+      feishuSaveFail: '保存飞书配置失败：',
+      feishuPushed: '已推送到飞书',
+      feishuPushFail: '推送失败：',
+      feishuBindGenerated: '绑定码已生成，10 分钟内有效',
+      feishuBindFail: '生成绑定码失败：',
+      feishuReset: '清空飞书配置',
+      feishuResetHint: '会断开连接并删除 App Secret 与绑定关系。',
+      feishuBot: '机器人',
+      feishuChannelLink: '生成手机分享链接（Liveshare）',
+      feishuChannelBot: '推送到飞书机器人',
+      feishuChannelBotHint: '把面板完整内容推到已绑定的飞书聊天；在飞书里可以点按钮或发指令操控。',
+      feishuChannelNotBound: '先在「更多」页的飞书区块完成配置与绑定。',
+      feishuChannelNotReady: '飞书还没连接好，先在「更多」页保存并连接。',
+      feishuChannelLinkHint: '生成一个网页链接或二维码，拿到的人按权限查看。',
+      feishuChannel: '分享方式',
+      feishuCopiedCode: '复制绑定码',
     };
 
     const en = {
@@ -257,7 +501,7 @@ window.__ModuleLoader__.load({
       unpin: 'Unpin',
       renamed: 'Name updated',
       detail: 'Detail',
-      back: '← Back to overview',
+      back: '← Back to list',
       close: 'Close',
       retry: 'Retry',
       turns: 'turns',
@@ -283,15 +527,27 @@ window.__ModuleLoader__.load({
       cardDone: 'Done',
       scanTitle: 'Scan to open on your phone',
       qrMissing: 'No QR library on this machine — just open the link.',
-      outlineTitle: 'Outline (manual, editable, persisted)',
-      outlineEmpty: 'No outline yet. Press "Draft" for a skeleton, edit it, then Save.',
-      outlineDraft: 'Draft',
-      outlineDrafting: 'Drafting…',
-      outlineDraftDone: 'Skeleton drafted — edit it, then save.',
+      outlineTitle: 'Outline (auto or manual, editable, persisted)',
+      outlineEmpty: 'No outline yet. Press "Generate outline" to let the model summarize, then edit and save.',
+      outlineDraft: 'Generate outline',
+      outlineDrafting: 'Summarizing with the model…',
+      outlineDraftDone: 'Outline generated by the model — edit it, then save.',
       outlineSave: 'Save outline',
       outlineSaving: 'Saving…',
       outlineSaved: 'Outline saved',
       outlineDirty: 'Unsaved changes',
+      autoDigestTitle: 'Auto-generate outline and summary',
+      autoDigestHint: 'On by default: whenever a watched session (or its sub-session) finishes a turn, the steward outline and the watched-session summary are regenerated. Completions during a running generation are coalesced into one follow-up run for the latest completion, so calls never pile up. Turn it off to fall back to the manual buttons.',
+      autoDigestOn: 'On (auto)',
+      autoDigestOff: 'Off (manual)',
+      autoDigestEnable: 'Enable auto-generation',
+      autoDigestDisable: 'Disable auto-generation',
+      autoDigestBusy: 'Saving…',
+      autoDigestSaved: 'Auto-generation setting saved',
+      autoDigestFail: 'Could not save the auto-generation setting: ',
+      summaryAutoHint: 'Written by the model from the recent turns of each watched session; top-level watched sessions only. By default it regenerates whenever a sub-session finishes; turn it off in Settings to use the manual button.',
+      summaryGeneratedByAuto: 'Auto',
+      summaryGeneratedByManual: 'Manual',
       askTitle: 'Send a message to this session',
       askPlaceholder: 'Text to send…',
       askSend: 'Send',
@@ -330,6 +586,7 @@ window.__ModuleLoader__.load({
       confirmAdoptClear: 'Clear the steward role from {id}?',
       confirmModel: 'Switch the model of {id} to:',
       modelGlobalWarn: 'The host will also update the global default model to this choice.',
+      modelSubagentWarn: 'This is a subagent session: only its own model changes; the global default stays as it is.',
       confirmCard: 'Run "{title}"?',
       confirmCardHint: 'This action runs immediately after you confirm.',
       confirmShareStop: 'Stop this share? The matching phone link will stop working.',
@@ -391,8 +648,7 @@ window.__ModuleLoader__.load({
       turnsShown: 'Showing {shown} of {total} turns',
       turnsShownUnknown: 'Showing {shown} turns',
       truncated: 'Earlier content was truncated; only the most recent text is kept.',
-      loadMore: 'Load more turns',
-      turnsMax: 'At most 20 turns at once.',
+      loadMore: 'Load earlier context',
       roleUser: 'User',
       roleAssistant: 'Assistant',
       roleTool: 'Tool call',
@@ -407,7 +663,7 @@ window.__ModuleLoader__.load({
       answerFail: 'Could not submit answers: ',
       unknown: 'Unknown result',
       outlineDraftSkipped: 'You edited the text while drafting; your version was kept.',
-      outlineDraftFail: 'Could not draft the outline: ',
+      outlineDraftFail: 'Could not generate the outline: ',
       outlineSaveFail: 'Could not save the outline: ',
       modelFail: 'Could not switch the model: ',
       childNoWatchOps: 'This is a child session from an expanded parent; it cannot be watched on its own.',
@@ -421,24 +677,217 @@ window.__ModuleLoader__.load({
       shareNoLink: 'The server did not return a share link; retry or check the warnings below.',
       sideHint: 'Pick a session card on the left to see its details, turns and available actions here.',
       stewardBadge: 'Current steward',
+      // 0.3.2 child interaction cards
+      interactionsTitle: 'Sub-session exchanges',
+      interactionsHint: 'What the steward sent to sub-sessions and what they replied. Click a card to expand.',
+      interactionSent: 'Sent',
+      interactionReply: 'Sub-session reply',
+      interactionNoReply: 'No reply yet',
+      interactionCount: 'Sent {n}',
+      interactionReplyHas: 'Replied',
+      interactionReplyNone: 'No reply yet',
+      interactionFailed: 'Send failed',
+      interactionOpen: 'Open session',
+      interactionAction_ask: 'Message',
+      interactionAction_answer: 'Answer question',
+      interactionAction_decide: 'Run action card',
+      // 0.3.3 summary bar / simple chat / avatar
+      summaryOutline: 'Summary',
+      summaryNone: 'No steward yet.',
+      summaryWorking: 'Running {n}',
+      summaryPending: 'Pending {n}',
+      summaryTotal: 'Watching {n}',
+      detailSimple: 'Simple',
+      detailFull: 'Detailed',
+      detailModeHint: 'Simple: conversation and sub-session cards only. Detailed: also shows system injections, tool calls and end reasons.',
+      avatarTitle: 'Steward avatar',
+      avatarPlaceholder: 'Image URL (http/https), or up to 8 characters of text',
+      avatarPick: 'Pick image',
+      avatarSave: 'Save avatar',
+      avatarClear: 'Clear avatar',
+      avatarSaved: 'Avatar saved',
+      avatarCleared: 'Avatar cleared',
+      avatarTooBig: 'Image is too large — use one under about 300KB.',
+      avatarFail: 'Could not set avatar: ',
+      avatarDefault: '管',
+      avatarHint: 'Shown on the steward card, detail header and summary bar; stored in the local ledger only.',
+      avatarBadType: 'Only PNG, JPEG, WebP and GIF images are supported.',
+      avatarReadFail: 'Could not read the image — try again or use an image URL.',
+      summaryLabel: 'Steward summary',
+      detailMode: 'Chat display mode',
+      tabLabel: 'Panel tabs',
+      tabSummary: 'Summary',
+      tabList: 'List',
+      tabChat: 'Chat',
+      tabMore: 'More',
+      tabSettings: 'Settings',
+      tabChatHint: 'Pick a session card in List to see the chat here.',
+      settingsHint: 'Pick a session card in List to see its settings here.',
+      settingsTitle: 'Session settings',
+      morePageTitle: 'More',
+      summaryOutlineTitle: 'Steward outline',
+      summaryOutlineEmpty: 'No steward outline yet. Generate one in Settings.',
+      // 0.3.11：提纲四节标签
+      outlineGoal: 'Goal',
+      outlineDone: 'Done',
+      outlineDoing: 'In progress',
+      outlineBlocked: 'Blocked',
+      outlineEmptySection: 'None',
+      summaryStatLabel: 'Session stats',
+      summaryTableTitle: 'Watched session summary',
+      summaryGenerate: 'Generate summary',
+      summaryRegenerate: 'Regenerate',
+      summaryGenerating: 'Summarizing watched sessions…',
+      summaryHint: 'Written by the model from the recent turns of each watched session; top-level watched sessions only.',
+      summaryEmpty: 'No summary yet. Click Generate to let the model read the watched sessions.',
+      summaryFailed: 'Summary failed: ',
+      summaryColSituation: 'Situation',
+      summaryColDecisions: 'Pending decisions',
+      summaryColAcceptance: 'Pending acceptance',
+      summaryColSession: 'Session',
+      summaryColStatus: 'Status',
+      summaryColActive: 'Last active',
+      summaryGeneratedAt: 'Generated at {t}',
+      summaryOpen: 'Open session',
+      summaryActiveJust: 'Active just now',
+      summaryActiveNone: '—',
+      unreadNew: 'New message',
+      askEnterHint: 'Enter to send · Shift+Enter for a new line',
+      turnRail: 'Turn shortcuts',
+      turnJump: 'Jump to this turn',
+      turnUserMark: 'Turn with a user message',
+      mdLink: 'Link',
+      // 0.3 additions
+      sysInject: 'System injection',
+      sysInjectLines: 'System injection · {n} lines',
+      autoNotifyTitle: 'A sub-session finished a task',
+      autoNotifyTitlePlural: '{n} sub-sessions finished a task',
+      autoNotifyExpand: 'Show notification',
+      autoNotifyCollapse: 'Hide notification',
+      expandFull: 'Show full text',
+      collapseFull: 'Collapse',
+      more: 'More',
+      less: 'Less',
+      overviewPage: 'Overview page',
+      overviewLoading: 'Building the overview page…',
+      overviewFail: 'Could not open the overview page: ',
+      exportImage: 'Export overview image (PNG/HTML)',
+      overviewOpenFile: 'Open overview image',
+      overviewOpenFolder: 'Open containing folder',
+      overviewOpenFail: 'Could not open the overview image: ',
+      overviewNoneYet: 'No overview image yet',
+      overviewOpened: 'Opened',
+      overviewLastAt: 'Latest overview image',
+      pollingNote: 'Polling updates',
+      liveNote: 'Live',
+      reconnectNote: 'Live connection lost, reconnecting…',
+      disconnectedNote: 'Disconnected',
+      msgPending: 'Sending…',
+      msgFailed: 'Send failed — tap to retry',
+      retrySend: 'Retry',
+      answerNotReady: 'This question is still open (model running); answer it once it is continued.',
+      answerDelegated: 'This child session is owned by another live agent (subagent); a human cannot answer it. Put the question in the subagent final result, or let its parent session answer.',
+      answerCallerNotLive: 'This session has no live instance right now; cannot answer.',
+      answerElsewhere: 'Answered in the native UI',
+      answerReadOnly: 'Read-only share viewers cannot submit answers.',
+      readOnlyBanner: 'Read-only: share viewers can look, not send messages or answer questions.',
+      writeBanner: 'Write mode: share viewers can send messages and answer questions.',
+      readOnlyAction: 'This action is not allowed in a read-only share.',
+      questionOpen: 'Model running, waiting to continue',
+      questionChild: 'Child session',
+      shareProbeFail: 'liveshare probe: ',
+      shareRetry: 'Retry',
+      shareDiagCopy: 'Copy diagnostics',
+      shareDiagnostic: 'Diagnostics',
+      shareCopied: 'Diagnostics copied',
+      shareDiagTitle: 'Share failed',
+      shareNoServiceHint: 'liveshare is not installed or not enabled; check the Plugins page.',
+      status_delegated: 'Owned by a subagent — cannot answer',
+      status_caller_not_live: 'Session is not live',
+      status_bad_answer: 'Answer does not match the question',
+      status_reply_queued: 'Reply is queued',
+      status_not_ready: 'Question is not continued yet',
+      status_stale: 'Question is stale',
+      // 0.4.0 Feishu share
+      feishuTitle: 'Feishu bot',
+      feishuHint: 'Push the Steward panel (outline, summary, watched sessions, pending decisions) to Feishu and operate it there; only the bound Feishu user can read or act.',
+      feishuUnavailable: 'Feishu channel is not initialised.',
+      feishuNoSdk: 'This machine has no Feishu SDK (@larksuiteoapi/node-sdk); long connection is unavailable.',
+      feishuAppId: 'App ID',
+      feishuAppIdPlaceholder: 'App ID starting with cli_',
+      feishuAppSecret: 'App Secret',
+      feishuAppSecretPlaceholder: 'Paste App Secret (never echoed)',
+      feishuSecretSaved: 'Secret saved (leave blank to keep)',
+      feishuDomain: 'Platform',
+      feishuDomainFeishu: 'Feishu (China)',
+      feishuDomainLark: 'Lark (international)',
+      feishuSaveConnect: 'Save and connect',
+      feishuQrTitle: 'Create and bind a bot by scanning with Feishu',
+      feishuQrHint: 'Scan the QR code with Feishu and confirm: the bot is created, credentials are saved and your Feishu account is bound. No App ID or App Secret needed.',
+      feishuQrStart: 'Generate QR code',
+      feishuQrRefresh: 'Regenerate QR code',
+      feishuQrCancel: 'Cancel scan',
+      feishuQrScanHint: 'Scan the QR code with Feishu to create the bot automatically',
+      feishuQrWaiting: 'Waiting for scan…',
+      feishuQrStarting: 'Requesting a QR code from Feishu…',
+      feishuQrSaving: 'Scanned; saving credentials and connecting…',
+      feishuQrSuccess: 'Bot created and connected; your Feishu account is bound.',
+      feishuQrExpired: 'The QR code expired. Generate a new one.',
+      feishuQrCancelled: 'Scan cancelled.',
+      feishuQrFailed: 'QR setup failed: ',
+      feishuQrLink: 'Cannot scan? Open this link in Feishu',
+      feishuQrManual: 'Enter App ID / App Secret manually (advanced, for an existing enterprise app)',
+      feishuReconnect: 'Reconnect',
+      feishuDisconnect: 'Disconnect',
+      feishuConnected: 'Connected',
+      feishuConnecting: 'Connecting…',
+      feishuStopped: 'Stopped',
+      feishuErrorState: 'Error',
+      feishuUnconfigured: 'Not configured',
+      feishuBindCode: 'Generate bind code',
+      feishuBindHint: 'DM the bot in Feishu and send: 绑定 <code>. Only the bound user can view or operate.',
+      feishuBound: 'Bound Feishu user',
+      feishuUnbound: 'No Feishu user bound yet',
+      feishuUnbind: 'Unbind',
+      feishuPush: 'Push current panel to Feishu',
+      feishuPushDetail: 'Push this session to Feishu',
+      feishuSaved: 'Feishu configuration saved',
+      feishuSaveFail: 'Could not save Feishu configuration: ',
+      feishuPushed: 'Pushed to Feishu',
+      feishuPushFail: 'Push failed: ',
+      feishuBindGenerated: 'Bind code generated (valid for 10 minutes)',
+      feishuBindFail: 'Could not generate bind code: ',
+      feishuReset: 'Clear Feishu configuration',
+      feishuResetHint: 'Disconnects, removes App Secret and the binding.',
+      feishuBot: 'Bot',
+      feishuChannelLink: 'Phone share link (Liveshare)',
+      feishuChannelBot: 'Push to the Feishu bot',
+      feishuChannelBotHint: 'Pushes the whole panel to the bound Feishu chat; buttons and commands work there.',
+      feishuChannelNotBound: 'Configure and bind the Feishu section on the More tab first.',
+      feishuChannelNotReady: 'Feishu is not connected yet; save and connect on the More tab.',
+      feishuChannelLinkHint: 'Creates a web link / QR code that viewers open with their granted permission.',
+      feishuChannel: 'Share via',
+      feishuCopiedCode: 'Copy code',
     };
 
     // ───────────────────────────── 样式 ─────────────────────────────
 
     const CSS = [
+      // live 主题 token 之外的别名一律走 --stw-* 兜底（0.3：不再引用不存在的 token）
+      '.stw-page{--stw-border:var(--dsw-alias-border-l2,#d0d7e2);--stw-border-soft:var(--dsw-alias-border-l1,#e5e8ef);--stw-hover:rgba(128,128,128,0.12);--stw-active:rgba(78,134,200,0.14);--stw-tertiary:var(--dsw-alias-label-secondary,#5b6472);--stw-skeleton:rgba(128,128,128,0.08)}',
       '.stw-page *,.stw-page *::before,.stw-page *::after,.stw-actions *{box-sizing:border-box}',
       '.stw-page{height:100%;min-height:0;min-width:0;display:flex;flex-direction:column;overflow:hidden;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);font-size:14px;line-height:1.55}',
-      '.stw-header-area{flex:0 0 auto;min-width:0;display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-bottom:1px solid var(--dsw-alias-border-l2);max-height:55%;overflow-y:auto}',
+      '.stw-header-area{flex:0 0 auto;min-width:0;display:flex;flex-direction:column;gap:6px;padding:8px 12px;border-bottom:1px solid var(--stw-border);max-height:30vh;overflow-y:auto}',
       '.stw-header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-width:0}',
-      '.stw-title{margin:0;font-size:18px;line-height:1.3;font-weight:650;min-width:0;overflow-wrap:anywhere}',
+      '.stw-title{margin:0;font-size:16px;line-height:1.3;font-weight:650;min-width:0;overflow-wrap:anywhere}',
       '.stw-sub{font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary);min-width:0;overflow-wrap:anywhere}',
       '.stw-grow{flex:1 1 auto;min-width:0}',
       '.stw-space{flex:1 1 auto;min-width:0}',
       '.stw-hint{font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary);min-width:0;overflow-wrap:anywhere}',
       '.stw-strong{font-weight:600;min-width:0;overflow-wrap:anywhere}',
-      '.stw-code{font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary);min-width:0;overflow-wrap:anywhere;word-break:break-all}',
-      '.stw-btn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:40px;max-width:100%;margin:0;padding:8px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.35;text-align:left;white-space:normal;overflow-wrap:anywhere;cursor:pointer}',
-      '.stw-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}',
+      '.stw-code{font-size:12px;line-height:1.5;color:var(--stw-tertiary);min-width:0;overflow-wrap:anywhere;word-break:break-all}',
+      '.stw-btn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:40px;max-width:100%;margin:0;padding:8px 12px;border-radius:10px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.35;text-align:left;white-space:normal;overflow-wrap:anywhere;cursor:pointer}',
+      '.stw-btn:hover:not(:disabled){background:var(--stw-hover)}',
       '.stw-btn:focus-visible,.stw-input:focus-visible,.stw-select:focus-visible,.stw-textarea:focus-visible,.stw-card-main:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}',
       '.stw-btn:disabled{opacity:0.5;cursor:not-allowed}',
       '.stw-btn-primary{background:var(--dsw-alias-brand-primary);border-color:transparent;color:var(--dsw-alias-bg-base)}',
@@ -449,28 +898,51 @@ window.__ModuleLoader__.load({
       '.stw-btn-active{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}',
       '.stw-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-width:0}',
       '.stw-field{display:flex;flex-direction:column;gap:4px;flex:1 1 200px;min-width:0;max-width:100%}',
-      '.stw-input,.stw-select,.stw-textarea{display:block;width:100%;min-width:0;max-width:100%;min-height:40px;margin:0;padding:8px 10px;border-radius:10px;border:1px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:1.5}',
+      '.stw-input,.stw-select,.stw-textarea{display:block;width:100%;min-width:0;max-width:100%;min-height:40px;margin:0;padding:8px 10px;border-radius:10px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:1.5}',
       '.stw-textarea{resize:vertical;min-height:84px;white-space:pre-wrap;overflow-wrap:anywhere}',
       '.stw-check{display:inline-flex;align-items:center;gap:8px;min-height:40px;padding:4px 0;font-size:13px;cursor:pointer;min-width:0}',
       '.stw-check input{width:18px;height:18px;margin:0;flex:0 0 auto;accent-color:var(--dsw-alias-brand-primary)}',
-      '.stw-note{padding:8px 10px;border-radius:10px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);font-size:13px;line-height:1.6;min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}',
-      '.stw-notice{padding:8px 10px;border-radius:10px;border:1px solid var(--dsw-alias-border-l2);font-size:13px;line-height:1.55;min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}',
+      '.stw-note{padding:8px 10px;border-radius:10px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-2);font-size:13px;line-height:1.6;min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}',
+      '.stw-notice{padding:8px 10px;border-radius:10px;border:1px solid var(--stw-border);font-size:13px;line-height:1.55;min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}',
       '.stw-notice-success{border-color:var(--dsw-alias-state-success-primary);color:var(--dsw-alias-state-success-primary)}',
       '.stw-notice-warn{border-color:var(--dsw-alias-state-warn-primary);color:var(--dsw-alias-state-warn-primary)}',
       '.stw-notice-error{border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-state-error-primary)}',
-      '.stw-notice-info{border-color:var(--dsw-alias-border-l3);color:var(--dsw-alias-label-secondary)}',
-      '.stw-main{flex:1 1 auto;min-height:0;min-width:0;display:flex;flex-direction:column;overflow-y:auto}',
-      '.stw-list{display:flex;flex-direction:column;gap:10px;padding:12px;min-width:0}',
-      '.stw-side{display:flex;flex-direction:column;gap:12px;padding:12px;min-width:0}',
-      '.stw-side-empty{display:none}',
-      '.stw-card{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:12px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);min-width:0}',
-      '.stw-card-active{border-color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-active)}',
+      '.stw-notice-info{border-color:var(--stw-border);color:var(--dsw-alias-label-secondary)}',
+      '.stw-main{flex:1 1 auto;min-height:0;min-width:0;display:flex;flex-direction:column;overflow:hidden}',
+      '.stw-tabpanel{display:flex;flex-direction:column;min-height:0;min-width:0;flex:1 1 auto;overflow:hidden}',
+      '.stw-tabpanel[hidden]{display:none}',
+      '.stw-list-page{overflow-y:auto}',
+      '.stw-list{display:flex;flex-direction:column;gap:8px;padding:10px;min-width:0}',
+      '.stw-tab-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:28px 16px;flex:1 1 auto;min-width:0;text-align:center}',
+      // 0.3.5：标签页改细下划线样式（原生对话风），不再是药丸块
+      '.stw-tabs{display:flex;flex-wrap:wrap;align-items:stretch;gap:2px;min-width:0;width:100%;padding:0;border:0;border-bottom:1px solid var(--stw-border-soft);background:transparent}',
+      '.stw-tab{appearance:none;-webkit-appearance:none;position:relative;display:inline-flex;align-items:center;gap:6px;min-height:36px;margin:0;padding:6px 12px;border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13.5px;line-height:1.35;cursor:pointer}',
+      '.stw-tab:hover:not(.stw-tab-active){color:var(--dsw-alias-label-primary);border-bottom-color:var(--stw-border)}',
+      '.stw-tab:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px}',
+      '.stw-tab-active{color:var(--dsw-alias-label-primary);font-weight:600;border-bottom-color:var(--dsw-alias-brand-primary);background:transparent;box-shadow:none}',
+      '.stw-tab-count{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--stw-active);color:var(--dsw-alias-brand-primary);font-size:11px;font-weight:650}',
+      '.stw-tabs-left,.stw-tabs-right{display:inline-flex;flex-wrap:wrap;align-items:stretch;gap:2px;min-width:0}',
+      '.stw-tabs-right{margin-left:auto}',
+      '.stw-chat-page{overflow:hidden}',
+      '.stw-chat-block{display:flex;flex-direction:column;gap:10px;min-width:0}',
+      '.stw-attention-inline{padding:0;min-width:0}',
+      '.stw-detail-wrap{display:flex;flex-direction:column;min-height:0;min-width:0;flex:1 1 auto;overflow:hidden}',
+      '.stw-detail-head{flex:0 0 auto;display:flex;flex-direction:column;gap:4px;padding:8px 12px;border-bottom:1px solid var(--stw-border-soft);background:transparent;min-width:0}',
+      '.stw-detail-head-row{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;min-width:0}',
+      '.stw-detail-body{flex:1 1 auto;min-height:0;min-width:0;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px}',
+      '.stw-composer{flex:0 0 auto;display:flex;flex-direction:column;gap:8px;padding:10px 14px 12px;border-top:1px solid var(--stw-border-soft);background:transparent;min-width:0}',
+      '.stw-composer textarea{min-height:56px;max-height:30vh}',
+      '.stw-composer-input{min-height:52px;max-height:30vh;padding:10px 12px;border-radius:14px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-2);resize:vertical}',
+      '.stw-composer-input:focus{outline:none;border-color:var(--dsw-alias-brand-primary);box-shadow:0 0 0 2px var(--stw-active)}',
+      '.stw-composer .stw-btn-primary{min-width:84px;border-radius:12px}',
+      '.stw-card{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:12px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-1);min-width:0}',
+      '.stw-card-active{border-color:var(--dsw-alias-brand-primary);background:var(--stw-active)}',
       '.stw-card-child{background:var(--dsw-alias-bg-layer-2)}',
-      '.stw-card-main{display:flex;flex-direction:column;gap:6px;width:100%;min-width:0;margin:0;padding:0;border:0;border-radius:8px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}',
+      '.stw-card-main{display:flex;flex-direction:column;gap:4px;width:100%;min-width:0;margin:0;padding:0;border:0;border-radius:8px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}',
       '.stw-card-main:disabled{opacity:0.6;cursor:default}',
       '.stw-card-top{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;min-width:0}',
       '.stw-name{font-size:15px;line-height:1.4;font-weight:600;min-width:0;flex:1 1 auto;overflow-wrap:anywhere}',
-      '.stw-badge{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);font-size:12px;line-height:1.5;white-space:nowrap;flex:0 0 auto}',
+      '.stw-badge{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-2);font-size:12px;line-height:1.5;white-space:nowrap;flex:0 0 auto}',
       '.stw-dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:0 0 auto}',
       '.stw-chip{font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary);min-width:0;overflow-wrap:anywhere}',
       '.stw-pending{font-size:13px;line-height:1.5;font-weight:600;color:var(--dsw-alias-state-warn-primary);min-width:0;overflow-wrap:anywhere}',
@@ -478,27 +950,180 @@ window.__ModuleLoader__.load({
       '.stw-node{display:flex;flex-direction:column;gap:6px;min-width:0}',
       '.stw-section{display:flex;flex-direction:column;gap:8px;min-width:0}',
       '.stw-section-title{font-size:15px;line-height:1.4;font-weight:650;min-width:0;overflow-wrap:anywhere}',
-      '.stw-block{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:12px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);min-width:0}',
+      '.stw-block{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:12px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-1);min-width:0}',
       '.stw-block-warn{border-color:var(--dsw-alias-state-warn-primary)}',
       '.stw-block-error{border-color:var(--dsw-alias-state-error-primary)}',
       '.stw-pre{font-size:13px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;min-width:0;max-width:100%;padding:8px 10px;border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
-      '.stw-turn{display:flex;flex-direction:column;gap:6px;min-width:0}',
-      '.stw-turn-head{font-size:12px;font-weight:600;color:var(--dsw-alias-label-tertiary);letter-spacing:0.02em}',
-      '.stw-msg{display:flex;flex-direction:column;gap:2px;min-width:0;padding:8px 10px;border-radius:10px;background:var(--dsw-alias-bg-layer-2);border:1px solid transparent}',
-      '.stw-msg-user{border-color:var(--dsw-alias-border-l2)}',
-      '.stw-msg-assistant{background:var(--dsw-alias-bg-layer-1);border-color:var(--dsw-alias-border-l3)}',
-      '.stw-msg-tool{background:var(--dsw-alias-bg-skeleton)}',
+      '.stw-chat-area{display:flex;gap:8px;min-width:0;align-items:flex-start}',
+      '.stw-chat-list{display:flex;flex-direction:column;gap:16px;min-width:0;flex:1 1 auto}',
+      '.stw-turn-rail{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;gap:5px;padding:4px 0;min-width:22px}',
+      '.stw-turn-dot{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;margin:0;padding:0;border-radius:6px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;line-height:1;cursor:pointer}',
+      '.stw-turn-dot:hover{background:var(--stw-hover)}',
+      '.stw-turn-dot:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}',
+      '.stw-turn-dot-user{border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-state-error-primary);background:rgba(220,60,60,0.12)}',
+      '.stw-turn-dot-active{box-shadow:0 0 0 2px var(--stw-active);border-color:var(--dsw-alias-brand-primary)}',
+      '.stw-turn-dot-user.stw-turn-dot-active{box-shadow:0 0 0 2px rgba(220,60,60,0.25)}',
+      '.stw-turn{display:flex;flex-direction:column;gap:10px;min-width:0}',
+      // 0.3.5：原生对话风——无边框轻气泡：管家靠左纯文本带头像，用户靠右浅色气泡
+      '.stw-msg-row{display:flex;align-items:flex-start;gap:8px;min-width:0}',
+      '.stw-msg-row-user{justify-content:flex-end}',
+      '.stw-msg-row-assistant{justify-content:flex-start}',
+      '.stw-msg-avatar{flex:0 0 auto;display:inline-flex;align-items:flex-start;margin-top:2px}',
+      '.stw-msg{display:flex;flex-direction:column;gap:4px;min-width:0;max-width:min(86%,700px);padding:8px 12px;border-radius:16px;background:var(--dsw-alias-bg-layer-2);border:0;overflow-wrap:anywhere}',
+      '.stw-msg-user{background:var(--stw-active);border:0;border-bottom-right-radius:6px;padding:8px 14px}',
+      '.stw-msg-assistant{background:transparent;border:0;border-radius:0;padding:2px 0;max-width:min(90%,720px)}',
+      '.stw-msg-assistant:has(.stw-interaction){width:100%;max-width:min(96%,720px);padding:4px 0}',
+      '.stw-msg-row-user .stw-msg{max-width:min(80%,600px)}',
+      '.stw-msg-tool{background:var(--stw-skeleton);padding:6px 10px;border-radius:10px}',
+      '.stw-msg-pending{opacity:0.65}',
+      '.stw-msg-failed{box-shadow:inset 0 0 0 1px var(--dsw-alias-state-error-primary)}',
+      '.stw-msg-sys{background:var(--stw-skeleton);border:0;border-radius:8px}',
+      '.stw-msg-sys-head{display:flex;align-items:center;gap:6px;width:100%;min-height:32px;margin:0;padding:4px 8px;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;text-align:left;cursor:pointer}',
+      // 0.3.6：自动通知既不是用户消息（右）也不是管家回复（左），是一条居中的折叠提示条。
+      '.stw-notify{display:flex;flex-direction:column;align-items:center;gap:6px;width:100%;margin:2px 0}',
+      '.stw-notify-head{display:inline-flex;align-items:center;justify-content:center;gap:6px;max-width:min(90%,520px);min-height:28px;margin:0;padding:3px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:1.4;text-align:center;cursor:pointer}',
+      '.stw-notify-head:hover{border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}',
+      '.stw-notify-body{width:min(100%,640px);margin:0;padding:8px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}',
+      '.stw-fold-btn{align-self:flex-start;min-height:32px;margin:0;padding:2px 6px;border:0;background:transparent;color:var(--dsw-alias-brand-primary);font:inherit;font-size:12px;cursor:pointer}',
       '.stw-msg-who{font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary)}',
       '.stw-msg-body{font-size:14px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;min-width:0}',
+      '.stw-msg-body.stw-md{white-space:normal}',
+      '.stw-msg-body.clamped{display:-webkit-box;-webkit-line-clamp:8;-webkit-box-orient:vertical;overflow:hidden}',
+      // 0.3.4 Markdown
+      '.stw-md-p{margin:0 0 6px;min-width:0}',
+      '.stw-md-p:last-child,.stw-md-list:last-child,.stw-md-pre:last-child,.stw-md-quote:last-child{margin-bottom:0}',
+      '.stw-md-h{margin:8px 0 4px;line-height:1.35;font-weight:650}',
+      '.stw-md-h1{font-size:19px}.stw-md-h2{font-size:17px}.stw-md-h3{font-size:15.5px}',
+      '.stw-md-h4,.stw-md-h5,.stw-md-h6{font-size:14px}',
+      '.stw-md-list{margin:0 0 6px;padding-left:22px;display:flex;flex-direction:column;gap:2px}',
+      '.stw-md-li{min-width:0;overflow-wrap:anywhere}',
+      '.stw-md-pre{margin:0 0 6px;padding:9px 11px;border-radius:10px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--stw-border);overflow-x:auto;max-width:100%;font-size:13px;line-height:1.55;white-space:pre;overflow-wrap:normal}',
+      '.stw-md-codeblock{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;color:var(--dsw-alias-label-primary)}',
+      '.stw-md-code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;padding:1px 5px;border-radius:5px;background:var(--stw-skeleton);border:1px solid var(--stw-border-soft)}',
+      '.stw-md-link{color:var(--dsw-alias-brand-primary);text-decoration:underline;overflow-wrap:anywhere}',
+      '.stw-md-quote{margin:0 0 6px;padding:2px 0 2px 10px;border-left:3px solid var(--stw-border);color:var(--dsw-alias-label-secondary);min-width:0}',
+      '.stw-md-hr{border:0;border-top:1px solid var(--stw-border);margin:8px 0}',
+      // 0.3.7：Markdown 表格（横向可滚动，避免把气泡撑爆）
+      '.stw-md-table-wrap{margin:0 0 6px;max-width:100%;overflow-x:auto}',
+      '.stw-md-table{border-collapse:collapse;width:100%;min-width:320px;font-size:13px;line-height:1.55;table-layout:auto}',
+      '.stw-md-td{padding:6px 10px;border:1px solid var(--stw-border);vertical-align:top;min-width:70px;max-width:360px;overflow-wrap:anywhere;word-break:break-word}',
+      '.stw-md-th{font-weight:650;background:var(--stw-skeleton);white-space:nowrap}',
+      '.stw-md-td.stw-md-td{padding:6px 10px}',
+      '.stw-md-table-wrap:last-child{margin-bottom:0}',
+      // 0.3.7：常用会话汇总表（每个常用会话一行：大致情况 / 待拍板 / 待验收）
+      '.stw-table-wrap{margin:0;max-width:100%;overflow-x:auto}',
+      '.stw-summary-table{border-collapse:collapse;width:100%;min-width:560px;font-size:13px;line-height:1.55;table-layout:auto}',
+      '.stw-th{padding:7px 10px;border:1px solid var(--stw-border);background:var(--stw-skeleton);font-weight:650;text-align:left;white-space:nowrap}',
+      '.stw-td{padding:7px 10px;border:1px solid var(--stw-border);vertical-align:top;min-width:90px;max-width:420px;overflow-wrap:anywhere;word-break:break-word}',
+      '.stw-tr:nth-child(even) .stw-td{background:var(--stw-skeleton)}',
+      // 0.3.9：汇总表的状态 / 活跃时间突出样式
+      '.stw-summary-table .stw-tr-needs .stw-td{background:rgba(229,72,77,.08)}',
+      '.stw-summary-table .stw-tr-needs .stw-td:first-child{box-shadow:inset 3px 0 0 var(--dsw-alias-state-error-primary,#e5484d)}',
+      '.stw-summary-table .stw-tr-working .stw-td{background:rgba(245,165,36,.08)}',
+      '.stw-summary-table .stw-tr-working .stw-td:first-child{box-shadow:inset 3px 0 0 var(--dsw-alias-state-warn-primary,#f5a524)}',
+      '.stw-status-cell{display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
+      '.stw-status-cell .stw-badge{font-weight:650;font-size:12.5px}',
+      '.stw-activity{display:inline-flex;align-items:center;gap:4px;white-space:nowrap;font-variant-numeric:tabular-nums;font-size:12.5px}',
+      '.stw-act-hot{color:var(--dsw-alias-state-success-primary);font-weight:650}',
+      '.stw-act-warm{color:var(--dsw-alias-state-warn-primary);font-weight:600}',
+      '.stw-act-cool{color:var(--dsw-alias-label-secondary)}',
+      '.stw-act-none{color:var(--dsw-alias-label-tertiary)}',
+      '.stw-act-dot-hot{background:var(--dsw-alias-state-success-primary)}',
+      '.stw-overview-result{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px;min-width:0}',
+      '.stw-overview-path{flex:1 1 200px;min-width:0;font-size:12px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;word-break:break-all}',
+      '.stw-link-btn{appearance:none;-webkit-appearance:none;display:inline-block;margin:0;padding:0;border:0;border-radius:0;background:transparent;color:var(--dsw-alias-brand-primary);font:inherit;font-size:13px;line-height:1.5;text-align:left;text-decoration:underline;cursor:pointer}',
+      '.stw-link-btn:hover:not(:disabled){filter:brightness(1.1)}',
+      '.stw-link-btn:disabled{opacity:0.5;cursor:not-allowed}',
+      // 0.3.7：两栏外壳（左：常用会话列表；右：五标签/对话）——按 design/prototype.html 改版
+      '.stw-shell{display:flex;flex:1 1 auto;min-height:0;min-width:0;gap:0}',
+      '.stw-side{flex:0 0 auto;width:232px;min-width:0;max-width:232px;display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--stw-border-soft);background:var(--dsw-alias-bg-layer-1)}',
+      '.stw-side-head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:8px 10px;border-bottom:1px solid var(--stw-border-soft);min-width:0}',
+      '.stw-side-list{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;padding:6px;gap:2px}',
+      '.stw-side-item{appearance:none;-webkit-appearance:none;display:flex;align-items:flex-start;gap:8px;width:100%;min-width:0;margin:0;padding:8px;border:0;border-bottom:1px solid var(--stw-border-soft);border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;text-align:left;cursor:pointer}',
+      '.stw-side-item:hover{background:var(--stw-hover)}',
+      '.stw-side-item:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px}',
+      '.stw-side-item-active{background:var(--stw-active);box-shadow:inset 2px 0 0 var(--dsw-alias-brand-primary)}',
+      '.stw-side-item-body{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 auto}',
+      '.stw-side-item-top{display:flex;align-items:center;gap:6px;min-width:0}',
+      '.stw-side-item-name{flex:1 1 auto;min-width:0;font-size:13px;line-height:1.4;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.stw-side-pin{flex:0 0 auto;font-size:10px;line-height:1.4;padding:0 5px;border-radius:999px;border:1px solid var(--stw-border-soft);color:var(--dsw-alias-label-secondary)}',
+      // 0.3.8：总管家有新回复时侧栏条目的未读小红点
+      '.stw-side-unread{display:inline-block;flex:0 0 auto;width:8px;height:8px;margin:0 1px;border-radius:50%;background:var(--dsw-alias-state-error-primary,#e5484d)}',
+      '.stw-side-item-sub{font-size:11.5px;line-height:1.45;color:var(--dsw-alias-label-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}',
+      '.stw-shell-main{flex:1 1 auto;min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}',
+      '.stw-shell-main>.stw-main{flex:1 1 auto;min-height:0}',
+      '.stw-work-head{flex:0 0 auto;display:flex;flex-direction:column;gap:6px;min-width:0;padding:10px 14px 8px;border-bottom:1px solid var(--stw-border-soft);max-height:30vh;overflow-y:auto}',
+      '.stw-work-head .stw-tabs{border-bottom:0}',
+      '.stw-shell-side-hidden .stw-side{display:none}',
+      '.stw-btn-ghost{min-height:32px;padding:4px 8px;border-color:transparent;background:transparent;color:var(--dsw-alias-label-secondary)}',
+      '@media (max-width:720px){.stw-shell{flex-direction:column}.stw-side{width:auto;max-width:none;max-height:34vh;border-right:0;border-bottom:1px solid var(--stw-border-soft)}.stw-side-list{flex-direction:row;overflow-x:auto;overflow-y:hidden}.stw-side-item{flex:0 0 auto;width:190px;border-bottom:0}.stw-side-item-active{box-shadow:inset 0 2px 0 var(--dsw-alias-brand-primary)}}',
+      '.stw-md-strong{font-weight:650}',
+      '.stw-md-em{font-style:italic}',
+      '.stw-md-del{text-decoration:line-through;color:var(--dsw-alias-label-secondary)}',
       '.stw-msg-note{font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary);padding:2px 0;white-space:pre-wrap;overflow-wrap:anywhere}',
       '.stw-msg-result{font-size:13px;line-height:1.6;color:var(--dsw-alias-label-secondary);white-space:pre-wrap;overflow-wrap:anywhere;min-width:0;padding:2px 0}',
       '.stw-msg-text{font-size:14px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;min-width:0}',
+      '.stw-interactions{display:flex;flex-direction:column;gap:8px;min-width:0}',
+      '.stw-interactions-cap{font-size:11.5px;line-height:1.4;color:var(--dsw-alias-label-secondary);padding-left:2px}',
+      // 0.3.3：摘要条 / 头像 / 简洁-详细模式切换
+      '.stw-summary{flex:1 1 auto;min-height:0;min-width:0;display:flex;flex-direction:column;gap:14px;padding:16px 14px;overflow-y:auto;align-self:stretch}',
+      // 0.3.12：摘要页是固定高度的纵向 flex 滚动区——子块一律不许被压缩（flex-shrink:0），否则提纲一长就会被压扁、
+      // 内容溢出压在下方汇总表上（0.3.11 的四节提纲更容易触发）。滚动交给 .stw-summary 自己。
+      '.stw-summary>*{flex:0 0 auto;min-width:0}',
+      '.stw-summary-hero{display:flex;flex-wrap:wrap;align-items:center;gap:10px;min-width:0}',
+      '.stw-summary-id{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1 1 160px}',
+      '.stw-summary-outline-block{flex:0 0 auto;min-height:auto}',
+      '.stw-summary-block{flex:0 0 auto;min-width:0}',
+      '.stw-summary-outline-text{font-size:15px;line-height:1.8;white-space:pre-wrap;overflow-wrap:anywhere;min-width:0;padding:12px 14px;border-radius:10px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-1)}',
+      // 0.3.11：提纲按「目标 / 已完成 / 正在做 / 阻碍」四节，彩色标签开头，字号与间距加大
+      '.stw-outline{flex:0 0 auto;display:flex;flex-direction:column;gap:12px;min-width:0}',
+      '.stw-outline-rest{font-size:15px;line-height:1.8;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary);padding:2px 2px 0;min-width:0}',
+      '.stw-outline-section{flex:0 0 auto;display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:12px 14px;border-radius:12px;border:1px solid var(--stw-border);border-left-width:4px;background:var(--dsw-alias-bg-layer-1);min-width:0}',
+      '.stw-outline-tag{display:inline-flex;align-items:center;padding:3px 12px;border-radius:999px;font-size:14px;line-height:1.5;font-weight:700;letter-spacing:0.02em;white-space:nowrap;flex:0 0 auto}',
+      '.stw-outline-body{font-size:16px;line-height:1.9;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;min-width:0;width:100%}',
+      '.stw-outline-empty{color:var(--dsw-alias-label-tertiary)}',
+      '.stw-outline-section-goal{border-left-color:var(--dsw-alias-state-success-primary,#2e9b57)}',
+      '.stw-outline-tag-goal{background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#2e9b57) 22%,transparent);color:var(--dsw-alias-state-success-primary,#2e9b57)}',
+      '.stw-outline-section-done{border-left-color:var(--dsw-alias-brand-primary,#4e86c8)}',
+      '.stw-outline-tag-done{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#4e86c8) 22%,transparent);color:var(--dsw-alias-brand-primary,#4e86c8)}',
+      '.stw-outline-section-doing{border-left-color:var(--dsw-alias-state-warn-primary,#e2a548)}',
+      '.stw-outline-tag-doing{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#e2a548) 22%,transparent);color:var(--dsw-alias-state-warn-primary,#e2a548)}',
+      '.stw-outline-section-blocked{border-left-color:var(--dsw-alias-state-error-primary,#e5484d)}',
+      '.stw-outline-tag-blocked{background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#e5484d) 22%,transparent);color:var(--dsw-alias-state-error-primary,#e5484d)}',
+      '.stw-stat{padding:4px 10px;border:1px solid var(--stw-border);border-radius:999px;background:var(--dsw-alias-bg-layer-2)}',
+      '.stw-summary-name{font-size:14px;line-height:1.4;font-weight:650;min-width:0;overflow-wrap:anywhere}',
+      '.stw-summary-meta{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;min-width:0}',
+      '.stw-summary-warn{color:var(--dsw-alias-state-warn-primary)}',
+      '.stw-summary-outline{flex:1 1 160px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.stw-avatar{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:28px;height:28px;border-radius:50%;overflow:hidden;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-2);font-size:14px;line-height:1;color:var(--dsw-alias-label-primary)}',
+      '.stw-avatar-md{width:36px;height:36px;font-size:18px}',
+      '.stw-avatar-lg{width:56px;height:56px;font-size:28px}',
+      '.stw-avatar img{width:100%;height:100%;object-fit:cover;display:block}',
+      '.stw-mode-toggle{display:inline-flex;flex-wrap:wrap;gap:0;padding:2px;border-radius:10px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-2);align-self:flex-start}',
+      '.stw-mode-btn{appearance:none;-webkit-appearance:none;margin:0;min-height:32px;padding:4px 12px;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:1.4;cursor:pointer}',
+      '.stw-mode-btn-active{background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font-weight:600}',
+      '.stw-mode-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}',
+      '.stw-visually-hidden{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}',
+      '.stw-disabled{opacity:0.5;cursor:not-allowed}',
+      '.stw-interaction{display:flex;flex-direction:column;gap:6px;margin-top:4px;padding:8px 10px;border-radius:12px;border:1px solid var(--stw-border-soft);background:var(--dsw-alias-bg-layer-2);min-width:0}',
+      '.stw-interaction-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;width:100%;min-height:36px;margin:0;padding:0;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}',
+      '.stw-interaction-name{font-size:14px;font-weight:600;flex:1 1 auto;min-width:0;overflow-wrap:anywhere}',
+      '.stw-interaction-body{display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--stw-border-soft);min-width:0}',
+      '.stw-interaction .stw-msg{max-width:100%;border-radius:10px;border-bottom-right-radius:10px;border-bottom-left-radius:10px}',
+      '.stw-interaction .stw-msg-assistant{background:var(--dsw-alias-bg-layer-1);padding:6px 10px}',
+      '.stw-interaction-label{font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary);min-width:0;overflow-wrap:anywhere}',
+      // 0.3.5：设置页 / 更多页
+      '.stw-settings-page{flex:1 1 auto;min-height:0;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:16px;min-width:0}',
+      '.stw-settings{display:flex;flex-direction:column;gap:16px;min-width:0;max-width:760px;width:100%}',
+      '.stw-settings-section{display:flex;flex-direction:column;gap:8px;min-width:0}',
+      '.stw-settings-head{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;min-width:0}',
+      '.stw-more-page{flex:1 1 auto;min-height:0;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:16px;min-width:0}',
       '.stw-q{display:flex;flex-direction:column;gap:8px;min-width:0}',
       '.stw-q-title{font-size:14px;line-height:1.55;font-weight:600;min-width:0;overflow-wrap:anywhere}',
       '.stw-options{display:flex;flex-direction:column;gap:6px;min-width:0}',
-      '.stw-option{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;min-height:44px;padding:8px 10px;border-radius:10px;border:1px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit;text-align:left;cursor:pointer;min-width:0;overflow-wrap:anywhere}',
-      '.stw-option:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}',
-      '.stw-option[aria-checked="true"]{border-color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-active)}',
+      '.stw-option{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;min-height:44px;padding:8px 10px;border-radius:10px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit;text-align:left;cursor:pointer;min-width:0;overflow-wrap:anywhere}',
+      '.stw-option:hover:not(:disabled){background:var(--stw-hover)}',
+      '.stw-option[aria-checked="true"]{border-color:var(--dsw-alias-brand-primary);background:var(--stw-active)}',
       '.stw-option:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}',
       '.stw-option:disabled{opacity:0.5;cursor:not-allowed}',
       '.stw-option-label{font-size:14px;font-weight:600;line-height:1.45;min-width:0;overflow-wrap:anywhere}',
@@ -508,16 +1133,65 @@ window.__ModuleLoader__.load({
       '.stw-link{color:var(--dsw-alias-brand-primary);font-size:13px;line-height:1.5;overflow-wrap:anywhere;word-break:break-all;min-width:0}',
       '.stw-qr{width:100%;max-width:240px;margin:0 auto;padding:8px;border-radius:10px;background:#fff;color:#000;min-width:0}',
       '.stw-qr svg{display:block;width:100%;height:auto}',
-      '.stw-share-item{display:flex;flex-direction:column;gap:8px;padding:10px 0;border-top:1px solid var(--dsw-alias-border-l2);min-width:0}',
-      '.stw-overlay{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,0.55);overflow-y:auto}',
-      '.stw-dialog{width:min(460px,100%);max-height:86vh;overflow-y:auto;display:flex;flex-direction:column;gap:12px;padding:16px;border-radius:14px;border:1px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-elevated);color:var(--dsw-alias-label-primary);min-width:0;box-shadow:0 12px 40px rgba(0,0,0,0.35)}',
+      '.stw-share-item{display:flex;flex-direction:column;gap:8px;padding:10px 0;border-top:1px solid var(--stw-border);min-width:0}',
+      '.stw-overlay{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--dsw-alias-bg-overlay,rgba(0,0,0,0.55));overflow-y:auto}',
+      '.stw-dialog{width:min(460px,100%);max-height:80vh;overflow-y:auto;display:flex;flex-direction:column;gap:12px;padding:16px;border-radius:14px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1,#ffffff);color:var(--dsw-alias-label-primary);min-width:0;box-shadow:0 12px 40px rgba(0,0,0,0.35)}',
       '.stw-dialog-title{font-size:16px;line-height:1.4;font-weight:650;min-width:0;overflow-wrap:anywhere}',
       '.stw-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0;max-width:100%}',
       '.stw-actions .stw-btn{min-height:40px;padding:6px 10px}',
       '.stw-actions-error{flex:1 1 100%;font-size:12px;line-height:1.5;color:var(--dsw-alias-state-error-primary);overflow-wrap:anywhere}',
       '.stw-back{display:inline-flex}',
-      '@media (max-width:899px){.stw-main.stw-detail-open .stw-list{display:none}.stw-list{display:flex}.stw-side-empty{display:none}}',
-      '@media (min-width:900px){.stw-main{display:grid;grid-template-columns:minmax(300px,390px) minmax(0,1fr);overflow:hidden;align-items:stretch}.stw-list{overflow-y:auto;min-height:0;border-right:1px solid var(--dsw-alias-border-l2)}.stw-side{overflow-y:auto;min-height:0}.stw-side-empty{display:flex}.stw-back{display:none}}',
+      '.stw-conn{font-size:12px;line-height:1.4;color:var(--dsw-alias-label-secondary);white-space:nowrap}',
+      '.stw-conn-warn{color:var(--dsw-alias-state-warn-primary)}',
+      '.stw-conn-error{color:var(--dsw-alias-state-error-primary)}',
+      '.stw-banner{padding:6px 12px;font-size:12px;line-height:1.45;border-bottom:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}',
+      '.stw-banner-warn{color:var(--dsw-alias-state-warn-primary)}',
+      '.stw-more{display:flex;flex-direction:column;gap:6px;min-width:0}',
+      '@media (max-width:899px){.stw-composer textarea{min-height:48px}.stw-btn,.stw-input,.stw-select,.stw-textarea{min-height:44px}.stw-msg{max-width:90%}}',
+      '@media (min-width:900px){.stw-list{max-width:760px;width:100%;align-self:center}}',
+      // 0.4.1：手机分辨率适配（<=600px / <=420px）。窄屏下标签栏横向滚动、汇总表转卡片、
+      // 弹层与输入框适配软键盘与安全区，长中文/链接不再横向溢出。
+      '@media (max-width:600px){'
+        + '.stw-header-area{padding:6px 10px;max-height:34vh}'
+        + '.stw-summary{padding:12px 10px;gap:12px}'
+        + '.stw-settings-page,.stw-more-page{padding:12px 10px}'
+        + '.stw-detail-body{padding:10px 10px 12px;gap:10px}'
+        + '.stw-detail-head{padding:8px 10px}'
+        + '.stw-work-head{padding:8px 10px 6px}'
+        + '.stw-composer{padding:8px 10px calc(10px + env(safe-area-inset-bottom,0px))}'
+        + '.stw-composer-input{max-height:40vh}'
+        + '.stw-side{max-height:30vh}'
+        + '.stw-side-item{width:170px}'
+        + '.stw-tabs{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch}'
+        + '.stw-tabs-left,.stw-tabs-right{flex-wrap:nowrap;flex:0 0 auto}'
+        + '.stw-tabs-right{margin-left:0}'
+        + '.stw-tab{flex:0 0 auto;white-space:nowrap;padding:6px 10px;font-size:13px}'
+        + '.stw-summary-hero{gap:8px}'
+        + '.stw-summary-hero .stw-btn{flex:1 1 auto}'
+        + '.stw-outline-section{padding:10px 12px}'
+        + '.stw-outline-body{font-size:15px;line-height:1.85}'
+        + '.stw-msg,.stw-msg-row-user .stw-msg{max-width:92%}'
+        + '.stw-msg-assistant{max-width:100%}'
+        + '.stw-input,.stw-select,.stw-textarea,.stw-composer-input{font-size:16px}'
+        + '.stw-overlay{align-items:flex-start;padding:10px}'
+        + '.stw-dialog{width:100%;max-height:calc(100vh - 20px);max-height:calc(100dvh - 20px);padding:14px}'
+        + '.stw-table-wrap{overflow-x:visible}'
+        + '.stw-summary-table{min-width:0;width:100%;font-size:13px}'
+        + '.stw-summary-table thead{display:none}'
+        + '.stw-summary-table,.stw-summary-table tbody,.stw-summary-table tr,.stw-summary-table td{display:block;width:100%}'
+        + '.stw-summary-table tr{margin:0 0 10px;border:1px solid var(--stw-border);border-radius:12px;overflow:hidden;background:var(--dsw-alias-bg-layer-1)}'
+        + '.stw-summary-table td{border:0;border-bottom:1px solid var(--stw-border-soft);min-width:0;max-width:none;padding:6px 10px}'
+        + '.stw-summary-table tr td:last-child{border-bottom:0}'
+        + '.stw-summary-table .stw-td::before{content:attr(data-label);display:block;margin-bottom:2px;font-size:11.5px;line-height:1.4;font-weight:650;color:var(--dsw-alias-label-secondary)}'
+        + '}',
+      '@media (max-width:420px){'
+        + '.stw-summary{padding:10px 8px}'
+        + '.stw-side{max-height:26vh}'
+        + '.stw-side-item{width:150px}'
+        + '.stw-tab{padding:6px 8px;font-size:12.5px}'
+        + '.stw-avatar-lg{width:44px;height:44px;font-size:22px}'
+        + '.stw-msg-row{gap:6px}'
+        + '}',
     ].join('\n');
 
     // ───────────────────────────── 小工具 ─────────────────────────────
@@ -542,7 +1216,21 @@ window.__ModuleLoader__.load({
       const out = new Error(source.message || source.code || '请求失败');
       if (source.code) out.code = source.code;
       if (source.status !== undefined) out.status = source.status;
+      if (source.details && typeof source.details === 'object') out.details = source.details;
       return out;
+    }
+
+    /** 诊断文本：阶段 + 错误码 + 底层信息 + 时间（US-001 复制诊断信息用）。 */
+    function formatDiagnostic(err) {
+      const code = err && err.code ? String(err.code) : '';
+      const stage = err && err.details && err.details.stage ? String(err.details.stage) : '';
+      const message = err && err.message ? String(err.message) : String(err || '');
+      return [
+        'time: ' + new Date().toISOString(),
+        stage ? 'stage: ' + stage : '',
+        code ? 'code: ' + code : '',
+        'message: ' + message,
+      ].filter(Boolean).join('\n');
     }
 
     function normalizeError(err) {
@@ -564,14 +1252,14 @@ window.__ModuleLoader__.load({
      * 数据面：桌面/手机共用 Typert Remote `steward/call`。
      * 只有 connection 不可用时才退回 owner-only 的 POST /api/steward。
      */
-    async function call(op, body) {
+    async function call(op, body, signal) {
       const request = { op, body: body || {} };
       const connection = runtimeCtx && typeof runtimeCtx.get === 'function' ? runtimeCtx.get('connection') : null;
       const rpc = connection && connection.rpc && typeof connection.rpc.call === 'function' ? connection.rpc : null;
       if (rpc) {
         let result;
         try {
-          result = await rpc.call('/api', 'steward/call', { args: { request } });
+          result = await rpc.call('/api', 'steward/call', { args: { request } }, signal);
         } catch (err) {
           throw normalizeError(err);
         }
@@ -583,6 +1271,7 @@ window.__ModuleLoader__.load({
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(request),
+          ...(signal ? { signal } : {}),
         });
       } catch (err) {
         throw normalizeError(err);
@@ -604,6 +1293,621 @@ window.__ModuleLoader__.load({
       return unwrapResult(payload);
     }
 
+    /**
+     * 打开 steward 自己的 Remote stream（steward/follow，FR-7 / OQ-2 首选）。
+     * 返回 AsyncIterable 或 null（当前连接不可用/未放行时由调用方降级为增量轮询）。
+     */
+    function openFollowStream(since, signal) {
+      const connection = runtimeCtx && typeof runtimeCtx.get === 'function' ? runtimeCtx.get('connection') : null;
+      if (!connection) return null;
+      const request = { op: 'follow', body: since ? { since } : {} };
+      const payload = { args: { request } };
+      try {
+        if (connection.rpc && typeof connection.rpc.open === 'function') {
+          const local = connection.rpc.open('/api', 'steward/follow', payload, signal);
+          if (local) return local;
+        }
+      } catch (_err) { /* 降级 */ }
+      try {
+        const remote = runtimeCtx && typeof runtimeCtx.get === 'function' ? runtimeCtx.get('remote') : null;
+        if (remote && remote.streams && typeof remote.streams.open === 'function') {
+          if (typeof remote.streams.start === 'function') remote.streams.start();
+          return remote.streams.open('steward/follow', payload, signal, undefined);
+        }
+      } catch (_err) { /* 降级 */ }
+      return null;
+    }
+
+    /**
+     * 增量快照合并（FR-7 / T9，不整表 replace）：
+     * - 带 rows 的全量快照 → 直接替换；
+     * - 带 items/removed 的增量 → 按 sessionId 覆盖/追加、removed 显式删除，未出现的老条目保留；
+     * - 同时合并 suggestions / shares / suggestPool / 元信息（只覆盖出现的字段）。
+     */
+    function mergeSnapshot(prev, value) {
+      if (!value || typeof value !== 'object') return prev;
+      if (Array.isArray(value.rows)) return { ...value };
+      const base = prev && typeof prev === 'object' ? prev : {};
+      const rows = Array.isArray(base.rows) ? base.rows.slice() : [];
+      const index = new Map(rows.map((row, i) => [row && row.sessionId, i]));
+      for (const item of Array.isArray(value.items) ? value.items : []) {
+        if (!item || typeof item !== 'object' || item.sessionId === undefined || item.sessionId === null) continue;
+        const at = index.get(item.sessionId);
+        if (at === undefined) {
+          index.set(item.sessionId, rows.length);
+          rows.push(item);
+        } else {
+          rows[at] = item;
+        }
+      }
+      const removed = new Set(Array.isArray(value.removed) ? value.removed : []);
+      const nextRows = removed.size === 0 ? rows : rows.filter((row) => !removed.has(row && row.sessionId));
+      const next = { ...base, ...value, rows: nextRows };
+      delete next.items;
+      delete next.removed;
+      return next;
+    }
+
+    /** 移除当前选中项后自动选中下一条（小决定-1）；没有下一条回空态。 */
+    function pickNextSelected(previousRows, removedId, nextRows) {
+      const list = Array.isArray(previousRows) ? previousRows : [];
+      const rest = Array.isArray(nextRows) ? nextRows : [];
+      if (rest.length === 0) return null;
+      const oldIndex = list.findIndex((row) => row && row.sessionId === removedId);
+      const at = oldIndex >= 0 ? Math.min(oldIndex, rest.length - 1) : 0;
+      return rest[at] ? rest[at].sessionId : null;
+    }
+
+    /**
+     * 当前页面权限（US-009 / US-010 / FR-25）：
+     * owner = 本机；viewer = Liveshare viewer 页面（__DSH_LIVESHARE_VIEWER__ 存在），
+     * 权限从 /__liveshare/context?shareId=… 的 capabilities.sessionMode 读取（view / write）。
+     * 读不到时按只读处理（更安全）。
+     */
+    async function detectAccess() {
+      const target = typeof globalThis !== 'undefined' ? globalThis.__DSH_LIVESHARE_VIEWER__ : null;
+      if (!target) return { mode: 'owner', sessionMode: 'owner', readOnly: false, expiresAt: null, warnings: [], reason: null };
+      const basePath = typeof target.basePath === 'string' ? target.basePath : '';
+      const shareId = typeof target.shareId === 'string' ? target.shareId : '';
+      try {
+        const response = await fetch(basePath + '/__liveshare/context?shareId=' + encodeURIComponent(shareId), { credentials: 'same-origin' });
+        if (!response || !response.ok) {
+          return { mode: 'viewer', sessionMode: 'view', readOnly: true, expiresAt: null, warnings: [], reason: 'context-http-' + (response ? response.status : '?') };
+        }
+        const data = await response.json();
+        const caps = data && data.capabilities && typeof data.capabilities === 'object' ? data.capabilities : {};
+        const sessionMode = caps.sessionMode === 'write' ? 'write' : 'view';
+        const warnings = [];
+        if (caps.sessionMode === undefined) warnings.push('sessionMode 未确认，按只读处理');
+        if (caps.online === false) warnings.push('宿主当前不在线');
+        return {
+          mode: 'viewer',
+          sessionMode,
+          readOnly: sessionMode !== 'write',
+          expiresAt: typeof caps.expiresAt === 'number' ? caps.expiresAt : (typeof caps.expiresAt === 'string' ? caps.expiresAt : null),
+          warnings,
+          reason: caps.sessionModeReason ?? null,
+        };
+      } catch (err) {
+        return { mode: 'viewer', sessionMode: 'view', readOnly: true, expiresAt: null, warnings: [], reason: 'context-failed' };
+      }
+    }
+
+    /** 访问态是否只读（owner = false；viewer 只有 sessionMode === 'write' 才可写）。 */
+    function isReadOnlyAccess(access) {
+      if (!access || typeof access !== 'object') return false;
+      if (access.mode === 'owner') return false;
+      return access.readOnly === true || access.sessionMode !== 'write';
+    }
+
+    /** 把 detail 弄成 [{ turn, blocks:[{kind,text,collapsed?,lineCount?}] }]：优先结构化 transcript，旧数据退回 parseTurns。 */
+    function turnsOfDetail(detail) {
+      if (detail && Array.isArray(detail.transcript)) {
+        const out = detail.transcript.map((turn) => ({
+          turn: turn && typeof turn.turn === 'number' ? turn.turn : null,
+          blocks: (Array.isArray(turn && turn.blocks) ? turn.blocks : []).map((block) => {
+            const text = typeof block?.text === 'string' ? block.text : String(block?.text ?? '');
+            const lineCount = typeof block?.lineCount === 'number' ? block.lineCount : Math.max(1, text.split('\n').length);
+            const long = text.length > COLLAPSE_CHARS || lineCount > COLLAPSE_LINES;
+            return {
+              kind: typeof block?.kind === 'string' ? block.kind : 'text',
+              text,
+              lineCount,
+              collapsed: block?.kind === 'system-injection' ? true : (typeof block?.collapsed === 'boolean' ? block.collapsed : (long && (block?.kind === 'user' || block?.kind === 'assistant'))),
+            };
+          }),
+        }));
+        return out;
+      }
+      return detail && typeof detail.text === 'string' ? parseTurns(detail.text) : [];
+    }
+
+    /**
+     * 0.3.3：简洁/详细模式。
+     * 简洁模式只保留用户与管家/子会话真正说出来的话（user / assistant / text）；
+     * 系统注入、工具调用、工具结果、结束原因（note）都属于详细模式。
+     * 过滤后空掉的轮次直接丢掉，避免「第 N 轮」孤零零挂在那里。
+     */
+    const SIMPLE_HIDDEN_KINDS = ['system-injection', 'tool', 'result', 'note'];
+
+    function simpleTurns(turns) {
+      const out = [];
+      for (const turn of Array.isArray(turns) ? turns : []) {
+        if (!turn || !Array.isArray(turn.blocks)) continue;
+        const blocks = turn.blocks.filter((block) => !SIMPLE_HIDDEN_KINDS.includes(block && block.kind));
+        if (blocks.length > 0) out.push({ ...turn, blocks });
+      }
+      return out;
+    }
+
+    // ───────────────────────── 0.3.8：对话滚动定位 ─────────────────────────
+    // 距底部不足阈值（48px）就算「在底部」：用户发消息必到底部；在底部时管家新回复跟随下滚；
+    // 用户滚到中间阅读时（不在底部），管家返回不改变滚动位置。
+    const CHAT_BOTTOM_THRESHOLD = 48;
+
+    function chatDistanceToBottom(el) {
+      if (!el || typeof el !== 'object') return 0;
+      const scrollHeight = Number(el.scrollHeight) || 0;
+      const scrollTop = Number(el.scrollTop) || 0;
+      const clientHeight = Number(el.clientHeight) || 0;
+      return Math.max(0, scrollHeight - scrollTop - clientHeight);
+    }
+
+    function isChatAtBottom(el, threshold) {
+      const limit = typeof threshold === 'number' && threshold >= 0 ? threshold : CHAT_BOTTOM_THRESHOLD;
+      return chatDistanceToBottom(el) <= limit;
+    }
+
+    /** 内容更新后是否应该滚到底部：强制（用户发送/切会话）或原本就在底部；中间阅读时不打扰。 */
+    function chatAutoScroll(stick, force) {
+      return Boolean(force || stick);
+    }
+
+    /**
+     * 0.3.10：滚动高亮——按对话容器里各轮的 DOM 位置，找出当前「最上面可见」的一轮。
+     * 返回轮次 key（与 data-turn-key 一致）；读不到位置信息时返回 null，调用方保留原高亮。
+     */
+    function activeTurnFromScroll(el, threshold) {
+      if (!el || typeof el !== 'object' || typeof el.querySelectorAll !== 'function') return null;
+      let nodes;
+      try { nodes = el.querySelectorAll('[data-turn-key]'); } catch (_err) { return null; }
+      if (!nodes) return null;
+      let containerTop = 0;
+      try {
+        const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+        if (rect && typeof rect.top === 'number') containerTop = rect.top;
+      } catch (_err) { containerTop = 0; }
+      const line = containerTop + (typeof threshold === 'number' ? threshold : 24);
+      const list = Array.isArray(nodes) ? nodes : Array.from(nodes);
+      let first = null;
+      let chosen = null;
+      for (const node of list) {
+        if (!node || typeof node.getAttribute !== 'function') continue;
+        const key = node.getAttribute('data-turn-key');
+        if (!key) continue;
+        if (first === null) first = key;
+        let rect = null;
+        try { rect = typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null; } catch (_err) { rect = null; }
+        if (!rect || typeof rect.top !== 'number') continue;
+        if (rect.top <= line) chosen = key;
+        else if (chosen !== null) break;
+      }
+      return chosen !== null ? chosen : first;
+    }
+
+    /** 短哈希（FNV-1a 变体），给回复签名用，不用于安全用途。 */
+    function replyHash(text) {
+      const source = String(text ?? '');
+      let hash = 0x811c9dc5;
+      for (let i = 0; i < source.length; i++) {
+        hash ^= source.charCodeAt(i);
+        hash = (hash + ((hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24))) >>> 0;
+      }
+      return hash.toString(16);
+    }
+
+    /**
+     * 0.3.8：从 detail 取「最后一条管家回复」的签名（轮次 + 长度 + 哈希）。
+     * 没有管家回复返回 ''。用于侧栏小红点：签名变了且用户没在看管家对话 → 亮红点。
+     */
+    function lastAssistantSignature(detail) {
+      const turns = turnsOfDetail(detail);
+      for (let i = turns.length - 1; i >= 0; i--) {
+        const blocks = Array.isArray(turns[i] && turns[i].blocks) ? turns[i].blocks : [];
+        for (let j = blocks.length - 1; j >= 0; j--) {
+          const block = blocks[j];
+          if (!block || block.kind !== 'assistant') continue;
+          const text = typeof block.text === 'string' ? block.text : String(block.text ?? '');
+          if (text.trim() === '') continue;
+          const turn = turns[i].turn === null || turns[i].turn === undefined ? 'raw' : turns[i].turn;
+          return turn + '|' + text.length + '|' + replyHash(text);
+        }
+      }
+      return '';
+    }
+
+    /**
+     * 侧栏小红点的判定（纯函数，便于测试）：
+     * - 没有当前回复签名 → 'none'；
+     * - 还没有已读基线 → 'baseline'（只记录，不亮红点）；
+     * - 与已读签名不同 → 'unread'；相同 → 'seen'。
+     */
+    function stewardUnreadState(seenSignature, currentSignature) {
+      if (!currentSignature) return 'none';
+      if (!seenSignature) return 'baseline';
+      return currentSignature === seenSignature ? 'seen' : 'unread';
+    }
+
+    /**
+     * 0.3.10：面板默认打开总管家对话——snapshot 到达后是否应自动选中总管家。
+     * 只在「还没自动选过 / 当前没选中任何会话 / 停在对话页 / snapshot 里有总管家」时返回其 sessionId。
+     */
+    function autoStewardSelection(snapshot, selected, tab, alreadyDone) {
+      if (alreadyDone) return '';
+      if (selected !== null && selected !== undefined) return '';
+      if (tab !== 'chat') return '';
+      const sid = snapshot && snapshot.stewardId ? String(snapshot.stewardId) : '';
+      if (!sid) return '';
+      const found = findRowInSnapshot(Array.isArray(snapshot.rows) ? snapshot.rows : [], sid);
+      if (!found || !found.row) return '';
+      return sid;
+    }
+
+    /** 自动通知里的子会话数量：「[自动通知] 3 个子会话…」or 列表行数；读不到就当 1。 */
+    function parseAutoNotifyCount(text) {
+      const value = String(text || '');
+      const match = value.match(/\[自动通知\]\s*(\d+)\s*个/);
+      if (match) {
+        const n = Number(match[1]);
+        if (Number.isFinite(n) && n > 0) return n;
+      }
+      const lines = value.split('\n').filter((line) => /^\s*-\s+/.test(line));
+      return Math.max(1, lines.length);
+    }
+
+    /** 头像取值分类：图片（data:image base64 或 http(s) 地址）/ 短文字或 emoji / 空。 */
+    function avatarKind(value) {
+      const text = typeof value === 'string' ? value.trim() : '';
+      if (text === '') return 'none';
+      if (/^data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(text)) return 'image';
+      if (/^https?:\/\/\S+$/i.test(text) && text.length <= 2048) return 'image';
+      return 'text';
+    }
+
+    // ───────────────────────── 0.3.11：提纲四节（目标 / 已完成 / 正在做 / 阻碍） ─────────────────────────
+    // 提纲由模型按四节生成：「目标：」「已完成：」「正在做：」「阻碍：」。面板与总览页都按节渲染成
+    // 带颜色标签的块，方便一眼分清四类信息；没有节前缀的旧提纲（或骨架稿）原样按纯文本显示。
+
+    const OUTLINE_SECTION_DEFS = [
+      { key: 'goal', labelKey: 'outlineGoal', aliases: ['目标', '目的', '目标是什么'] },
+      { key: 'done', labelKey: 'outlineDone', aliases: ['已完成', '已做', '已做完', '完成', '完成情况'] },
+      { key: 'doing', labelKey: 'outlineDoing', aliases: ['正在做', '正在进行', '在做', '进行中', '当前在做'] },
+      { key: 'blocked', labelKey: 'outlineBlocked', aliases: ['阻碍', '卡点', '阻塞', '卡住', '卡着', '遇到的问题'] },
+    ];
+
+    /** 识别一行是否四节之一的标题；是则返回 { key, labelKey, content }，否则 null。 */
+    function matchOutlineHeading(line) {
+      let text = String(line ?? '').trim();
+      if (text === '') return null;
+      // 去掉 Markdown 列表 / 标题前缀（#、-、•、*、1.、1、）
+      text = text.replace(/^(?:(?:#{1,6}\s*)|(?:[-•*]\s+)|(?:\d+[.、)）]\s*))+/, '');
+      // 去掉强调标记 ** / __
+      text = text.replace(/^(?:\*\*|__)\s*/, '');
+      let alias = '';
+      let content = '';
+      // 【目标】xxx / [目标] xxx
+      const bracket = /^[【\[]\s*([^】\]]+?)\s*[】\]]\s*[:：]?\s*(.*)$/.exec(text);
+      if (bracket) {
+        alias = bracket[1];
+        content = bracket[2];
+      } else {
+        const plain = /^([^:：\n]{1,10})\s*(?:\*\*|__)?\s*[:：]\s*(.*)$/.exec(text);
+        if (plain) {
+          alias = plain[1];
+          content = plain[2];
+        } else {
+          const bare = /^([^:：\n]{1,10})\s*(?:\*\*|__)?\s*$/.exec(text);
+          if (!bare) return null;
+          alias = bare[1];
+          content = '';
+        }
+      }
+      alias = alias.replace(/[*_`]/g, '').trim();
+      const def = OUTLINE_SECTION_DEFS.find((item) => item.aliases.includes(alias));
+      if (!def) return null;
+      content = content.replace(/^(?:\*\*|__)\s*/, '').replace(/\s*(?:\*\*|__)\s*$/, '').trim();
+      return { key: def.key, labelKey: def.labelKey, content };
+    }
+
+    /**
+     * 把提纲文本拆成四节。返回 { sections: [{ key, labelKey, text }], rest: string[] }。
+     * 节标题之后、下一个节标题之前的多行都算这一节的正文（去掉行首列表符号）。
+     * 没有任何节标题时 sections 为空，调用方按纯文本兜底。
+     */
+    function parseOutlineSections(text) {
+      const raw = typeof text === 'string' ? text.replace(/\r\n?/g, '\n') : '';
+      const sections = [];
+      const rest = [];
+      let current = null;
+      for (const line of raw.split('\n')) {
+        const trimmed = line.trim();
+        if (trimmed === '') continue;
+        const heading = matchOutlineHeading(trimmed);
+        if (heading) {
+          current = { key: heading.key, labelKey: heading.labelKey, lines: [] };
+          if (heading.content !== '') current.lines.push(heading.content);
+          sections.push(current);
+          continue;
+        }
+        // 首行若只是「总管家提纲 / 提纲 / Outline」这类标题且后面还有四节标题，跳过它，避免和面板标题重复
+        if (sections.length === 0 && rest.length === 0 && current === null
+          && /^(?:#{1,6}\s*)?(?:总管家)?提纲\s*$|^(?:steward\s+)?outline\s*$/i.test(trimmed)) {
+          continue;
+        }
+        const body = trimmed.replace(/^[-•*]\s+/, '');
+        if (current) current.lines.push(body);
+        else rest.push(body);
+      }
+      return {
+        sections: sections.map((section) => ({ key: section.key, labelKey: section.labelKey, text: section.lines.join('\n') })),
+        rest,
+      };
+    }
+
+    // ───────────────────────────── Markdown（0.3.4） ─────────────────────────────
+    // 纯客户端安全渲染：不拼 HTML 字符串、不走 dangerouslySetInnerHTML；React 文本节点天然转义，
+    // 原始 HTML 只会当成普通文字显示。链接只放行 http/https。
+
+    function safeMarkdownHref(raw) {
+      const url = String(raw ?? '').trim();
+      if (url === '') return '';
+      if (/^https?:\/\/[^\s]+$/i.test(url)) return url;
+      return '';
+    }
+
+    const MD_INLINE_SOURCE = '(`+)([\\s\\S]*?)\\1|\\[([^\\]]+)\\]\\(([^)\\s]+)\\)|\\*\\*([\\s\\S]+?)\\*\\*|__([\\s\\S]+?)__|~~([\\s\\S]+?)~~|\\*([^*\\n]+)\\*|_([^_\\n]+)_';
+
+    function renderInlineMarkdown(source, keyPrefix) {
+      const text = String(source ?? '');
+      const out = [];
+      let last = 0;
+      let index = 0;
+      let match;
+      // 每次递归用独立的 RegExp 实例：共享同一个 g 正则会互相重置 lastIndex，递归时变成死循环
+      const re = new RegExp(MD_INLINE_SOURCE, 'g');
+      const pushText = (value) => {
+        if (value !== '') out.push(value);
+      };
+      while ((match = re.exec(text)) !== null) {
+        if (match.index > last) pushText(text.slice(last, match.index));
+        const key = keyPrefix + '-i' + (index++);
+        if (match[1] !== undefined) {
+          out.push(h('code', { key, className: 'stw-md-code' }, match[2]));
+        } else if (match[3] !== undefined) {
+          const label = match[3];
+          const href = safeMarkdownHref(match[4]);
+          if (href === '') {
+            out.push(label);
+            if (match[4]) pushText(' (' + match[4] + ')');
+          } else {
+            out.push(h('a', {
+              key, className: 'stw-md-link', href, target: '_blank', rel: 'noreferrer noopener',
+              title: href,
+            }, label));
+          }
+        } else if (match[5] !== undefined || match[6] !== undefined) {
+          out.push(h('strong', { key, className: 'stw-md-strong' }, renderInlineMarkdown(match[5] !== undefined ? match[5] : match[6], key)));
+        } else if (match[7] !== undefined) {
+          out.push(h('del', { key, className: 'stw-md-del' }, renderInlineMarkdown(match[7], key)));
+        } else {
+          const inner = match[8] !== undefined ? match[8] : match[9];
+          out.push(h('em', { key, className: 'stw-md-em' }, renderInlineMarkdown(inner, key)));
+        }
+        last = match.index + match[0].length;
+      }
+      if (last < text.length) pushText(text.slice(last));
+      return out;
+    }
+
+    function markdownParagraph(lines, keyPrefix) {
+      const parts = [];
+      lines.forEach((line, index) => {
+        if (index > 0) parts.push(h('br', { key: 'br-' + index }));
+        parts.push(...renderInlineMarkdown(line, keyPrefix + '-l' + index));
+      });
+      return h('p', { key: keyPrefix, className: 'stw-md-p' }, ...parts);
+    }
+
+    /** GFM 表格分隔行：| --- | :--: | ---: |（至少一个单元格，允许没有首尾竖线）。 */
+    function isMarkdownTableDelimiter(line) {
+      const text = String(line ?? '').trim();
+      if (text === '' || text.indexOf('-') === -1) return false;
+      const body = text.replace(/^\|/, '').replace(/\|$/, '');
+      const cells = body.split('|').map((cell) => cell.trim());
+      if (cells.length === 0 || cells.length > 12) return false;
+      return cells.every((cell) => /^:?-{1,}:?$/.test(cell));
+    }
+
+    /**
+     * 把一行表格拆成单元格：支持 `\|` 转义与行内代码里的竖线（`a|b` 不拆）。
+     * 首尾的竖线去掉，空单元格保留（占位）。
+     */
+    function splitMarkdownTableRow(line) {
+      let text = String(line ?? '').trim();
+      if (text.startsWith('|')) text = text.slice(1);
+      if (text.endsWith('|') && !text.endsWith('\\|')) text = text.slice(0, -1);
+      const cells = [];
+      let current = '';
+      let inCode = false;
+      for (let i = 0; i < text.length; i += 1) {
+        const ch = text[i];
+        if (ch === '\\' && text[i + 1] === '|') { current += '|'; i += 1; continue; }
+        if (ch === '`') { inCode = !inCode; current += ch; continue; }
+        if (ch === '|' && !inCode) { cells.push(current.trim()); current = ''; continue; }
+        current += ch;
+      }
+      cells.push(current.trim());
+      return cells;
+    }
+
+    /** 解析一行的单元格对齐：:-- 左、:-: 中、--: 右、--- 默认。 */
+    function markdownTableAlign(line) {
+      const body = String(line ?? '').trim().replace(/^\|/, '').replace(/\|$/, '');
+      return body.split('|').map((cell) => {
+        const value = cell.trim();
+        const left = value.startsWith(':');
+        const right = value.endsWith(':');
+        return left && right ? 'center' : (right ? 'right' : (left ? 'left' : ''));
+      });
+    }
+
+    function markdownBlocks(source) {
+      const lines = String(source ?? '').replace(/\r\n?/g, '\n').split('\n');
+      const blocks = [];
+      let i = 0;
+      const startsBlock = (line) => /^(```|#{1,6}\s|>\s?|[-*+]\s+|\d+[.)]\s+|\s*(?:-{3,}|\*{3,}|_{3,})\s*$)/.test(line);
+      while (i < lines.length) {
+        const line = lines[i];
+        if (line.trim() === '') { i += 1; continue; }
+        // 0.3.7：GFM 管道表格——表头行 + 分隔行，后面跟着若干数据行。
+        if (line.indexOf('|') !== -1 && i + 1 < lines.length && isMarkdownTableDelimiter(lines[i + 1])) {
+          const header = splitMarkdownTableRow(line);
+          const align = markdownTableAlign(lines[i + 1]);
+          const rows = [];
+          let j = i + 2;
+          while (j < lines.length && lines[j].trim() !== '' && lines[j].indexOf('|') !== -1 && !/^```/.test(lines[j].trim())) {
+            rows.push(splitMarkdownTableRow(lines[j]));
+            j += 1;
+          }
+          if (rows.length > 0 || header.length > 1) {
+            blocks.push({ type: 'table', header, align, rows });
+            i = j;
+            continue;
+          }
+        }
+        const fence = /^```([\w+-]*)\s*$/.exec(line);
+        if (fence) {
+          const body = [];
+          i += 1;
+          while (i < lines.length && !/^```\s*$/.test(lines[i])) { body.push(lines[i]); i += 1; }
+          if (i < lines.length) i += 1;
+          blocks.push({ type: 'code', lang: fence[1] || '', text: body.join('\n') });
+          continue;
+        }
+        const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+        if (heading) {
+          blocks.push({ type: 'heading', level: heading[1].length, text: heading[2] });
+          i += 1;
+          continue;
+        }
+        if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+          blocks.push({ type: 'hr' });
+          i += 1;
+          continue;
+        }
+        if (/^>\s?/.test(line)) {
+          const quoted = [];
+          while (i < lines.length && /^>\s?/.test(lines[i])) { quoted.push(lines[i].replace(/^>\s?/, '')); i += 1; }
+          blocks.push({ type: 'quote', text: quoted.join('\n') });
+          continue;
+        }
+        const listMatch = /^\s*([-*+]|\d+[.)])\s+/.exec(line);
+        if (listMatch) {
+          const ordered = /\d/.test(listMatch[1]);
+          const items = [];
+          while (i < lines.length) {
+            const m = /^\s*([-*+]|\d+[.)])\s+(.*)$/.exec(lines[i]);
+            if (!m || (/\d/.test(m[1]) !== ordered)) break;
+            items.push(m[2]);
+            i += 1;
+            // 续行（缩进的普通文本）并进当前项
+            while (i < lines.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*(?:[-*+]|\d+[.)])\s+/.test(lines[i])) {
+              items[items.length - 1] += '\n' + lines[i].trim();
+              i += 1;
+            }
+          }
+          blocks.push({ type: ordered ? 'ol' : 'ul', items });
+          continue;
+        }
+        const para = [];
+        while (i < lines.length && lines[i].trim() !== '' && !startsBlock(lines[i])) {
+          // 段落后面的表格（中间没有空行）也要在此断开，否则表头会被吞进段落。
+          if (lines[i].indexOf('|') !== -1 && i + 1 < lines.length && isMarkdownTableDelimiter(lines[i + 1])) break;
+          para.push(lines[i]);
+          i += 1;
+        }
+        if (para.length === 0) { para.push(line); i += 1; }
+        blocks.push({ type: 'paragraph', lines: para });
+      }
+      return blocks;
+    }
+
+    /**
+     * 渲染一段 Markdown，返回 React 节点（数组）。支持代码块、标题、引用、有序/无序列表、
+     * 分隔线、粗体/斜体/删除线、行内代码、安全链接与段落换行。
+     */
+    function renderMarkdown(source, keyPrefix) {
+      const prefix = String(keyPrefix ?? 'md');
+      const blocks = markdownBlocks(source);
+      if (blocks.length === 0) return [];
+      return blocks.map((block, bi) => {
+        const key = prefix + '-b' + bi;
+        if (block.type === 'code') {
+          return h('pre', { key, className: 'stw-md-pre', 'data-lang': block.lang || undefined },
+            h('code', { className: 'stw-md-codeblock' }, block.text));
+        }
+        if (block.type === 'heading') {
+          const tag = 'h' + Math.max(1, Math.min(6, block.level));
+          return h(tag, { key, className: 'stw-md-h stw-md-h' + block.level }, ...renderInlineMarkdown(block.text, key));
+        }
+        if (block.type === 'hr') return h('hr', { key, className: 'stw-md-hr' });
+        if (block.type === 'quote') {
+          return h('blockquote', { key, className: 'stw-md-quote' },
+            ...renderMarkdown(block.text, key + '-q'));
+        }
+        if (block.type === 'ul' || block.type === 'ol') {
+          const tag = block.type;
+          return h(tag, { key, className: 'stw-md-list' },
+            block.items.map((item, ii) => {
+              const itemLines = String(item).split('\n');
+              const parts = [];
+              itemLines.forEach((lineText, li) => {
+                if (li > 0) parts.push(h('br', { key: 'br-' + li }));
+                parts.push(...renderInlineMarkdown(lineText, key + '-i' + ii + '-' + li));
+              });
+              return h('li', { key: key + '-li' + ii, className: 'stw-md-li' }, ...parts);
+            }));
+        }
+        if (block.type === 'table') {
+          // 0.3.7：Markdown 表格渲染成真正的 table，而不是把 | --- | 当段落文字
+          const cellStyle = (col) => {
+            const value = block.align[col];
+            return value ? { textAlign: value } : undefined;
+          };
+          const cell = (tag, value, r, c) => h(tag, {
+            key: key + '-' + tag + '-' + r + '-' + c,
+            className: 'stw-md-td' + (tag === 'th' ? ' stw-md-th' : ''),
+            style: cellStyle(c),
+          }, ...renderInlineMarkdown(String(value ?? '').replace(/\\\|/g, '|'), key + '-' + r + '-' + c));
+          return h('div', { key, className: 'stw-md-table-wrap' },
+            h('table', { className: 'stw-md-table' },
+              h('thead', null,
+                h('tr', null,
+                  block.header.map((value, c) => h('th', {
+                    key: key + '-th-' + c,
+                    className: 'stw-md-td stw-md-th',
+                    style: cellStyle(c),
+                  }, ...renderInlineMarkdown(String(value ?? ''), key + '-th-' + c))))),
+              h('tbody', null,
+                block.rows.map((row, r) => h('tr', {
+                  key: key + '-tr-' + r,
+                  className: 'stw-md-tr',
+                }, block.header.map((_h, c) => cell('td', row[c] ?? '', r, c)))))));
+        }
+        return markdownParagraph(block.lines, key);
+      });
+    }
+
     function formatTime(value) {
       if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return '—';
       const diff = Date.now() - value;
@@ -620,6 +1924,18 @@ window.__ModuleLoader__.load({
       if (Number.isNaN(d.getTime())) return '—';
       const pad = (n) => String(n).padStart(2, '0');
       return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+    }
+
+    /**
+     * 0.3.9：活跃时间的新鲜度分档（纯函数，便于测试）。10 分钟内 hot，1 小时内 warm，更早 cool，没有时间 none。
+     */
+    function activeHeat(value, now) {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 'none';
+      const current = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+      const diff = current - value;
+      if (diff < 10 * 60 * 1000) return 'hot';
+      if (diff < 60 * 60 * 1000) return 'warm';
+      return 'cool';
     }
 
     /** 只把「看起来就是 qrcode 库吐出的纯 <svg>」交给 dangerouslySetInnerHTML。 */
@@ -766,10 +2082,11 @@ window.__ModuleLoader__.load({
           continue;
         }
         const trimmed = line.trim();
-        // buildDetail 的 assistant/工具行可能带前导空格（测试/旧日志也是），统一按 trim 后识别
-        if (/^👤/.test(trimmed)) { add({ kind: 'user', text: trimmed.replace(/^👤\s?/, '') }); continue; }
-        if (/^🐳/.test(trimmed)) { add({ kind: 'assistant', text: trimmed.replace(/^🐳\s?/, '') }); continue; }
-        if (/^🔧/.test(trimmed)) { add({ kind: 'tool', text: trimmed.replace(/^🔧\s?/, '') }); continue; }
+        // buildDetail 的 assistant/工具行可能带前导空格（测试/旧日志也是），统一按 trim 后识别。
+        // 0.3.6：正式文本改用「用户：/助手：/工具：」；旧日志里的 👤/🐳/🔧 前缀仍兼容读取，但不再输出。
+        if (/^(?:用户：|用户:|👤)/.test(trimmed)) { add({ kind: 'user', text: trimmed.replace(/^(?:用户：|用户:|👤)\s?/, '') }); continue; }
+        if (/^(?:助手：|助手:|🐳)/.test(trimmed)) { add({ kind: 'assistant', text: trimmed.replace(/^(?:助手：|助手:|🐳)\s?/, '') }); continue; }
+        if (/^(?:工具：|工具:|🔧)/.test(trimmed)) { add({ kind: 'tool', text: trimmed.replace(/^(?:工具：|工具:|🔧)\s?/, '') }); continue; }
         if (/^(✓|✗)/.test(trimmed)) { add({ kind: 'result', text: trimmed }); continue; }
         if (/^（(这一轮被打断了|结束原因：.*)）$/.test(trimmed)) { add({ kind: 'note', text: trimmed }); continue; }
         add({ kind: 'text', text: line });
@@ -832,6 +2149,93 @@ window.__ModuleLoader__.load({
       }));
     }
 
+    // 0.3.8：侧栏图标上的小红点——模块级共享状态，面板与宿主侧栏图标都能读到。
+    const iconUnread = { value: false, listeners: new Set() };
+    function setIconUnread(next) {
+      const value = Boolean(next);
+      if (iconUnread.value === value) return;
+      iconUnread.value = value;
+      for (const listener of Array.from(iconUnread.listeners)) {
+        try { listener(value); } catch (_err) { /* 某个订阅方异常不影响其它 */ }
+      }
+    }
+
+    // 0.3.10：已读签名改成模块级共享（面板与宿主侧栏轮询共用），否则面板关着时
+    // 侧栏轮询读到的是旧 localStorage、面板里看过的消息又会重新亮红点。
+    let seenRepliesCache = null;
+    function seenRepliesMap() {
+      if (seenRepliesCache === null) seenRepliesCache = loadSeenReplies();
+      return seenRepliesCache;
+    }
+    function rememberSeenReply(sessionId, signature) {
+      const map = { ...seenRepliesMap(), [sessionId]: signature };
+      seenRepliesCache = map;
+      saveSeenReplies(map);
+      return map;
+    }
+
+    // 面板当前是否正在看总管家对话（由 PanelApp 渲染时写入；面板卸载后清空）。
+    const sidebarView = { sid: null, viewing: false };
+    // 0.3.10：模块级未读轮询——不依赖 PanelApp 挂载。面板没打开时宿主左侧插件栏也能亮红点。
+    const sidebarCheck = { checking: false, checked: false, sid: null, updated: null, lastAt: 0 };
+    async function refreshSidebarUnread() {
+      if (sidebarCheck.checking) return;
+      // 面板与宿主侧栏各有一个定时器，1 秒内只查一次，避免重复请求
+      const now = Date.now();
+      if (sidebarCheck.lastAt && now - sidebarCheck.lastAt < 1000) return;
+      sidebarCheck.lastAt = now;
+      if (sidebarView.viewing) {
+        setIconUnread(false);
+        return;
+      }
+      sidebarCheck.checking = true;
+      try {
+        const snap = await call('snapshot');
+        const sid = snap && snap.stewardId ? String(snap.stewardId) : '';
+        if (!sid) {
+          setIconUnread(false);
+          return;
+        }
+        const found = findRowInSnapshot(Array.isArray(snap.rows) ? snap.rows : [], sid);
+        const updated = found && found.row && found.row.updatedAt !== undefined && found.row.updatedAt !== null
+          ? String(found.row.updatedAt)
+          : '';
+        // updatedAt 没变且上次已经查过：不必再读详情；读不到 updatedAt 时每次都查
+        if (sidebarCheck.checked && sidebarCheck.sid === sid && updated !== '' && sidebarCheck.updated === updated) return;
+        const value = await call('detail', { sessionId: sid, turns: 1, includeTools: false });
+        // 等待期间用户切到了管家对话：按已读处理，不亮红点
+        if (sidebarView.viewing && sidebarView.sid === sid) {
+          const liveSig = lastAssistantSignature(value);
+          if (liveSig) rememberSeenReply(sid, liveSig);
+          setIconUnread(false);
+          sidebarCheck.sid = sid;
+          sidebarCheck.updated = updated;
+          sidebarCheck.checked = true;
+          return;
+        }
+        const sig = lastAssistantSignature(value);
+        const seen = seenRepliesMap()[sid] || '';
+        const state = stewardUnreadState(seen, sig);
+        if (state === 'baseline') {
+          // 首次运行只记基线，不把历史回复当新消息
+          if (sig) rememberSeenReply(sid, sig);
+          setIconUnread(false);
+        } else if (state === 'unread') {
+          setIconUnread(true);
+        } else if (state === 'none') {
+          setIconUnread(false);
+        }
+        // state === 'seen' 时保持现状（可能是面板里刚熄掉的红点），无需再通知
+        sidebarCheck.sid = sid;
+        sidebarCheck.updated = updated;
+        sidebarCheck.checked = true;
+      } catch (_err) {
+        /* 拉不到就等下一轮 */
+      } finally {
+        sidebarCheck.checking = false;
+      }
+    }
+
     function PanelIcon({ size, active }) {
       const dim = size || 16;
       const stroke = active ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)';
@@ -844,6 +2248,45 @@ window.__ModuleLoader__.load({
         h('path', { d: 'M24 3.5l3 3-3 3' }),
         h('path', { d: 'M29 29.5H9' }),
         h('path', { d: 'M12 26.5l-3 3 3 3' })));
+    }
+
+    /**
+     * 0.3.10：宿主侧栏面板行的行尾内容（官方 sidebar.panellist.trailing 槽位）。
+     * 展开态显示在标题后，折叠窄栏显示在图标右上角；行内不能放可交互元素，装饰内容设 aria-hidden。
+     * 用内联样式，避免依赖 PanelApp 里的 <style> 是否挂载。
+     */
+    function SidebarTrailing() {
+      const [unread, setUnread] = React.useState(iconUnread.value);
+      React.useEffect(() => {
+        iconUnread.listeners.add(setUnread);
+        setUnread(iconUnread.value);
+        // 0.3.10：侧栏组件挂载时启动未读轮询（不依赖主面板是否打开）
+        void refreshSidebarUnread();
+        const timer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return;
+          void refreshSidebarUnread();
+        }, REFRESH_MS);
+        const onVisible = () => { if (typeof document === 'undefined' || !document.hidden) void refreshSidebarUnread(); };
+        if (typeof document !== 'undefined' && document.addEventListener) document.addEventListener('visibilitychange', onVisible);
+        return () => {
+          iconUnread.listeners.delete(setUnread);
+          clearInterval(timer);
+          if (typeof document !== 'undefined' && document.removeEventListener) document.removeEventListener('visibilitychange', onVisible);
+        };
+      }, []);
+      if (!unread) return null;
+      return h('span', {
+        className: 'stw-sidebar-unread',
+        'aria-hidden': 'true',
+        style: {
+          display: 'inline-block',
+          width: '8px',
+          height: '8px',
+          borderRadius: '50%',
+          background: 'var(--dsw-alias-state-error-primary, #e5484d)',
+          boxShadow: '0 0 0 1.5px var(--dsw-alias-bg-base, #ffffff)',
+        },
+      });
     }
 
     return {
@@ -877,8 +2320,11 @@ window.__ModuleLoader__.load({
           const [detail, setDetail] = React.useState(null);
           const [detailError, setDetailError] = React.useState(null);
           const [detailLoading, setDetailLoading] = React.useState(false);
-          const [detailTurns, setDetailTurns] = React.useState(10);
-          const [showTools, setShowTools] = React.useState(true);
+          // 0.3.10：默认显示最近 20 轮，顶部可继续加载更早上下文
+          const [detailTurns, setDetailTurns] = React.useState(20);
+          // 0.3.2：默认不展开工具调用。真实总管家一轮会调十几次 steward_*，全部列出来会把
+          // 总管家自己的答复挤到屏幕外，看起来像「总管家返回的内容丢了」。需要时勾选「显示工具调用」。
+          const [showTools, setShowTools] = React.useState(false);
           const [outlineDraftText, setOutlineDraftText] = React.useState('');
           const [outlineDirty, setOutlineDirty] = React.useState(false);
           const [outlineSaving, setOutlineSaving] = React.useState(false);
@@ -902,6 +2348,35 @@ window.__ModuleLoader__.load({
           const [collapsed, setCollapsed] = React.useState({});
           const [renaming, setRenaming] = React.useState(false);
           const [renameDraft, setRenameDraft] = React.useState('');
+          // ── 0.3 状态 ──
+          // 0.3.4：布局选择（A/B/C）换成三个并行标签页：summary / list / chat。
+          // 占用原来的 state 槽位，测试注入的状态索引不受影响。
+          // 0.3.10：面板默认打开总管家对话页
+          const [tab, setTab] = React.useState('chat');
+          const [moreOpen, setMoreOpen] = React.useState(false);
+          const [conn, setConn] = React.useState('polling');
+          const [access, setAccess] = React.useState({ mode: 'owner', sessionMode: 'owner', readOnly: false, expiresAt: null, warnings: [], reason: null });
+          const [expandedBlocks, setExpandedBlocks] = React.useState({});
+          const [optimistic, setOptimistic] = React.useState({});
+          const [overviewHtml, setOverviewHtml] = React.useState(null);
+          const [overviewBusy, setOverviewBusy] = React.useState(false);
+          const [shareError, setShareError] = React.useState(null);
+          const [shareDiagCopied, setShareDiagCopied] = React.useState(false);
+          const [touchedSessions, setTouchedSessions] = React.useState({});
+          const [answerNotice, setAnswerNotice] = React.useState({});
+          // 0.3.3：头像编辑（追加在既有槽位之后，测试按槽位注入的状态索引保持不变）
+          const [avatarDraft, setAvatarDraft] = React.useState('');
+          const [avatarBusy, setAvatarBusy] = React.useState(false);
+          const [avatarError, setAvatarError] = React.useState(null);
+          // 0.3.4：当前高亮的轮次小方块（点击跳转）
+          const [activeTurn, setActiveTurn] = React.useState('');
+          // 0.3.7：常用会话汇总（模型生成的表格）+ 侧栏折叠（窄屏/手动收起）
+          const [summary, setSummary] = React.useState(null);
+          const [summaryBusy, setSummaryBusy] = React.useState(false);
+          const [summaryError, setSummaryError] = React.useState(null);
+          const [sideCollapsed, setSideCollapsed] = React.useState(false);
+          // 0.3.8：总管家有新回复时侧栏条目亮小红点（看过后熄灭）
+          const [unreadSteward, setUnreadSteward] = React.useState(false);
 
           const aliveRef = React.useRef(true);
           const selectedRef = React.useRef(null);
@@ -910,33 +2385,124 @@ window.__ModuleLoader__.load({
           const dirtyVersionRef = React.useRef(0);
           const refreshBusyRef = React.useRef(false);
           const busyRef = React.useRef(false);
-          const detailQueryRef = React.useRef({ turns: 10, includeTools: true });
+          const detailQueryRef = React.useRef({ turns: 20, includeTools: false });
+          const cursorRef = React.useRef('');
+          const snapshotRef = React.useRef(null);
+          const connRef = React.useRef('polling');
+          const accessRef = React.useRef(access);
+          const selectedRowRef = React.useRef(null);
+          const detailTurnsRef = React.useRef(20);
+          const showToolsRef = React.useRef(false);
+          // 0.3.8：对话滚动定位 + 侧栏未读
+          const chatBodyRef = React.useRef(null);
+          const chatStickRef = React.useRef(true);
+          const chatForceRef = React.useRef(false);
+          const seenRepliesRef = React.useRef(null);
+          if (seenRepliesRef.current === null) seenRepliesRef.current = seenRepliesMap();
+          const tabRef = React.useRef('chat');
+          tabRef.current = tab;
+          const stewardCheckRef = React.useRef({ checking: false, checked: false, sid: null, updated: null });
+          // 0.3.9：最近一次生成的总览图（路径 / 格式），用于一键打开与打开所在文件夹（放 ref，不占 state 槽位）
+          const overviewImageRef = React.useRef(null);
+          // 0.3.10：加载更早上下文前的滚动位置；首次自动选中总管家是否已完成（放 ref，不占 state 槽位）
+          const chatOlderRef = React.useRef(null);
+          const autoSelectedRef = React.useRef(false);
+          // 0.3.10：滚动高亮的当前轮次 key（避免每次滚动都 setState）
+          const activeTurnRef = React.useRef('');
+          // 0.3.13：自动生成开关保存中（放 ref，不占 state 槽位，避免影响既有槽位索引）
+          const autoDigestBusyRef = React.useRef(false);
+          // 0.4.0：飞书分享（新增状态一律追加在既有槽位之后，避免影响测试里的固定索引）
+          const [feishuAppIdDraft, setFeishuAppIdDraft] = React.useState(null);
+          const [feishuSecretDraft, setFeishuSecretDraft] = React.useState('');
+          const [feishuDomainDraft, setFeishuDomainDraft] = React.useState(null);
+          const [feishuError, setFeishuError] = React.useState(null);
+          connRef.current = conn;
+          accessRef.current = access;
+          showToolsRef.current = showTools;
+          detailTurnsRef.current = detailTurns;
+          // 选中会话的最新行（用于「被移除时」判断选中态是否指向它）
+          selectedRowRef.current = selected !== null && snapshot && Array.isArray(snapshot.rows)
+            ? (findRowInSnapshot(snapshot.rows, selected) || {}).row || null
+            : null;
+          // 0.3.10：把「面板是否正在看总管家对话」同步给模块级未读轮询
+          const liveSnap = snapshotRef.current || snapshot;
+          const liveSid = liveSnap && liveSnap.stewardId ? String(liveSnap.stewardId) : '';
+          sidebarView.sid = liveSid || null;
+          sidebarView.viewing = Boolean(liveSid) && selectedRef.current === liveSid && tabRef.current === 'chat';
 
           // ── 数据加载 ──
 
-          const refresh = React.useCallback(async () => {
+          /**
+           * 拉快照（FR-7 增量优先）：
+           * - 首次 / 手动刷新 / 游标失效（force）→ 不带 since，拿全量 rows；
+           * - 轮询 / 流恢复 → 带 since:<cursor>，拿 items + removed，客户端按 key merge；
+           * - 旧数据保留：失败不覆盖 snapshot。
+           */
+          const refresh = React.useCallback(async (options) => {
+            const opts = options && typeof options === 'object' ? options : {};
+            const force = opts.force === true;
+            const since = !force && cursorRef.current ? cursorRef.current : '';
             if (refreshBusyRef.current) return { ok: false, skipped: true };
             refreshBusyRef.current = true;
-            if (aliveRef.current) setRefreshing(true);
+            if (aliveRef.current && !opts.silent) setRefreshing(true);
             try {
-              const value = await call('snapshot');
+              const value = await call('snapshot', since ? { since } : {});
               if (!aliveRef.current) return { ok: false, skipped: true };
-              if (value && Array.isArray(value.rows)) {
-                setSnapshot(value);
-                setError(null);
-                return { ok: true, value };
+              const isDelta = value && !Array.isArray(value.rows) && (Array.isArray(value.items) || Array.isArray(value.removed));
+              const looksFull = value && Array.isArray(value.rows);
+              if (!isDelta && !looksFull) {
+                setError('快照格式不对');
+                return { ok: false };
               }
-              setError('快照格式不对');
-              return { ok: false };
+              if (typeof value.cursor === 'string') cursorRef.current = value.cursor;
+              const prev = snapshotRef.current;
+              const prevRows = prev && Array.isArray(prev.rows) ? prev.rows : [];
+              const next = mergeSnapshot(prev, value);
+              const nextRows = Array.isArray(next.rows) ? next.rows : [];
+              snapshotRef.current = next;
+              setSnapshot(next);
+              setError(null);
+              // 服务端的增量 removed 或全量里消失的会话：清理折叠态 / 选中态，选中项被移除时自动选中下一条（FR-9 / FR-28）
+              const nextIds = new Set(nextRows.map((row) => row && row.sessionId));
+              const prevIds = new Set(prevRows.map((row) => row && row.sessionId));
+              const gone = [];
+              for (const id of prevIds) if (!nextIds.has(id)) gone.push(id);
+              for (const id of Array.isArray(value.removed) ? value.removed : []) if (!gone.includes(id)) gone.push(id);
+              if (gone.length > 0) {
+                const goneSet = new Set(gone);
+                setCollapsed((state) => {
+                  const copy = { ...state };
+                  for (const id of gone) delete copy[id];
+                  return copy;
+                });
+                const current = selectedRef.current;
+                if (current !== null && goneSet.has(current)) {
+                  // 优先用「移除前那份列表」的顺序挑下一条
+                  const fallbackRows = prevIds.has(current) ? prevRows : nextRows;
+                  const nextId = pickNextSelected(fallbackRows, current, nextRows);
+                  if (nextId === null) {
+                    backToListRef.current();
+                  } else if (selectedRowRef.current && selectedRowRef.current.sessionId === current) {
+                    selectedRef.current = nextId;
+                    setSelected(nextId);
+                    detailSeqRef.current += 1;
+                    setDetail(null);
+                    setDetailError(null);
+                    setDetailLoading(true);
+                    void loadDetail(nextId, { turns: detailTurnsRef.current, includeTools: false });
+                  }
+                }
+              }
+              return { ok: true, value };
             } catch (err) {
               // 保留旧 snapshot；没有旧数据时由渲染层显示整页错误 + 重试
               if (aliveRef.current) setError(errorMessage(err));
               return { ok: false, error: err };
             } finally {
               refreshBusyRef.current = false;
-              if (aliveRef.current) setRefreshing(false);
+              if (aliveRef.current && !opts.silent) setRefreshing(false);
             }
-          }, []);
+          }, []); // loadDetail 在后面声明；它本身是稳定引用，这里不放进依赖数组避免 TDZ
 
           const loadCatalog = React.useCallback(async () => {
             try {
@@ -947,6 +2513,33 @@ window.__ModuleLoader__.load({
             } catch (err) {
               if (aliveRef.current) setCatalogError(errorMessage(err));
             }
+          }, []);
+
+          // 把 detail 里的待答提问与上一次记录比对：某条 previously continued 的提问现在不在 continued 了
+          // → 说明另一端（原生界面）先答上了，或这一轮结束了 → 自动收卡并提示「已在原生界面回答」（FR-23）。
+          const noteQuestionsGone = React.useCallback((sessionId, nextDetail) => {
+            const key = 'q:' + sessionId;
+            const list = nextDetail && Array.isArray(nextDetail.attention) ? nextDetail.attention : [];
+            const continuedIds = new Set(
+              list.filter((item) => item && item.kind === 'question' && item.state === 'continued' && item.callId).map((item) => String(item.callId)),
+            );
+            setTouchedSessions((prev) => {
+              const old = Array.isArray(prev[key]) ? prev[key] : [];
+              const gone = old.filter((id) => !continuedIds.has(id));
+              if (gone.length > 0) {
+                setAnswerNotice((n) => {
+                  const copy = { ...n };
+                  for (const id of gone) copy[id] = 'answered-elsewhere';
+                  return copy;
+                });
+                setAnswerDraft((d) => {
+                  const copy = { ...d };
+                  for (const id of gone) delete copy[id];
+                  return copy;
+                });
+              }
+              return { ...prev, [key]: Array.from(continuedIds) };
+            });
           }, []);
 
           const loadDetail = React.useCallback(async (sessionId, options) => {
@@ -961,6 +2554,8 @@ window.__ModuleLoader__.load({
               if (!aliveRef.current || seq !== detailSeqRef.current || selectedRef.current !== sessionId) return;
               setDetail(value && typeof value === 'object' ? value : null);
               setDetailError(null);
+              noteQuestionsGone(sessionId, value);
+              noteStewardDetail(sessionId, value);
               // 只有用户没在编辑提纲时，才用服务端已存提纲刷新草稿
               if (!dirtyRef.current) {
                 const stored = value && value.outline && value.outline.outline !== undefined ? value.outline.outline : '';
@@ -974,7 +2569,7 @@ window.__ModuleLoader__.load({
             } finally {
               if (aliveRef.current && seq === detailSeqRef.current) setDetailLoading(false);
             }
-          }, []);
+          }, [noteQuestionsGone]);
 
           const reloadDetail = React.useCallback((silent) => {
             const sid = selectedRef.current;
@@ -982,24 +2577,256 @@ window.__ModuleLoader__.load({
             void loadDetail(sid, { silent: Boolean(silent) });
           }, [loadDetail]);
 
-          // 首次加载 + 5 秒轮询 + 回到前台时刷新
+          // ── 0.3.8：对话滚动定位 ──
+
+          const scrollChatToBottom = () => {
+            const el = chatBodyRef.current;
+            chatStickRef.current = true;
+            if (el) {
+              el.scrollTop = el.scrollHeight;
+              chatForceRef.current = false;
+            }
+          };
+
+          const onChatScroll = (event) => {
+            const el = chatBodyRef.current || (event && (event.currentTarget || event.target)) || null;
+            if (!el) return;
+            // 用户自己滚动时更新「是否在底部」；管家新回复只在 stick=true 时跟随下滚
+            chatStickRef.current = isChatAtBottom(el, CHAT_BOTTOM_THRESHOLD);
+            // 0.3.10：轮次定位索引随滚动高亮当前轮，不再固定在点击时选中的那一轮
+            const activeKey = activeTurnFromScroll(el, 24);
+            if (activeKey && activeKey !== activeTurnRef.current) {
+              activeTurnRef.current = activeKey;
+              setActiveTurn(activeKey);
+            }
+          };
+
+          // ── 0.3.8：侧栏小红点——管家有新回复且用户没在看管家对话时亮起 ──
+
+          const checkStewardUnread = React.useCallback(async () => {
+            // 0.3.10：未读检查统一走模块级 refreshSidebarUnread（与宿主侧栏轮询共用、自动去重）
+            await refreshSidebarUnread();
+          }, []);
+
+          // detail 回来时更新总管家的已读签名：正在看管家对话 → 记已读并熄灯；
+          // 没在看 → 有新签名就亮红点（首次只记基线）。
+          const noteStewardDetail = (sessionId, detailValue) => {
+            const snap = snapshotRef.current;
+            const sid = snap && snap.stewardId ? snap.stewardId : null;
+            if (!sid || sessionId !== sid) return;
+            const sig = lastAssistantSignature(detailValue);
+            if (!sig) return;
+            const viewingChat = selectedRef.current === sid && tabRef.current === 'chat';
+            if (viewingChat) {
+              if (seenRepliesRef.current[sid] !== sig) {
+                seenRepliesRef.current = rememberSeenReply(sid, sig);
+              }
+              // 让下一次未读检查重新按最新签名判断
+              sidebarCheck.checked = false;
+              sidebarCheck.sid = null;
+              sidebarCheck.updated = null;
+              setIconUnread(false);
+              setUnreadSteward(false);
+              return;
+            }
+            const state = stewardUnreadState(seenRepliesMap()[sid] || '', sig);
+            if (state === 'baseline') {
+              seenRepliesRef.current = rememberSeenReply(sid, sig);
+            } else if (state === 'unread') {
+              setIconUnread(true);
+              setUnreadSteward(true);
+            }
+          };
+
+          // 用户主动切到管家对话（点侧栏条目 / 点「对话」标签）时立刻熄灯；
+          // 若手上已有管家详情，同时把当前回复记成已读，避免下一次检查又亮起来。
+          const markStewardSeen = () => {
+            const snap = snapshotRef.current || snapshot;
+            const sid = snap && snap.stewardId ? snap.stewardId : null;
+            if (!sid) return;
+            setIconUnread(false);
+            setUnreadSteward(false);
+            if (detail && detail.sessionId === sid) {
+              const sig = lastAssistantSignature(detail);
+              if (sig) {
+                seenRepliesRef.current = rememberSeenReply(sid, sig);
+              }
+            }
+          };
+
+          // 定期检查总管家是否有新回复（仅在没看管家对话时轮询）
+          React.useEffect(() => {
+            void checkStewardUnread();
+            const timer = setInterval(() => {
+              if (typeof document !== 'undefined' && document.hidden) return;
+              void checkStewardUnread();
+            }, REFRESH_MS);
+            return () => clearInterval(timer);
+          }, [checkStewardUnread]);
+
+          // 0.3.10：面板内红点跟随模块级未读状态（宿主侧栏轮询在面板没打开时也在跑）
+          React.useEffect(() => {
+            const onUnread = (value) => setUnreadSteward(Boolean(value));
+            iconUnread.listeners.add(onUnread);
+            setUnreadSteward(iconUnread.value);
+            return () => {
+              iconUnread.listeners.delete(onUnread);
+              sidebarView.viewing = false;
+            };
+          }, []);
+
+          // 首次加载 → 权限探测 → 实时通道（steward Remote stream）→ 不可用时降级为 ≤2s 增量轮询
           React.useEffect(() => {
             aliveRef.current = true;
-            void refresh();
+            let stopped = false;
+            let streamAbort = null;
+            const timers = [];
+            void detectAccess().then((value) => {
+              if (stopped || !aliveRef.current) return;
+              accessRef.current = value;
+              setAccess(value);
+            });
+            void refresh({ force: true });
             void loadCatalog();
-            const tick = () => {
+            const tick = (silent) => {
               if (typeof document !== 'undefined' && document.hidden) return;
-              void refresh();
-              if (selectedRef.current !== null) void loadDetail(selectedRef.current, { silent: true });
+              void refresh(Object.assign({ force: false }, silent ? { silent: true } : {}));
+              if (selectedRef.current !== null) void loadDetail(selectedRef.current, { turns: detailTurnsRef.current, includeTools: showToolsRef.current, silent: true });
             };
-            const timer = setInterval(tick, REFRESH_MS);
-            if (typeof document !== 'undefined') document.addEventListener('visibilitychange', tick);
+            const onVisible = () => { if (typeof document === 'undefined' || !document.hidden) tick(false); };
+            if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
+
+            const startPolling = () => {
+              const timer = setInterval(() => {
+                if (connRef.current === 'live') return;
+                tick(true);
+              }, REFRESH_MS);
+              timers.push(timer);
+            };
+            const setConnState = (state) => {
+              if (connRef.current === state) return;
+              connRef.current = state;
+              if (aliveRef.current) setConn(state);
+            };
+
+            const startStream = async () => {
+              if (stopped) return;
+              streamAbort = new AbortController();
+              let streamed = null;
+              try {
+                streamed = openFollowStream(cursorRef.current || '', streamAbort.signal);
+              } catch (_err) { streamed = null; }
+              if (!streamed) {
+                setConnState('polling');
+                return;
+              }
+              try {
+                for await (const raw of streamed) {
+                  if (stopped) break;
+                  const frame = raw && raw.value && typeof raw.value === 'object' && raw.value.type === undefined
+                    ? raw.value
+                    : raw;
+                  const kind = frame && frame.type;
+                  if (kind === 'error') throw new Error((frame.error && frame.error.message) || 'stream error');
+                  const payload = frame && frame.type !== undefined && Object.prototype.hasOwnProperty.call(frame, 'value')
+                    ? frame.value
+                    : frame;
+                  if (payload && typeof payload === 'object') {
+                    let detailReloaded = false;
+                    if (typeof payload.cursor === 'string') cursorRef.current = payload.cursor;
+                    const prev = snapshotRef.current;
+                    const next = mergeSnapshot(prev, payload);
+                    snapshotRef.current = next;
+                    if (aliveRef.current) {
+                      setSnapshot(next);
+                      setError(null);
+                    }
+                    const prevRows = prev && Array.isArray(prev.rows) ? prev.rows : [];
+                    const nextRows = Array.isArray(next.rows) ? next.rows : [];
+                    const nextIds = new Set(nextRows.map((row) => row && row.sessionId));
+                    for (const id of Array.isArray(payload.removed) ? payload.removed : []) {
+                      setCollapsed((state) => {
+                        if (!state[id]) return state;
+                        const copy = { ...state };
+                        delete copy[id];
+                        return copy;
+                      });
+                      if (selectedRef.current === id) {
+                        const nextId = pickNextSelected(prevRows, id, nextRows);
+                        if (nextId === null) backToListRef.current();
+                        else {
+                          selectedRef.current = nextId;
+                          setSelected(nextId);
+                          detailSeqRef.current += 1;
+                          setDetail(null);
+                          setDetailLoading(true);
+                          void loadDetail(nextId, { turns: detailTurnsRef.current, includeTools: showToolsRef.current });
+                          detailReloaded = true;
+                        }
+                      }
+                    }
+                    void nextIds;
+                    // 0.3.2：实时流只推送列表快照，不推详情。选中会话的详情（总管家回复、子会话往来卡片、
+                    // 待拍板）必须在每次快照合并后静默重读，否则实时模式下一直显示进入时的旧内容。
+                    if (!detailReloaded && selectedRef.current !== null) {
+                      void loadDetail(selectedRef.current, {
+                        turns: detailTurnsRef.current,
+                        includeTools: showToolsRef.current,
+                        silent: true,
+                      });
+                    }
+                  }
+                  setConnState('live');
+                }
+                if (stopped) return;
+                // 流正常结束/断开：标注重连并退回增量轮询，随后重试订阅
+                setConnState('reconnecting');
+                void refresh({ force: false, silent: true });
+                const retry = setTimeout(() => { void startStream(); }, STREAM_RETRY_MS);
+                timers.push(retry);
+              } catch (_err) {
+                if (stopped) return;
+                setConnState('polling');
+              }
+            };
+
+            startPolling();
+            void startStream();
             return () => {
+              stopped = true;
               aliveRef.current = false;
-              clearInterval(timer);
-              if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', tick);
+              try { streamAbort?.abort(); } catch (_err) { /* ignore */ }
+              for (const timer of timers) { clearInterval(timer); clearTimeout(timer); }
+              if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
             };
           }, [refresh, loadDetail, loadCatalog]);
+
+          // 选中会话的行被移除（或从列表消失）后的兜底：清理折叠/草稿，自动选中下一条，无下一条回空态
+          React.useEffect(() => {
+            if (selected === null) return;
+            const list = snapshot && Array.isArray(snapshot.rows) ? snapshot.rows : null;
+            if (!list) return;
+            const hit = findRowInSnapshot(list, selected);
+            if (hit) return;
+            const prevList = previousRowsRef.current || list;
+            setCollapsed((state) => {
+              if (!state[selected]) return state;
+              const copy = { ...state };
+              delete copy[selected];
+              return copy;
+            });
+            dropAnswerDraftBySession(selected);
+            const nextId = pickNextSelected(prevList, selected, list);
+            if (nextId === null) backToListRef.current();
+            else selectSession(nextId);
+          }, [snapshot, selected]);
+
+          // 记录上一份 top-level rows，用于兜底选下一条（移除前的顺序）
+          const previousRowsRef = React.useRef([]);
+          React.useEffect(() => {
+            const list = snapshot && Array.isArray(snapshot.rows) ? snapshot.rows : null;
+            if (list) previousRowsRef.current = list;
+          }, [snapshot]);
 
           // 选中的会话换了以后，保证模型下拉框的选中值还在目录里
           React.useEffect(() => {
@@ -1045,7 +2872,11 @@ window.__ModuleLoader__.load({
           }, []);
 
           const applySnapshot = (value) => {
-            if (value && Array.isArray(value.rows)) setSnapshot(value);
+            if (value && Array.isArray(value.rows)) {
+              snapshotRef.current = value;
+              if (typeof value.cursor === 'string') cursorRef.current = value.cursor;
+              setSnapshot(value);
+            }
           };
 
           // ── 选会话 / 返回列表 ──
@@ -1059,28 +2890,47 @@ window.__ModuleLoader__.load({
 
           const selectSession = (sessionId) => {
             if (sessionId === null || sessionId === undefined) return;
-            if (selectedRef.current === sessionId) return;
+            autoSelectedRef.current = true;
+            // 0.3.4：点卡片总是切到对话标签页（即使点的就是当前选中的那一条）
+            // 0.3.8：切换会话后对话滚动到底部（跳过了中间阅读位置）
+            chatForceRef.current = true;
+            chatStickRef.current = true;
+            setTab('chat');
+            if (selectedRef.current === sessionId) {
+              // 点的就是当前选中的会话：仍在看管家对话 → 标记已读、熄灭红点
+              const snap = snapshotRef.current || snapshot;
+              if (snap && snap.stewardId === sessionId) markStewardSeen();
+              return;
+            }
             selectedRef.current = sessionId;
             setSelected(sessionId);
+            const snapNow = snapshotRef.current || snapshot;
+            if (snapNow && snapNow.stewardId === sessionId) markStewardSeen();
+            activeTurnRef.current = '';
+            setActiveTurn('');
             detailSeqRef.current += 1;
-            detailQueryRef.current = { turns: 10, includeTools: true };
+            detailQueryRef.current = { turns: 20, includeTools: false };
             setDetail(null);
             setDetailError(null);
             setDetailLoading(true);
-            setDetailTurns(10);
-            setShowTools(true);
+            setDetailTurns(20);
+            setShowTools(false);
             resetOutlineEditing();
             setRenaming(false);
             setRenameDraft('');
             setAnswerDraft({});
             setNotice(null);
-            void loadDetail(sessionId, { turns: 10, includeTools: true });
+            void loadDetail(sessionId, { turns: 20, includeTools: false });
           };
 
           const backToList = () => {
             selectedRef.current = null;
+            autoSelectedRef.current = true;
             detailSeqRef.current += 1;
             setSelected(null);
+            setTab('list');
+            activeTurnRef.current = '';
+            setActiveTurn('');
             setDetail(null);
             setDetailError(null);
             setDetailLoading(false);
@@ -1088,6 +2938,66 @@ window.__ModuleLoader__.load({
             setRenaming(false);
             setRenameDraft('');
             setAnswerDraft({});
+          };
+          // refresh/流回调里用，避免闭包拿旧引用
+          const backToListRef = React.useRef(backToList);
+          backToListRef.current = backToList;
+
+          // 0.3.10：打开面板默认进入总管家的对话页——snapshot 首次到达后自动选中总管家。
+          // 只在用户还没主动选过会话、仍停在对话页时做一次；用户切到别处或选了别的会话就不再拉回。
+          React.useEffect(() => {
+            const snap = snapshotRef.current || snapshot;
+            const sid = autoStewardSelection(snap, selectedRef.current, tabRef.current, autoSelectedRef.current);
+            if (!sid) return;
+            autoSelectedRef.current = true;
+            selectSession(sid);
+          }, [snapshot, tab]);
+
+          // 0.3.7：常用会话汇总——调用 summary op，由模型生成每个会话的
+          // 「大致情况 / 待拍板 / 待验收」三列，不用脚本模板拼内容。
+          const generateSummary = async () => {
+            if (summaryBusy) return;
+            setSummaryBusy(true);
+            setSummaryError(null);
+            try {
+              const value = await call('summary', {});
+              if (!aliveRef.current) return;
+              const nextSummary = value || null;
+              setSummary(nextSummary);
+              if (nextSummary) {
+                // 0.4.1：把刚生成的结果同步进快照，增量刷新回来时不会因为本地旧值被覆盖而丢失。
+                const base = snapshotRef.current;
+                if (base && typeof base === 'object') {
+                  const merged = { ...base, summary: nextSummary };
+                  snapshotRef.current = merged;
+                  setSnapshot(merged);
+                }
+              }
+              setNotice({ tone: 'success', text: t('summaryTableTitle') });
+            } catch (err) {
+              if (!aliveRef.current) return;
+              setSummaryError(errorMessage(err));
+              setNotice({ tone: 'error', text: t('summaryFailed') + errorMessage(err) });
+            } finally {
+              if (aliveRef.current) setSummaryBusy(false);
+            }
+          };
+
+          // 0.3.13：保存「自动生成提纲与汇总」开关（设置页）；关闭后回退为手动按钮。
+          const saveAutoDigest = async (enabled) => {
+            if (autoDigestBusyRef.current) return;
+            autoDigestBusyRef.current = true;
+            try {
+              const snapshotValue = await call('settings.autoDigest', { enabled: Boolean(enabled) });
+              if (!aliveRef.current) return;
+              if (snapshotValue && Array.isArray(snapshotValue.rows)) applySnapshot(snapshotValue);
+              else await refresh({ force: true, silent: true });
+              setNotice({ tone: 'success', text: t('autoDigestSaved') });
+            } catch (err) {
+              if (aliveRef.current) setNotice({ tone: 'error', text: t('autoDigestFail') + errorMessage(err) });
+            } finally {
+              autoDigestBusyRef.current = false;
+            }
           };
 
           // ── 名单 / 建议 / 分享列表 ──
@@ -1116,7 +3026,33 @@ window.__ModuleLoader__.load({
               applySnapshot(value);
               return value;
             }, t('unwatchDone'));
-            if (res.ok && selectedRef.current === sessionId) backToList();
+            if (res.ok) {
+              // FR-9 / FR-28：清理该会话的折叠态与草稿；若它是选中项 → 自动选中下一条（无下一条回空态）
+              setCollapsed((state) => {
+                if (!state[sessionId]) return state;
+                const copy = { ...state };
+                delete copy[sessionId];
+                return copy;
+              });
+              dropAnswerDraftBySession(sessionId);
+              if (selectedRef.current === sessionId) {
+                const rowsNow = snapshotRef.current && Array.isArray(snapshotRef.current.rows) ? snapshotRef.current.rows : [];
+                const nextId = pickNextSelected(rowsNow, sessionId, rowsNow.filter((row) => row && row.sessionId !== sessionId));
+                if (nextId === null) backToList();
+                else selectSession(nextId);
+              }
+            }
+          };
+
+          const dropAnswerDraftBySession = (sessionId) => {
+            setAnswerDraft((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              for (const key of Object.keys(next)) {
+                if (key.indexOf(sessionId + '::') === 0) { delete next[key]; changed = true; }
+              }
+              return changed ? next : prev;
+            });
           };
 
           const togglePin = async (row) => {
@@ -1140,9 +3076,51 @@ window.__ModuleLoader__.load({
             }
           };
 
-          const renderOverview = async () => {
+          // 总览主形态：steward 自己的 HTML 页面（US-006 / FR-12）；PNG 仅作为可选导出。
+          const openOverviewPage = async () => {
+            if (overviewBusy) return;
+            setOverviewBusy(true);
+            setOverviewHtml(null);
+            setNotice(null);
+            try {
+              const value = await call('overview', { viewer: access.mode === 'viewer', readOnly: access.readOnly });
+              if (!aliveRef.current) return;
+              if (value && typeof value.html === 'string') {
+                setOverviewHtml(value.html);
+                setOverviewBusy(false);
+                // 新窗口里用 Blob 打开独立页面（不依赖 location；viewer 端也可用）
+                try {
+                  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof window !== 'undefined' && typeof window.open === 'function') {
+                    const blob = new Blob([value.html], { type: 'text/html;charset=utf-8' });
+                    const url = URL.createObjectURL(blob);
+                    const opened = window.open(url, '_blank', 'noopener');
+                    if (opened) {
+                      setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_e) { /* ignore */ } }, 60000);
+                      return;
+                    }
+                    URL.revokeObjectURL(url);
+                  }
+                } catch (_err) { /* 退回内嵌预览 */ }
+                return;
+              }
+              setNotice({ tone: 'error', text: t('overviewFail') + t('unknown') });
+            } catch (err) {
+              if (aliveRef.current) setNotice({ tone: 'error', text: t('overviewFail') + errorMessage(err) });
+            } finally {
+              if (aliveRef.current) setOverviewBusy(false);
+            }
+          };
+
+          const exportOverviewImage = async () => {
             await run(async () => {
               const value = await call('image.render', { format: 'png' });
+              if (value && typeof value === 'object') {
+                overviewImageRef.current = {
+                  path: typeof value.path === 'string' ? value.path : '',
+                  format: typeof value.format === 'string' ? value.format : '',
+                  message: typeof value.message === 'string' ? value.message : '',
+                };
+              }
               return value;
             }, (value) => {
               const fallback = Boolean(value && value.format === 'html');
@@ -1151,6 +3129,22 @@ window.__ModuleLoader__.load({
                 text: value && value.message ? String(value.message) : t('ok'),
               };
             }, t('imageFail'));
+          };
+
+          // 0.3.9：一键打开最近一次总览图 / 打开所在文件夹（宿主 desktopFiles 不可用时退回 OS 命令）
+          const lastOverviewRecord = () => {
+            if (overviewImageRef.current && overviewImageRef.current.path) return overviewImageRef.current;
+            const stored = snapshot && snapshot.settings && snapshot.settings.lastOverview;
+            return stored && typeof stored === 'object' && typeof stored.path === 'string' && stored.path !== '' ? stored : null;
+          };
+
+          const openOverviewArtifact = async (action) => {
+            const res = await run(async () => {
+              const record = lastOverviewRecord();
+              const value = await call('overview.open', { action, path: record ? record.path : '' });
+              return value;
+            }, (value) => ({ tone: 'success', text: t('overviewOpened') + (value && value.path ? '：' + String(value.path) : '') }), t('overviewOpenFail'));
+            return res;
           };
 
           // ── 分享 ──
@@ -1194,11 +3188,24 @@ window.__ModuleLoader__.load({
           };
 
           const createShare = async (action) => {
+            setShareError(null);
+            setShareDiagCopied(false);
             const res = await run(async () => {
               // 真正的分享创建只在这里发生，而且必须由用户在确认弹层里点确认
-              return await call('share.create', { sessionMode: action.mode, ttlMinutes: action.ttlMinutes });
-            }, (value) => ({ tone: 'success', text: value && value.message ? String(value.message) : t('shareCreated') }), t('shareCreateFail'));
-            if (!res.ok) return;
+              const created = await call('share.create', { sessionMode: action.mode, ttlMinutes: action.ttlMinutes });
+              return created;
+            }, (value) => ({ tone: 'success', text: value && value.message ? String(value.message) : t('shareCreated') }), '');
+            if (!res.ok) {
+              // US-001：诊断可读、可重试、可复制（阶段 / 错误码 / 底层信息 / 时间）
+              setShareError({
+                message: errorMessage(res.error),
+                diagnostic: formatDiagnostic(res.error),
+                mode: action.mode,
+                ttlMinutes: action.ttlMinutes,
+              });
+              if (aliveRef.current) setNotice({ tone: 'error', text: t('shareCreateFail') + errorMessage(res.error) });
+              return;
+            }
             const value = res.value && typeof res.value === 'object' ? res.value : {};
             const caps = value.capabilities && typeof value.capabilities === 'object' ? value.capabilities : null;
             const warnings = Array.isArray(value.warnings) ? value.warnings.map((item) => String(item)) : [];
@@ -1230,19 +3237,98 @@ window.__ModuleLoader__.load({
             setQr((prev) => (prev && action.link && prev.link === action.link ? null : prev));
           };
 
+          // ── 0.4.0 飞书分享 / 绑定 ──
+
+          const feishuState = snapshot && snapshot.feishu && typeof snapshot.feishu === 'object' ? snapshot.feishu : null;
+
+          const feishuRun = async (fn, okText, failPrefix) => {
+            const res = await run(async () => {
+              const value = await fn();
+              if (value && value.snapshot && Array.isArray(value.snapshot.rows)) {
+                snapshotRef.current = value.snapshot;
+                if (typeof value.snapshot.cursor === 'string') cursorRef.current = value.snapshot.cursor;
+                setSnapshot(value.snapshot);
+                delete value.snapshot;
+              } else {
+                void refresh();
+              }
+              return value;
+            }, okText, failPrefix);
+            if (!res.ok && aliveRef.current) setFeishuError(errorMessage(res.error) || String(res.error || ''));
+            else if (res.ok && aliveRef.current) setFeishuError(null);
+            return res;
+          };
+
+          const saveFeishu = async () => {
+            const current = feishuState || {};
+            const appId = feishuAppIdDraft === null ? String(current.appId || '') : String(feishuAppIdDraft);
+            const domain = feishuDomainDraft === null ? String(current.domain || 'feishu') : String(feishuDomainDraft);
+            if (appId.trim() === '') { setFeishuError(t('feishuAppId') + ' 不能为空'); return; }
+            const secret = String(feishuSecretDraft || '').trim();
+            const res = await feishuRun(
+              () => call('feishu.configure', secret === '' ? { appId: appId.trim(), domain } : { appId: appId.trim(), domain, appSecret: secret }),
+              (value) => (value && value.connectError
+                ? t('feishuSaveFail') + String(value.connectError.message || '')
+                : t('feishuSaved')),
+              '',
+            );
+            if (res.ok && aliveRef.current) setFeishuSecretDraft('');
+          };
+
+          const reconnectFeishu = async () => {
+            await feishuRun(() => call('feishu.connect'), t('feishuSaved'), t('feishuSaveFail'));
+          };
+
+          const disconnectFeishu = async () => {
+            await feishuRun(() => call('feishu.disconnect'), t('feishuStopped'), t('feishuSaveFail'));
+          };
+
+          const generateFeishuBindCode = async () => {
+            const res = await feishuRun(() => call('feishu.bindCode'), t('feishuBindGenerated'), t('feishuBindFail'));
+            if (res.ok && aliveRef.current) void refresh();
+          };
+
+          const startFeishuQr = async () => {
+            const domain = feishuDomainDraft === null
+              ? String((feishuState && feishuState.domain) || 'feishu')
+              : String(feishuDomainDraft);
+            await feishuRun(() => call('feishu.qr.start', { domain }), t('feishuQrScanHint'), t('feishuQrFailed'));
+          };
+
+          const cancelFeishuQr = async () => {
+            await feishuRun(() => call('feishu.qr.cancel'), t('feishuQrCancelled'), t('feishuQrFailed'));
+          };
+
+          const unbindFeishu = async () => {
+            await feishuRun(() => call('feishu.unbind'), t('feishuUnbound'), t('feishuSaveFail'));
+          };
+
+          const pushFeishu = async (sessionId) => {
+            await feishuRun(
+              () => call('feishu.push', sessionId ? { sessionId } : {}),
+              (value) => (value && value.fallback ? t('feishuPushed') + '（纯文本回退）' : t('feishuPushed') + (value && value.sent ? ' · ' + String(value.sent) + ' 张卡片' : '')),
+              t('feishuPushFail'),
+            );
+          };
+
+          const resetFeishu = async () => {
+            await feishuRun(() => call('feishu.reset'), t('feishuReset'), t('feishuSaveFail'));
+            if (aliveRef.current) { setFeishuAppIdDraft(null); setFeishuSecretDraft(''); setFeishuDomainDraft(null); }
+          };
+
           // ── 待答提问 ──
 
-          const updateAnswer = (callId, qid, updater) => {
+          const updateAnswer = (draftKey, qid, updater) => {
             setAnswerDraft((prev) => {
-              const byCall = { ...(prev[callId] || {}) };
+              const byCall = { ...(prev[draftKey] || {}) };
               const current = byCall[qid] && typeof byCall[qid] === 'object' ? byCall[qid] : { selected: [], custom: '' };
               byCall[qid] = updater(current);
-              return { ...prev, [callId]: byCall };
+              return { ...prev, [draftKey]: byCall };
             });
           };
 
-          const toggleOption = (callId, qid, question, label) => {
-            updateAnswer(callId, qid, (current) => {
+          const toggleOption = (draftKey, qid, question, label) => {
+            updateAnswer(draftKey, qid, (current) => {
               const selected = Array.isArray(current.selected) ? current.selected : [];
               let next;
               if (question.multiSelect) {
@@ -1254,30 +3340,43 @@ window.__ModuleLoader__.load({
             });
           };
 
-          const setCustomAnswer = (callId, qid, value) => {
-            updateAnswer(callId, qid, (current) => ({ ...current, custom: value }));
+          const setCustomAnswer = (draftKey, qid, value) => {
+            updateAnswer(draftKey, qid, (current) => ({ ...current, custom: value }));
           };
 
-          const dropAnswerDraft = (callId) => {
+          const dropAnswerDraft = (draftKey) => {
             setAnswerDraft((prev) => {
-              if (!prev || !Object.prototype.hasOwnProperty.call(prev, callId)) return prev;
+              if (!prev || !Object.prototype.hasOwnProperty.call(prev, draftKey)) return prev;
               const next = { ...prev };
-              delete next[callId];
+              delete next[draftKey];
               return next;
             });
           };
 
           const submitAnswers = async (hit) => {
             const sessionId = selectedRef.current;
+            const childSessionId = hit.sessionId && hit.sessionId !== sessionId ? String(hit.sessionId) : null;
+            const targetSessionId = childSessionId || sessionId;
             const callId = hit.callId;
             if (sessionId === null || callId === undefined || callId === null) return;
             if (answerBusy[callId]) return;
+            // FR-25：只读 share 不能代答
+            if (accessRef.current && accessRef.current.readOnly) {
+              setNotice({ tone: 'warn', text: t('answerReadOnly') });
+              return;
+            }
+            // FR-21：open 不可提交（卡片上也会禁用，这里再挡一次）
+            if (hit.state === 'open') {
+              setNotice({ tone: 'warn', text: t('answerNotReady') });
+              return;
+            }
             const questions = Array.isArray(hit.questions) ? hit.questions : [];
             if (questions.length === 0) {
               setNotice({ tone: 'warn', text: t('answerNoQuestions') });
               return;
             }
-            const draft = answerDraft[callId] || {};
+            const draftKey = String(callId) + '::' + String(childSessionId || sessionId || '');
+            const draft = answerDraft[draftKey] || {};
             const answers = questions.map((q, index) => {
               const key = questionKey(q, index);
               const current = draft[key] && typeof draft[key] === 'object' ? draft[key] : { selected: [], custom: '' };
@@ -1292,22 +3391,35 @@ window.__ModuleLoader__.load({
             setAnswerBusy((prev) => ({ ...prev, [callId]: true }));
             setNotice(null);
             try {
-              const result = await call('answer', { sessionId, callId, answers });
+              const result = await call('answer', { sessionId: targetSessionId, callId, answers });
               if (!aliveRef.current) return;
               const status = result && typeof result === 'object' ? result.status : undefined;
               const message = result && typeof result === 'object' && result.message ? String(result.message) : '';
               if (status === 'answered') {
                 setNotice({ tone: 'success', text: message || t('answered') });
-                dropAnswerDraft(callId);
+                dropAnswerDraft(draftKey);
                 void refresh();
                 reloadDetail(true);
               } else if (status === 'stale') {
                 setNotice({ tone: 'warn', text: t('answerStale') });
-                dropAnswerDraft(callId);
+                dropAnswerDraft(draftKey);
                 void refresh();
                 reloadDetail(true);
               } else if (status === 'queued') {
                 setNotice({ tone: 'warn', text: t('answerQueued') });
+                // FR-23：另一端可能已经答上（回复已排队）；刷新投影让卡片自动收掉
+                void refresh();
+                reloadDetail(true);
+              } else if (status === 'not-ready') {
+                setNotice({ tone: 'warn', text: message || t('answerNotReady') });
+                void refresh();
+                reloadDetail(true);
+              } else if (status === 'delegated') {
+                setNotice({ tone: 'warn', text: message || t('answerDelegated') });
+              } else if (status === 'caller-not-live') {
+                setNotice({ tone: 'warn', text: message || t('answerCallerNotLive') });
+              } else if (status === 'bad-answer') {
+                setNotice({ tone: 'error', text: message || t('answerFail') + t('status_bad_answer') });
               } else {
                 setNotice({ tone: 'error', text: (t('answerFail') + (message || String(status || t('unknown')))) });
               }
@@ -1385,8 +3497,8 @@ window.__ModuleLoader__.load({
               return value;
             }, action.clear ? t('adoptCleared') : t('adopted'));
             if (res.ok && !action.clear) {
-              // 新总管家可能不在 watch 里：不强制加入名单，只刷新
-              void refresh();
+              // 0.3（FR-10）：adopt 已自动把会话加入常用并置顶；刷新一次确保首行就是它
+              void refresh({ force: true });
             }
           };
 
@@ -1401,6 +3513,7 @@ window.__ModuleLoader__.load({
             else if (action.kind === 'card') void runCard(action);
             else if (action.kind === 'share') void createShare(action);
             else if (action.kind === 'shareStop') void stopShare(action);
+            else if (action.kind === 'feishuReset') void resetFeishu();
             else if (action.kind === 'unwatch') void unwatch(action.sessionId);
           };
 
@@ -1477,29 +3590,111 @@ window.__ModuleLoader__.load({
             const text = askText;
             const mode = askMode === 'steer' ? 'steer' : 'queue';
             if (sessionId === null || text.trim() === '') return;
-            const res = await run(async () => {
-              return await call('ask', { sessionId, text, mode });
-            }, () => ({ tone: 'success', text: mode === 'steer' ? t('askSentSteer') : t('askSentQueue') }), t('askFail'));
-            if (res.ok) {
-              setAskText('');
-              void refresh();
-              if (selectedRef.current === sessionId) reloadDetail(true);
+            if (accessRef.current && accessRef.current.readOnly) {
+              setNotice({ tone: 'warn', text: t('readOnlyAction') });
+              return;
             }
-            // 失败：保留 askText，不替用户清空
+            if (busyRef.current) return;
+            busyRef.current = true;
+            if (aliveRef.current) setBusy(true);
+            // 0.3.8：用户发送消息时强制滚到底部（即使之前正在中间阅读）
+            chatForceRef.current = true;
+            chatStickRef.current = true;
+            scrollChatToBottom();
+            // FR-6：乐观插入（pending 态，≤2s 出现在详情里）；失败标红可重试；输入框内容保留到成功为止
+            const localId = 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+            const optimisticItem = { id: localId, sessionId, text, mode, at: Date.now(), status: 'pending' };
+            setOptimistic((prev) => ({ ...prev, [sessionId]: (Array.isArray(prev[sessionId]) ? prev[sessionId] : []).concat([optimisticItem]) }));
+            setNotice(null);
+            const mark = (status) => setOptimistic((prev) => {
+              const list = Array.isArray(prev[sessionId]) ? prev[sessionId] : [];
+              return { ...prev, [sessionId]: list.map((item) => (item.id === localId ? { ...item, status } : item)) };
+            });
+            try {
+              await call('ask', { sessionId, text, mode });
+              if (!aliveRef.current) return;
+              // 服务端已接受：把这条乐观消息转正（保留展示直到下一次 detail 刷新里能读到它）
+              mark('sent');
+              if (selectedRef.current === sessionId && askText === text) setAskText('');
+              setNotice({ tone: 'success', text: mode === 'steer' ? t('askSentSteer') : t('askSentQueue') });
+              void refresh({ force: false, silent: true });
+              if (selectedRef.current === sessionId) reloadDetail(true);
+              // 后续刷新读到真实消息后清掉本地占位（避免重复显示）
+              setTimeout(() => {
+                if (!aliveRef.current) return;
+                setOptimistic((prev) => {
+                  const list = Array.isArray(prev[sessionId]) ? prev[sessionId] : [];
+                  const next = list.filter((item) => item.id !== localId);
+                  return next.length === 0 ? (() => { const copy = { ...prev }; delete copy[sessionId]; return copy; })() : { ...prev, [sessionId]: next };
+                });
+              }, 4000);
+            } catch (err) {
+              mark('failed');
+              if (aliveRef.current) setNotice({ tone: 'error', text: t('askFail') + errorMessage(err) + ' · ' + t('msgFailed') });
+              // 失败：保留 askText，不替用户清空；用户可点气泡上的「重试」
+            } finally {
+              busyRef.current = false;
+              if (aliveRef.current) setBusy(false);
+            }
+          };
+
+          const retryOptimistic = async (sessionId, item) => {
+            if (busyRef.current) return;
+            busyRef.current = true;
+            if (aliveRef.current) setBusy(true);
+            chatForceRef.current = true;
+            chatStickRef.current = true;
+            scrollChatToBottom();
+            const mark = (status) => setOptimistic((prev) => {
+              const list = Array.isArray(prev[sessionId]) ? prev[sessionId] : [];
+              return { ...prev, [sessionId]: list.map((entry) => (entry.id === item.id ? { ...entry, status } : entry)) };
+            });
+            mark('pending');
+            try {
+              await call('ask', { sessionId, text: item.text, mode: item.mode });
+              if (!aliveRef.current) return;
+              mark('sent');
+              void refresh({ force: false, silent: true });
+              if (selectedRef.current === sessionId) reloadDetail(true);
+            } catch (err) {
+              mark('failed');
+              if (aliveRef.current) setNotice({ tone: 'error', text: t('askFail') + errorMessage(err) });
+            } finally {
+              busyRef.current = false;
+              if (aliveRef.current) setBusy(false);
+            }
+          };
+
+          const dismissOptimistic = (sessionId, localId) => {
+            setOptimistic((prev) => {
+              const list = Array.isArray(prev[sessionId]) ? prev[sessionId] : [];
+              const next = list.filter((item) => item.id !== localId);
+              if (next.length > 0) return { ...prev, [sessionId]: next };
+              const copy = { ...prev };
+              delete copy[sessionId];
+              return copy;
+            });
           };
 
           // ── 详情加载控制 ──
 
-          const toggleTools = () => {
-            const next = !showTools;
+          const setDetailMode = (nextShow) => {
+            const next = Boolean(nextShow);
+            if (next === showTools) return;
             setShowTools(next);
             const sid = selectedRef.current;
             if (sid !== null) void loadDetail(sid, { turns: detailTurns, includeTools: next });
           };
+          const toggleTools = () => setDetailMode(!showTools);
 
           const loadMoreTurns = () => {
             if (detailTurns >= MAX_TURNS) return;
             const next = Math.min(MAX_TURNS, detailTurns + TURN_STEP);
+            // 0.3.10：加载更早上下文后保持当前阅读位置（记录旧高度与滚动位置，详情回来再修正）
+            const el = chatBodyRef.current;
+            chatOlderRef.current = el ? { height: el.scrollHeight, top: el.scrollTop } : null;
+            chatStickRef.current = false;
+            chatForceRef.current = false;
             setDetailTurns(next);
             const sid = selectedRef.current;
             if (sid !== null) void loadDetail(sid, { turns: next, includeTools: showTools });
@@ -1508,6 +3703,76 @@ window.__ModuleLoader__.load({
           const retryDetail = () => {
             const sid = selectedRef.current;
             if (sid !== null) void loadDetail(sid, { turns: detailTurns, includeTools: showTools });
+          };
+
+          // ── 0.3.3 头像设置（owner 专用；只读分享隐藏入口） ──
+
+          const saveAvatar = async (rawValue) => {
+            if (accessRef.current && accessRef.current.readOnly) {
+              setAvatarError(t('readOnlyAction'));
+              return;
+            }
+            if (avatarBusy || busyRef.current) return;
+            const value = typeof rawValue === 'string' ? rawValue.trim() : '';
+            setAvatarError(null);
+            setAvatarBusy(true);
+            try {
+              const snapshotValue = await call('avatar.set', { avatar: value });
+              if (!aliveRef.current) return;
+              if (snapshotValue && Array.isArray(snapshotValue.rows)) {
+                applySnapshot(snapshotValue);
+              } else {
+                await refresh({ force: true, silent: true });
+              }
+              setAvatarDraft('');
+              setNotice({ tone: 'success', text: value === '' ? t('avatarCleared') : t('avatarSaved') });
+            } catch (err) {
+              if (aliveRef.current) setAvatarError(t('avatarFail') + errorMessage(err));
+            } finally {
+              if (aliveRef.current) setAvatarBusy(false);
+            }
+          };
+
+          const MAX_AVATAR_CHARS = 400000;
+          const pickAvatarFile = (file, input) => {
+            if (!file) return;
+            if (accessRef.current && accessRef.current.readOnly) {
+              setAvatarError(t('readOnlyAction'));
+              return;
+            }
+            const type = typeof file.type === 'string' ? file.type : '';
+            if (['image/png', 'image/jpeg', 'image/webp', 'image/gif'].indexOf(type) === -1) {
+              setAvatarError(t('avatarBadType'));
+              if (input) input.value = '';
+              return;
+            }
+            if (typeof FileReader === 'undefined') {
+              setAvatarError(t('avatarReadFail'));
+              if (input) input.value = '';
+              return;
+            }
+            setAvatarError(null);
+            const reader = new FileReader();
+            reader.onerror = () => {
+              if (aliveRef.current) setAvatarError(t('avatarReadFail'));
+              if (input) input.value = '';
+            };
+            reader.onload = () => {
+              if (input) input.value = '';
+              if (!aliveRef.current) return;
+              const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+              if (dataUrl.length > MAX_AVATAR_CHARS) {
+                setAvatarError(t('avatarTooBig'));
+                return;
+              }
+              if (dataUrl === '') {
+                setAvatarError(t('avatarReadFail'));
+                return;
+              }
+              setAvatarDraft(dataUrl);
+              void saveAvatar(dataUrl);
+            };
+            reader.readAsDataURL(file);
           };
 
           // ── 派生数据 ──
@@ -1519,20 +3784,83 @@ window.__ModuleLoader__.load({
           const stewardId = snapshot ? snapshot.stewardId : null;
           const stewardRow = stewardId ? rows.find((row) => row.sessionId === stewardId) : null;
           const stewardName = stewardId ? (stewardRow && (stewardRow.display || stewardRow.alias || stewardRow.title) || stewardId) : null;
+          // 0.3.3：总管家头像（snapshot.settings.stewardAvatar）与摘要条计数
+          const savedAvatar = snapshot && snapshot.settings && typeof snapshot.settings === 'object'
+            ? snapshot.settings.stewardAvatar
+            : null;
+          const stewardAvatar = typeof savedAvatar === 'string' ? savedAvatar.trim() : '';
+          // 0.3.13：自动生成提纲与汇总（默认开启，settings.autoDigest.enabled === false 才关闭）
+          const savedAutoDigest = snapshot && snapshot.settings && typeof snapshot.settings === 'object'
+            ? snapshot.settings.autoDigest
+            : null;
+          const autoDigestEnabled = !(savedAutoDigest && savedAutoDigest.enabled === false);
+          const countAllRows = (list) => {
+            let total = 0;
+            for (const row of Array.isArray(list) ? list : []) {
+              if (!row || typeof row !== 'object') continue;
+              total += 1;
+              if (Array.isArray(row.children) && row.children.length > 0) total += countAllRows(row.children);
+            }
+            return total;
+          };
+          const needsYouOf = (row) => Boolean(row && (
+            row.status === 'needs-you'
+            || Number(row.pendingQuestions) > 0
+            || Number(row.pendingCards) > 0
+          ));
+          const countNeedsYou = (list) => {
+            let total = 0;
+            for (const row of Array.isArray(list) ? list : []) {
+              if (!row || typeof row !== 'object') continue;
+              if (needsYouOf(row)) total += 1;
+              if (Array.isArray(row.children) && row.children.length > 0) total += countNeedsYou(row.children);
+            }
+            return total;
+          };
+          const workingCount = countAllRows(rows.filter((row) => row && row.status === 'working'));
+          const needsYouCount = countNeedsYou(rows);
+          const summaryOutline = snapshot && typeof snapshot.stewardOutline === 'string'
+            ? (snapshot.stewardOutline.split('\n').map((line) => line.trim()).find((line) => line !== '') || '')
+            : (stewardRow && stewardRow.outlineFirstLine ? String(stewardRow.outlineFirstLine) : '');
 
           const selectedFound = selected !== null ? findRowInSnapshot(rows, selected) : null;
           const selectedRow = selectedFound ? selectedFound.row : null;
           const selectedIsTop = Boolean(selectedFound && selectedFound.top);
           const modelOptions = modelOptionsFromCatalog(catalog);
-          const attention = detail && Array.isArray(detail.attention) ? detail.attention : [];
-          const parsedTurns = detail ? parseTurns(detail.text) : [];
-          const shownTurns = detail && Array.isArray(detail.turns) ? detail.turns.length : 0;
-          const totalTurns = detail && typeof detail.totalTurns === 'number' ? detail.totalTurns : null;
-          const hasMoreTurns = detailTurns < MAX_TURNS && (totalTurns !== null ? shownTurns < totalTurns : shownTurns >= detailTurns) && shownTurns > 0;
+          // 0.3.2：只有 detail 属于当前选中的会话时才用它算派生数据；否则旧详情（上一个会话的原文、
+          // 待拍板、轮次数）会先于新详情画出来，看起来像「总管家详情显示的是 smallY 的内容」。
+          const activeDetail = detail && detail.sessionId === selected ? detail : null;
+          const attention = activeDetail && Array.isArray(activeDetail.attention) ? activeDetail.attention : [];
+          const parsedTurns = turnsOfDetail(activeDetail);
+          // 0.3.3：默认简洁模式，只画用户与管家/子会话回复；详细模式才带系统注入与工具块
+          const visibleTurns = showTools ? parsedTurns : simpleTurns(parsedTurns);
+          const shownTurns = activeDetail && Array.isArray(activeDetail.turns) ? activeDetail.turns.length : 0;
+          const totalTurns = activeDetail && typeof activeDetail.totalTurns === 'number' ? activeDetail.totalTurns : null;
+          // 0.3.10：不再有「最多 20 轮」上限；只要还有更早的轮次就允许继续加载
+          const hasMoreTurns = (totalTurns !== null ? shownTurns < totalTurns : shownTurns >= detailTurns) && shownTurns > 0 && detailTurns < MAX_TURNS;
           const shareLink = shareResult && shareResult.link ? shareResult.link : '';
           const shareQrSvg = shareResult && isSafeQrSvg(shareResult.qr)
             ? shareResult.qr.trim()
             : (qr && shareLink && qr.link === shareLink ? qr.svg : null);
+
+          // 0.3.8：内容变化后滚动定位——用户发送/切换会话（force）必到底部；
+          // 已在底部则跟随管家新回复下滚；用户在中间阅读（stick=false）时不动。
+          React.useEffect(() => {
+            if (tab !== 'chat') return;
+            const el = chatBodyRef.current;
+            if (!el) return;
+            if (chatAutoScroll(chatStickRef.current, chatForceRef.current)) scrollChatToBottom();
+          }, [selected, tab, activeDetail, optimistic, visibleTurns.length, showTools]);
+
+          // 0.3.10：顶部「加载更多之前的上下文」回来后，把视口锚定在原来看的那一轮
+          React.useEffect(() => {
+            const pending = chatOlderRef.current;
+            if (!pending) return;
+            const el = chatBodyRef.current;
+            if (!el) return;
+            chatOlderRef.current = null;
+            el.scrollTop = Math.max(0, el.scrollHeight - pending.height + pending.top);
+          }, [activeDetail]);
 
           // ───────────── 渲染：小组件（普通函数，不是新组件类型，不会丢状态） ─────────────
 
@@ -1542,6 +3870,145 @@ window.__ModuleLoader__.load({
               h('span', { className: 'stw-dot', style: { background: meta.color }, 'aria-hidden': true }),
               h('span', null, t(meta.labelKey)));
           };
+
+          // 0.3.3：总管家头像（图片 / 短文字 / 默认「管」字标识）
+          const renderAvatar = (value, size) => {
+            const kind = avatarKind(value);
+            const cls = 'stw-avatar' + (size === 'md' ? ' stw-avatar-md' : (size === 'lg' ? ' stw-avatar-lg' : ''));
+            const label = t('avatarTitle');
+            if (kind === 'image') {
+              return h('span', { className: cls },
+                h('img', { src: String(value).trim(), alt: label, loading: 'lazy' }));
+            }
+            const text = kind === 'text' ? String(value).trim() : '';
+            return h('span', { className: cls, role: 'img', 'aria-label': label }, text !== '' ? text : t('avatarDefault'));
+          };
+
+          // 0.3.11：总管家提纲——四节（目标 / 已完成 / 正在做 / 阻碍）各用彩色标签开头，字号与间距加大；
+          // 没有节标题的旧提纲（或骨架稿）仍按纯文本显示，不丢内容。
+          const renderOutlineBody = () => {
+            if (summaryOutlineText.trim() === '') {
+              return h('div', { className: 'stw-hint' }, summaryOutline ? summaryOutline : t('summaryOutlineEmpty'));
+            }
+            const parsed = parseOutlineSections(summaryOutlineText);
+            if (parsed.sections.length === 0) {
+              return h('div', { className: 'stw-summary-outline-text' }, summaryOutlineText);
+            }
+            const nodes = [];
+            if (parsed.rest.length > 0) {
+              nodes.push(h('div', { key: 'rest', className: 'stw-outline-rest' }, parsed.rest.join('\n')));
+            }
+            for (const section of parsed.sections) {
+              const body = section.text.trim();
+              nodes.push(h('div', { key: section.key, className: 'stw-outline-section stw-outline-section-' + section.key },
+                h('span', { className: 'stw-outline-tag stw-outline-tag-' + section.key }, t(section.labelKey)),
+                body !== ''
+                  ? h('div', { className: 'stw-outline-body' }, body)
+                  : h('div', { className: 'stw-outline-body stw-outline-empty' }, t('outlineEmptySection'))));
+            }
+            return h('div', { className: 'stw-outline' }, nodes);
+          };
+
+          // 0.3.4：摘要标签页（独立整页，不再被头栏挤压）。保留 .stw-summary 类与「在跑 N / 待拍板 N / 常用 N」文字。
+          const summaryOutlineText = snapshot && typeof snapshot.stewardOutline === 'string'
+            ? snapshot.stewardOutline
+            : (stewardRow && typeof stewardRow.outline === 'string' ? stewardRow.outline : '');
+
+          // 0.3.7：常用会话汇总表——每个常用会话一行，三列内容都来自模型的 summary op。
+          // 0.3.9：新增「状态」「活跃时间」两列（由程序按事实填充，不交给模型编），并按状态突出整行。
+          const renderSummaryTable = () => {
+            // 0.3.13：汇总结果已落库（snapshot.summary）；本地手动生成的结果与它取较新的一份。
+            const stored = snapshot && snapshot.summary && typeof snapshot.summary === 'object' ? snapshot.summary : null;
+            const local = summary && typeof summary === 'object' ? summary : null;
+            const value = local && stored
+              ? (String(local.generatedAt || '') >= String(stored.generatedAt || '') ? local : stored)
+              : (local || stored);
+            const list = value && Array.isArray(value.rows) ? value.rows : [];
+            const cellText = (text) => String(text ?? '').trim() === '' ? '—' : String(text);
+            return h('div', { className: 'stw-section stw-summary-block', 'aria-label': t('summaryTableTitle') },
+              h('div', { className: 'stw-row' },
+                h('span', { className: 'stw-section-title', style: { flex: '1 1 auto' } }, t('summaryTableTitle')),
+                value && value.generatedAt
+                  ? h('span', { className: 'stw-chip' }, fmt(t('summaryGeneratedAt'), { t: formatIsoTime(value.generatedAt) }))
+                  : null,
+                value && value.generatedBy
+                  ? h('span', { className: 'stw-chip' }, value.generatedBy === 'auto' ? t('summaryGeneratedByAuto') : t('summaryGeneratedByManual'))
+                  : null,
+                h('button', {
+                  type: 'button', className: 'stw-btn stw-btn-primary',
+                  disabled: summaryBusy || busy || access.readOnly,
+                  onClick: () => { void generateSummary(); },
+                }, summaryBusy ? t('summaryGenerating') : (value ? t('summaryRegenerate') : t('summaryGenerate')))),
+              h('div', { className: 'stw-hint' }, autoDigestEnabled ? t('summaryAutoHint') : t('summaryHint')),
+              summaryError !== null ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' }, t('summaryFailed') + String(summaryError)) : null,
+              summaryBusy && list.length === 0 ? h('div', { className: 'stw-hint', role: 'status' }, t('summaryGenerating')) : null,
+              !summaryBusy && value === null && summaryError === null ? h('div', { className: 'stw-hint' }, t('summaryEmpty')) : null,
+              list.length > 0
+                ? h('div', { className: 'stw-table-wrap' },
+                    h('table', { className: 'stw-summary-table' },
+                      h('thead', null,
+                        h('tr', null,
+                          h('th', { className: 'stw-th' }, t('summaryColSession')),
+                          h('th', { className: 'stw-th' }, t('summaryColStatus')),
+                          h('th', { className: 'stw-th' }, t('summaryColActive')),
+                          h('th', { className: 'stw-th' }, t('summaryColSituation')),
+                          h('th', { className: 'stw-th' }, t('summaryColDecisions')),
+                          h('th', { className: 'stw-th' }, t('summaryColAcceptance')))),
+                      h('tbody', null,
+                        list.map((item, index) => {
+                          if (!item || typeof item !== 'object') return null;
+                          const targetId = String(item.sessionId || '');
+                          const status = typeof item.status === 'string' ? item.status : '';
+                          const rowClass = 'stw-tr' + (status === 'needs-you' ? ' stw-tr-needs' : (status === 'working' ? ' stw-tr-working' : ''));
+                          const updatedAt = typeof item.updatedAt === 'number' ? item.updatedAt : null;
+                          const heat = activeHeat(updatedAt);
+                          return h('tr', { key: 'sm-' + targetId + '-' + index, className: rowClass },
+                            h('td', { className: 'stw-td', 'data-label': t('summaryColSession') },
+                              h('button', {
+                                type: 'button', className: 'stw-link-btn',
+                                disabled: !targetId, title: t('summaryOpen'),
+                                onClick: () => { if (targetId !== '') selectSession(targetId); },
+                              }, String(item.display || targetId))),
+                            h('td', { className: 'stw-td', 'data-label': t('summaryColStatus') },
+                              status ? h('span', { className: 'stw-status-cell' }, statusBadge(status)) : cellText('')),
+                            h('td', { className: 'stw-td', 'data-label': t('summaryColActive') },
+                              h('span', { className: 'stw-activity stw-act-' + heat, title: updatedAt !== null ? formatIsoTime(updatedAt) : undefined },
+                                updatedAt !== null ? formatTime(updatedAt) : t('summaryActiveNone'),
+                                heat === 'hot' ? h('span', { className: 'stw-dot ' + 'stw-act-dot-hot', 'aria-hidden': true }) : null)),
+                            h('td', { className: 'stw-td', 'data-label': t('summaryColSituation') }, cellText(item.situation)),
+                            h('td', { className: 'stw-td', 'data-label': t('summaryColDecisions') }, cellText(item.decisions)),
+                            h('td', { className: 'stw-td', 'data-label': t('summaryColAcceptance') }, cellText(item.acceptance)));
+                        }))))
+                : null);
+          };
+          const renderSummaryPage = () => h('div', { className: 'stw-summary', 'aria-label': t('summaryLabel') },
+            h('div', { className: 'stw-summary-hero' },
+              renderAvatar(stewardAvatar, 'lg'),
+              h('div', { className: 'stw-summary-id' },
+                h('span', { className: 'stw-badge', style: { color: 'var(--dsw-alias-brand-primary)' } }, t('panel')),
+                stewardId
+                  ? h('span', { className: 'stw-summary-name' }, String(stewardName))
+                  : h('span', { className: 'stw-hint' }, t('summaryNone')),
+                stewardId ? h('span', { className: 'stw-code' }, String(stewardId)) : null),
+              h('span', { className: 'stw-space' }),
+              access.readOnly ? null : h('button', {
+                type: 'button', className: 'stw-btn stw-btn-primary',
+                disabled: busy || !stewardId || shareUnavailable,
+                title: shareUnavailable ? (shareCapabilityMessage || t('shareNoServiceHint')) : undefined,
+                onClick: openShareOptions,
+              }, t('shareCreate')),
+              h('button', {
+                type: 'button', className: 'stw-btn', disabled: busy || overviewBusy, title: t('overviewPage'),
+                onClick: () => { void openOverviewPage(); },
+              }, overviewBusy ? t('overviewLoading') : t('overviewPage'))),
+            h('div', { className: 'stw-summary-meta', role: 'group', 'aria-label': t('summaryStatLabel') },
+              h('span', { className: 'stw-chip stw-stat' }, fmt(t('summaryWorking'), { n: workingCount })),
+              h('span', { className: 'stw-chip stw-stat' + (needsYouCount > 0 ? ' stw-summary-warn' : '') }, fmt(t('summaryPending'), { n: needsYouCount })),
+              h('span', { className: 'stw-chip stw-stat' }, fmt(t('summaryTotal'), { n: rows.length }))),
+            h('div', { className: 'stw-section stw-summary-outline-block' },
+              h('div', { className: 'stw-section-title' }, t('summaryOutlineTitle')),
+              renderOutlineBody()),
+            renderSummaryTable());
 
           const pendingSummary = (row) => {
             const parts = [];
@@ -1600,13 +4067,34 @@ window.__ModuleLoader__.load({
           };
 
           const renderQuestion = (hit, index) => {
-            const sessionId = selected;
             const callId = hit.callId;
             const busyHere = Boolean(answerBusy[callId]);
-            const draft = answerDraft[callId] || {};
+            const draftKey = String(callId) + '::' + String(hit.sessionId || selected || '');
+            const draft = answerDraft[draftKey] || {};
             const questions = Array.isArray(hit.questions) ? hit.questions : [];
+            const questionState = hit.state === 'continued' ? 'continued' : 'open';
             const fieldsetTitle = [hit.header || t('answerTitle'), hit.text].filter((part) => part && String(part).trim() !== '').join(' · ');
+            const readOnly = Boolean(accessRef.current && accessRef.current.readOnly);
+            const answerElsewhere = answerNotice[callId] === 'answered-elsewhere' && questionState !== 'continued';
+            // FR-23：另一端（原生界面）先答上后，卡片自动收成一条关闭态提示，不再允许提交
+            if (answerElsewhere) {
+              return h('div', { key: 'q-' + (callId || index), className: 'stw-block', role: 'status' },
+                h('div', { className: 'stw-row' },
+                  h('span', { className: 'stw-chip' }, t('answerElsewhere')),
+                  h('span', { className: 'stw-chip' }, hit.header ? String(hit.header) : ''),
+                  h('span', { className: 'stw-space' }),
+                  h('button', {
+                    type: 'button', className: 'stw-btn', disabled: readOnly,
+                    onClick: () => { setAnswerNotice((prev) => { const copy = { ...prev }; delete copy[callId]; return copy; }); },
+                  }, t('retry'))));
+            }
+            const disabledSubmit = busyHere || busy || questions.length === 0 || questionState !== 'continued' || readOnly;
+            const childMark = hit.sessionId && selected && hit.sessionId !== selected;
             return h('div', { key: 'q-' + (callId || index), className: 'stw-block', role: 'group', 'aria-label': t('answerTitle') },
+              h('div', { className: 'stw-row' },
+                childMark ? h('span', { className: 'stw-badge' }, t('questionChild')) : null,
+                questionState === 'open' ? h('span', { className: 'stw-badge', style: { color: 'var(--dsw-alias-state-warn-primary)' } }, t('questionOpen')) : null,
+                readOnly ? h('span', { className: 'stw-badge' }, t('shareModeShortView')) : null),
               h('div', { className: 'stw-strong' }, fieldsetTitle || t('answerTitle')),
               hit.header && hit.text ? h('div', { className: 'stw-hint' }, String(hit.header)) : null,
               questions.length === 0 ? h('div', { className: 'stw-hint' }, t('answerNoQuestions')) : null,
@@ -1616,6 +4104,7 @@ window.__ModuleLoader__.load({
                 const selectedList = Array.isArray(state.selected) ? state.selected : [];
                 const options = Array.isArray(q.options) ? q.options : [];
                 const multi = Boolean(q.multiSelect);
+                const inputDisabled = busyHere || questionState !== 'continued' || readOnly;
                 return h('div', { key: qid, className: 'stw-q', role: multi ? 'group' : 'radiogroup', 'aria-label': String(q.question || q.header || t('answerTitle')) },
                   q.header ? h('div', { className: 'stw-chip' }, String(q.header)) : null,
                   h('div', { className: 'stw-q-title' }, String(q.question || '')),
@@ -1630,8 +4119,8 @@ window.__ModuleLoader__.load({
                       className: 'stw-option',
                       role: multi ? 'checkbox' : 'radio',
                       'aria-checked': checked ? 'true' : 'false',
-                      disabled: busyHere,
-                      onClick: () => { toggleOption(callId, qid, { multiSelect: multi }, label); },
+                      disabled: inputDisabled,
+                      onClick: () => { toggleOption(draftKey, qid, { multiSelect: multi }, label); },
                     },
                     h('span', { className: 'stw-option-label' }, (checked ? '✓ ' : '') + label),
                     description ? h('span', { className: 'stw-option-desc' }, description) : null);
@@ -1642,14 +4131,17 @@ window.__ModuleLoader__.load({
                     value: typeof state.custom === 'string' ? state.custom : '',
                     placeholder: t('customPlaceholder'),
                     'aria-label': t('customPlaceholder'),
-                    disabled: busyHere,
-                    onChange: (event) => { setCustomAnswer(callId, qid, event && event.target ? String(event.target.value) : ''); },
+                    disabled: inputDisabled,
+                    onChange: (event) => { setCustomAnswer(draftKey, qid, event && event.target ? String(event.target.value) : ''); },
                   }));
               }),
+              questionState === 'open'
+                ? h('div', { className: 'stw-hint' }, t('answerNotReady'))
+                : (readOnly ? h('div', { className: 'stw-hint' }, t('answerReadOnly')) : null),
               h('div', { className: 'stw-row' },
                 h('button', {
                   type: 'button', className: 'stw-btn stw-btn-primary',
-                  disabled: busyHere || busy || questions.length === 0,
+                  disabled: disabledSubmit,
                   onClick: () => { void submitAnswers(hit); },
                 }, busyHere ? t('answerSubmitting') : t('answerSubmit'))));
           };
@@ -1695,11 +4187,9 @@ window.__ModuleLoader__.load({
               else if (hit.kind === 'action-card') list.push(renderCard(hit, index));
               else list.push(renderHit(hit, index));
             });
-            return h('div', { className: 'stw-section' },
-              h('div', { className: 'stw-section-title' }, t('attention')),
-              list.length === 0
-                ? h('div', { className: 'stw-hint' }, t('noAttention'))
-                : list);
+            // 0.3.5：对话页不再常驻「待你拍板 · 暂无」的空区块；只有真的有待答/行动卡时才出现
+            if (list.length === 0) return null;
+            return h('div', { className: 'stw-section stw-attention-inline' }, list);
           };
 
           // ───────────── 渲染：列表 ─────────────
@@ -1728,7 +4218,7 @@ window.__ModuleLoader__.load({
                 style: node.indent > 0 ? {
                   marginLeft: String(node.indent * 14) + 'px',
                   paddingLeft: '8px',
-                  borderLeft: '2px solid var(--dsw-alias-border-l3)',
+                  borderLeft: '2px solid var(--stw-border)',
                 } : undefined,
                 'data-depth': String(node.indent),
               },
@@ -1773,6 +4263,7 @@ window.__ModuleLoader__.load({
                   onClick: () => selectSession(row.sessionId),
                 },
                 h('div', { className: 'stw-card-top' },
+                  row.sessionId === stewardId ? renderAvatar(stewardAvatar, 'sm') : null,
                   h('span', { className: 'stw-name' }, String(display)),
                   statusBadge(row.status)),
                 h('div', { className: 'stw-code' }, String(row.sessionId)),
@@ -1814,6 +4305,129 @@ window.__ModuleLoader__.load({
                   }, t('dismiss'))))) : null);
           };
 
+          // 0.4.0：飞书机器人区块（配置、连接状态、绑定码、推送、解绑）
+          const renderFeishu = () => {
+            if (!snapshot) return null;
+            const fs = snapshot.feishu && typeof snapshot.feishu === 'object' ? snapshot.feishu : null;
+            if (!fs) return null;
+            const readOnly = Boolean(accessRef.current && accessRef.current.readOnly);
+            const stateLabel = fs.state === 'connected' ? t('feishuConnected')
+              : (fs.state === 'connecting' ? t('feishuConnecting')
+                : (fs.state === 'error' ? t('feishuErrorState')
+                  : (fs.state === 'unconfigured' ? t('feishuUnconfigured') : t('feishuStopped'))));
+            const appIdValue = feishuAppIdDraft === null ? String(fs.appId || '') : String(feishuAppIdDraft);
+            const domainValue = feishuDomainDraft === null ? String(fs.domain || 'feishu') : String(feishuDomainDraft);
+            const bindCode = fs.bindCode && fs.bindCode.code ? String(fs.bindCode.code) : '';
+            // 0.4.2：扫码创建机器人（设备注册）状态全部来自快照，不占新的 hook 槽位
+            const fqr = fs.qr && typeof fs.qr === 'object' ? fs.qr : null;
+            const qrStatus = fqr ? String(fqr.status || '') : '';
+            const qrSvg = fqr && typeof fqr.svg === 'string' && isSafeQrSvg(fqr.svg) ? fqr.svg : '';
+            const qrActive = qrStatus === 'starting' || qrStatus === 'waiting' || qrStatus === 'saving';
+            const qrLink = fqr && typeof fqr.qrUrl === 'string' && qrActive ? fqr.qrUrl : '';
+            const qrLabel = qrStatus === 'starting' ? t('feishuQrStarting')
+              : qrStatus === 'waiting' ? t('feishuQrWaiting')
+                : qrStatus === 'saving' ? t('feishuQrSaving')
+                  : qrStatus === 'success' ? t('feishuQrSuccess')
+                    : qrStatus === 'expired' ? t('feishuQrExpired')
+                      : qrStatus === 'cancelled' ? t('feishuQrCancelled')
+                        : qrStatus === 'failed' ? (t('feishuQrFailed') + String(fqr.error || ''))
+                          : '';
+            return h('div', { className: 'stw-section', 'aria-label': t('feishuTitle') },
+              h('div', { className: 'stw-row' },
+                h('span', { className: 'stw-section-title' }, t('feishuTitle')),
+                h('span', { className: 'stw-space' }),
+                h('span', { className: 'stw-chip' }, stateLabel),
+                fs.sdkAvailable === false ? h('span', { className: 'stw-chip', style: { color: 'var(--dsw-alias-state-error-primary)' } }, t('feishuNoSdk')) : null),
+              h('div', { className: 'stw-hint' }, t('feishuHint')),
+              fs.bot && fs.bot.openId ? h('div', { className: 'stw-hint' }, t('feishuBot') + '：' + String(fs.bot.name || '') + '（' + String(fs.bot.openId) + '）') : null,
+              h('div', { className: 'stw-section', 'aria-label': t('feishuQrTitle') },
+                h('div', { className: 'stw-strong' }, t('feishuQrTitle')),
+                h('div', { className: 'stw-hint' }, t('feishuQrHint')),
+                h('div', { className: 'stw-field' },
+                  h('div', { className: 'stw-strong' }, t('feishuDomain')),
+                  h('select', {
+                    className: 'stw-select', value: domainValue, 'aria-label': t('feishuDomain'),
+                    disabled: busy || readOnly || qrActive,
+                    onChange: (event) => setFeishuDomainDraft(event && event.target ? String(event.target.value) : 'feishu'),
+                  },
+                  h('option', { value: 'feishu' }, t('feishuDomainFeishu')),
+                  h('option', { value: 'lark' }, t('feishuDomainLark')))),
+                qrSvg !== '' && (qrActive || qrStatus === 'expired')
+                  ? h('div', { className: 'stw-qr', role: 'img', 'aria-label': t('feishuQrScanHint'), dangerouslySetInnerHTML: { __html: qrSvg } })
+                  : null,
+                qrLabel !== '' ? h('div', { className: qrStatus === 'success' ? 'stw-notice stw-notice-success' : 'stw-hint', role: 'status' }, qrLabel) : null,
+                qrLink !== '' ? h('div', { className: 'stw-row' }, h('a', {
+                  className: 'stw-link', href: qrLink, target: '_blank', rel: 'noreferrer',
+                }, t('feishuQrLink'))) : null,
+                h('div', { className: 'stw-row' },
+                  qrActive
+                    ? h('button', { type: 'button', className: 'stw-btn stw-btn-danger', disabled: busy || readOnly, onClick: () => { void cancelFeishuQr(); } }, t('feishuQrCancel'))
+                    : h('button', {
+                        type: 'button', className: 'stw-btn stw-btn-primary',
+                        disabled: busy || readOnly,
+                        onClick: () => { void startFeishuQr(); },
+                      }, qrStatus === 'expired' || qrStatus === 'failed' || qrStatus === 'cancelled' ? t('feishuQrRefresh') : t('feishuQrStart')))),
+              h('details', { className: 'stw-details' },
+                h('summary', { className: 'stw-hint' }, t('feishuQrManual')),
+                h('div', { className: 'stw-field' },
+                  h('div', { className: 'stw-strong' }, t('feishuAppId')),
+                  h('input', {
+                    className: 'stw-input', type: 'text', value: appIdValue,
+                    placeholder: t('feishuAppIdPlaceholder'), 'aria-label': t('feishuAppId'),
+                    disabled: busy || readOnly,
+                    onChange: (event) => setFeishuAppIdDraft(event && event.target ? String(event.target.value) : ''),
+                  })),
+                h('div', { className: 'stw-field' },
+                  h('div', { className: 'stw-strong' }, t('feishuAppSecret')),
+                  h('input', {
+                    className: 'stw-input', type: 'password', autoComplete: 'off', value: feishuSecretDraft,
+                    placeholder: fs.hasSecret ? t('feishuSecretSaved') : t('feishuAppSecretPlaceholder'),
+                    'aria-label': t('feishuAppSecret'),
+                    disabled: busy || readOnly,
+                    onChange: (event) => setFeishuSecretDraft(event && event.target ? String(event.target.value) : ''),
+                  }))),
+              fs.lastError ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' }, String(fs.lastError)) : null,
+              feishuError ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' }, String(feishuError)) : null,
+              h('div', { className: 'stw-row' },
+                h('button', {
+                  type: 'button', className: 'stw-btn stw-btn-primary',
+                  disabled: busy || readOnly || appIdValue.trim() === '',
+                  onClick: () => { void saveFeishu(); },
+                }, t('feishuSaveConnect')),
+                h('button', { type: 'button', className: 'stw-btn', disabled: busy || readOnly || !fs.appId, onClick: () => { void reconnectFeishu(); } }, t('feishuReconnect')),
+                h('button', { type: 'button', className: 'stw-btn', disabled: busy || readOnly || !fs.appId, onClick: () => { void disconnectFeishu(); } }, t('feishuDisconnect'))),
+              h('div', { className: 'stw-section' },
+                h('div', { className: 'stw-strong' }, fs.bound ? t('feishuBound') : t('feishuUnbound')),
+                fs.bound ? h('div', { className: 'stw-code' }, String(fs.bound.openId || '')) : null,
+                h('div', { className: 'stw-hint' }, t('feishuBindHint')),
+                bindCode !== ''
+                  ? h('div', { className: 'stw-row' },
+                      h('span', { className: 'stw-code', style: { fontSize: '16px', letterSpacing: '1px' } }, bindCode),
+                      h('span', { className: 'stw-hint' }, '「绑定 ' + bindCode + '」'))
+                  : null,
+                h('div', { className: 'stw-row' },
+                  h('button', {
+                    type: 'button', className: 'stw-btn stw-btn-primary',
+                    disabled: busy || readOnly || !fs.appId || !fs.hasSecret,
+                    onClick: () => { void generateFeishuBindCode(); },
+                  }, t('feishuBindCode')),
+                  fs.bound ? h('button', { type: 'button', className: 'stw-btn stw-btn-danger', disabled: busy || readOnly, onClick: () => { void unbindFeishu(); } }, t('feishuUnbind')) : null)),
+              h('div', { className: 'stw-row' },
+                h('button', {
+                  type: 'button', className: 'stw-btn stw-btn-primary',
+                  disabled: busy || readOnly || !fs.bound || fs.state !== 'connected',
+                  onClick: () => { void pushFeishu(''); },
+                }, t('feishuPush')),
+                fs.bound && fs.state === 'connected' && selected ? h('button', {
+                  type: 'button', className: 'stw-btn',
+                  disabled: busy || readOnly,
+                  onClick: () => { void pushFeishu(selected); },
+                }, t('feishuPushDetail')) : null),
+              h('div', { className: 'stw-hint' }, t('feishuResetHint')),
+              h('div', { className: 'stw-row' },
+                h('button', { type: 'button', className: 'stw-btn stw-btn-danger', disabled: busy || readOnly || !fs.appId, onClick: () => { setPendingAction({ kind: 'feishuReset' }); } }, t('feishuReset'))));
+          };
+
           const renderShares = () => h('div', { className: 'stw-section' },
             h('div', { className: 'stw-strong' }, t('shareList')),
             shares.length === 0 ? h('div', { className: 'stw-hint' }, t('shareNone')) : shares.map((share) => {
@@ -1836,18 +4450,48 @@ window.__ModuleLoader__.load({
             }));
 
           const renderShareResult = () => {
-            if (!shareResult) return null;
-            const caps = shareResult.capabilities;
+            const result = shareResult;
+            const failed = shareError;
+            if (!result && !failed) return null;
+            if (!result && failed) {
+              return h('div', { className: 'stw-block stw-block-error' },
+                h('div', { className: 'stw-strong' }, t('shareDiagTitle')),
+                h('div', { className: 'stw-notice stw-notice-error', role: 'alert' }, String(failed.message || failed.diagnostic || '')),
+                h('pre', { className: 'stw-pre' }, String(failed.diagnostic || '')),
+                h('div', { className: 'stw-row' },
+                  h('button', {
+                    type: 'button', className: 'stw-btn stw-btn-primary', disabled: busy,
+                    onClick: () => {
+                      setShareError(null);
+                      const mode = failed.mode === 'write' ? 'write' : 'view';
+                      const ttl = typeof failed.ttlMinutes === 'number' ? failed.ttlMinutes : 720;
+                      setPendingAction({ kind: 'share', mode, ttlMinutes: ttl });
+                    },
+                  }, t('shareRetry')),
+                  h('button', {
+                    type: 'button', className: 'stw-btn', disabled: shareDiagCopied,
+                    onClick: () => {
+                      const text = String(failed.diagnostic || failed.message || '');
+                      try {
+                        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                          void navigator.clipboard.writeText(text).then(() => { if (aliveRef.current) setShareDiagCopied(true); }).catch(() => {});
+                        }
+                      } catch (_err) { /* 复制失败不阻断 */ }
+                    },
+                  }, shareDiagCopied ? t('shareCopied') : t('shareDiagCopy'))),
+                h('div', { className: 'stw-hint' }, t('shareNoServiceHint')));
+            }
+            const caps = result.capabilities;
             const capsFailed = Boolean(caps && caps.ok === false);
-            const warnings = Array.isArray(shareResult.warnings) ? shareResult.warnings : [];
-            const badLink = !shareResult.link;
+            const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+            const badLink = !result.link;
             return h('div', { className: 'stw-block' + (capsFailed || warnings.length > 0 || badLink ? ' stw-block-warn' : '') },
               h('div', { className: 'stw-strong' }, t('shareCreated')),
               badLink
                 ? h('div', { className: 'stw-notice stw-notice-warn' }, t('shareNoLink'))
-                : h('a', { className: 'stw-link', href: shareResult.link, target: '_blank', rel: 'noreferrer' }, shareResult.link),
-              h('div', { className: 'stw-chip' }, t('shareMode') + '：' + (shareResult.mode === 'write' ? t('shareModeShortWrite') : t('shareModeShortView'))),
-              h('div', { className: 'stw-chip' }, t('shareTtl') + '：' + String(shareResult.ttlMinutes) + ' ' + t('minutesUnit')),
+                : h('a', { className: 'stw-link', href: result.link, target: '_blank', rel: 'noreferrer' }, result.link),
+              h('div', { className: 'stw-chip' }, t('shareMode') + '：' + (result.mode === 'write' ? t('shareModeShortWrite') : t('shareModeShortView'))),
+              h('div', { className: 'stw-chip' }, t('shareTtl') + '：' + String(result.ttlMinutes) + ' ' + t('minutesUnit')),
               capsFailed ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' },
                 t('shareCapFail') + (caps.error ? errorMessage(caps.error) : (caps.plugin || ''))) : null,
               warnings.length > 0 ? h('div', { className: 'stw-notice stw-notice-warn', role: 'alert' },
@@ -1861,8 +4505,69 @@ window.__ModuleLoader__.load({
               h('div', { className: 'stw-hint' }, t('shareLinkNote')));
           };
 
+          const statusLabelOf = (status) => {
+            const meta = STATUS_META[status] || { labelKey: 'status_cold' };
+            return t(meta.labelKey);
+          };
+
+          const connLabel = () => {
+            if (conn === 'live') return t('liveNote');
+            if (conn === 'reconnecting') return t('reconnectNote');
+            return t('pollingNote');
+          };
+
           // ───────────── 渲染：详情 ─────────────
 
+          // 轮次 key 优先用真实轮号（简洁/详细切换后仍稳定）；没有轮号时才退回位置
+          const turnKeyOf = (turn, ti) => 't' + (turn.turn === null || turn.turn === undefined ? 'raw' + ti : String(turn.turn));
+
+          const jumpToTurn = (key) => {
+            activeTurnRef.current = key;
+            setActiveTurn(key);
+            if (typeof document === 'undefined' || !document.querySelectorAll) return;
+            let nodes;
+            try { nodes = document.querySelectorAll('[data-turn-key]'); } catch (_err) { return; }
+            for (const node of nodes) {
+              if (node && node.getAttribute && node.getAttribute('data-turn-key') === key) {
+                try { node.scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (_err) { node.scrollIntoView(); }
+                break;
+              }
+            }
+          };
+
+          const renderTurnRail = () => {
+            if (visibleTurns.length === 0) return null;
+            // 用户发起的轮次标红：用解析后的原始轮次判断（简洁/详细模式都不影响）
+            const userTurnKeys = new Set();
+            for (const turn of visibleTurns) {
+              const hasUser = (Array.isArray(turn.blocks) ? turn.blocks : []).some((block) => block && block.kind === 'user');
+              if (hasUser) userTurnKeys.add(turn.turn === null || turn.turn === undefined ? 'raw' : turn.turn);
+            }
+            // 0.3.10：滚动高亮时 activeTurn 为空或已不在当前可见轮里，就默认高亮第一个可见轮
+            const visibleKeys = visibleTurns.map((turn, ti) => turnKeyOf(turn, ti));
+            let effectiveActive = activeTurn;
+            if (!visibleKeys.includes(effectiveActive) && visibleKeys.length > 0) effectiveActive = visibleKeys[0];
+            return h('div', { className: 'stw-turn-rail', role: 'navigation', 'aria-label': t('turnRail') },
+              visibleTurns.map((turn, ti) => {
+                const key = turnKeyOf(turn, ti);
+                const tid = turn.turn === null || turn.turn === undefined ? 'raw' : turn.turn;
+                const isUser = userTurnKeys.has(tid);
+                const active = effectiveActive === key;
+                return h('button', {
+                  key: 'dot-' + key,
+                  type: 'button',
+                  className: 'stw-turn-dot' + (isUser ? ' stw-turn-dot-user' : '') + (active ? ' stw-turn-dot-active' : ''),
+                  'aria-label': t('turnJump') + (isUser ? ' · ' + t('turnUserMark') : ''),
+                  'aria-pressed': active ? 'true' : 'false',
+                  title: t('turnJump'),
+                  onClick: () => jumpToTurn(key),
+                }, h('span', { className: 'stw-turn-dot-inner', 'aria-hidden': true }, String(ti + 1)));
+              }),
+            );
+          };
+
+          // 0.3.5：子会话往来挂在「触发它的管家气泡」上，而不是单独成块。
+          // 同一个轮次里的最后一条助手气泡承接该轮的往来卡片；旧数据（sent 没有 turn）挂到可见的最新一轮。
           const renderTurn = (turn, ti) => {
             const roleLabel = (kind) => {
               if (kind === 'user') return t('roleUser');
@@ -1870,17 +4575,66 @@ window.__ModuleLoader__.load({
               if (kind === 'tool') return t('roleTool');
               return '';
             };
-            return h('div', { key: 'turn-' + ti + '-' + (turn.turn === null ? 'raw' : turn.turn), className: 'stw-turn' },
-              turn.turn === null ? h('div', { className: 'stw-turn-head' }, t('plainText')) : h('div', { className: 'stw-turn-head' }, fmt(t('turnTitle'), { n: turn.turn })),
+            const base = turnKeyOf(turn, ti);
+            const blockKey = (bi) => base + '-b' + bi;
+            const lastAssistantIndex = turn.blocks.reduce((last, block, bi) => (block && block.kind === 'assistant' ? bi : last), -1);
+            // 0.3.4：不再显示「第 N 轮 / 纯文本」标题；轮次只体现在侧边小方块上。
+            return h('div', { key: 'turn-' + base, className: 'stw-turn', 'data-turn-key': base },
               turn.blocks.map((block, bi) => {
                 if (block.kind === 'user' || block.kind === 'assistant') {
-                  return h('div', { key: 'b-' + bi, className: 'stw-msg stw-msg-' + block.kind },
-                    h('div', { className: 'stw-msg-who' }, (block.kind === 'user' ? '👤 ' : '🐳 ') + roleLabel(block.kind)),
-                    h('div', { className: 'stw-msg-body' }, block.text));
+                  // 0.3.8：对话气泡不再折叠，始终渲染完整文本（全文留在 DOM 里，不截断、不丢字）
+                  const key = blockKey(bi);
+                  const isUser = block.kind === 'user';
+                  // 只有正在看总管家自己的对话时才挂总管家头像；看子会话时不冒用管家头像
+                  const showAvatar = !isUser && Boolean(stewardId && selected === stewardId);
+                  // 聊天软件口径：用户消息在右、管家消息在左；双方不显示昵称；管家气泡旁带头像；
+                  // 管家消息做 Markdown 安全渲染，用户消息保持纯文本。
+                  const bubbleBody = isUser
+                    ? h('div', { className: 'stw-msg-body' }, block.text)
+                    : h('div', { className: 'stw-msg-body stw-md' }, ...renderMarkdown(block.text, 'md-' + key));
+                  const attached = !isUser && bi === lastAssistantIndex
+                    ? interactionsForTurn(turn.turn, true, true)
+                    : [];
+                  return h('div', { key: 'b-' + bi, className: 'stw-msg-row stw-msg-row-' + block.kind },
+                    showAvatar ? h('span', { className: 'stw-msg-avatar' }, renderAvatar(stewardAvatar, 'sm')) : null,
+                    h('div', { className: 'stw-msg stw-msg-' + block.kind + (attached.length > 0 ? ' stw-msg-has-interactions' : '') },
+                      bubbleBody,
+                    attached.length > 0
+                      ? h('div', { className: 'stw-interactions', role: 'group', 'aria-label': t('interactionsTitle') },
+                          h('div', { className: 'stw-interactions-cap' }, t('interactionsTitle')),
+                          attached.map((item, index) => renderInteractionCard(item, index, base)))
+                      : null));
+                }
+                if (block.kind === 'system-injection') {
+                  // FR-4：系统注入独立成块、默认折叠；用独立标签样式，不与用户正文混在一起
+                  const key = 'sys-' + blockKey(bi);
+                  const full = expandedBlocks[key] === true;
+                  const label = fmt(t('sysInjectLines'), { n: String(block.lineCount || 1) });
+                  return h('div', { key: 'b-' + bi, className: 'stw-msg stw-msg-sys', 'data-kind': 'system-injection' },
+                    h('button', {
+                      type: 'button', className: 'stw-msg-sys-head', 'aria-expanded': full ? 'true' : 'false',
+                      onClick: () => setExpandedBlocks((prev) => ({ ...prev, [key]: !full })),
+                    }, (full ? '▾ ' : '▸ ') + (block.lineCount > 1 ? label : t('sysInject'))),
+                    full ? h('pre', { className: 'stw-pre', style: { background: 'transparent', padding: '0 8px 6px' } }, block.text) : null);
+                }
+                if (block.kind === 'auto-notify') {
+                  // 0.3.6：自动通知是插件发给总管家的内部提示，不是用户发言，也不是管家回复。
+                  // 不靠左也不靠右：一条居中的折叠提示条，默认只显示「N 个子会话完成了任务」，点开看全文。
+                  const key = 'notify-' + blockKey(bi);
+                  const full = expandedBlocks[key] === true;
+                  const count = parseAutoNotifyCount(block.text);
+                  const title = fmt(t('autoNotifyTitlePlural'), { n: String(count) });
+                  return h('div', { key: 'b-' + bi, className: 'stw-notify', 'data-kind': 'auto-notify' },
+                    h('button', {
+                      type: 'button', className: 'stw-notify-head', 'aria-expanded': full ? 'true' : 'false',
+                      'aria-label': full ? t('autoNotifyCollapse') : t('autoNotifyExpand'),
+                      onClick: () => setExpandedBlocks((prev) => ({ ...prev, [key]: !full })),
+                    }, (full ? '▾ ' : '▸ ') + title),
+                    full ? h('pre', { className: 'stw-notify-body' }, block.text) : null);
                 }
                 if (block.kind === 'tool') {
                   return h('div', { key: 'b-' + bi, className: 'stw-msg stw-msg-tool' },
-                    h('div', { className: 'stw-msg-who' }, '🔧 ' + roleLabel('tool')),
+                    h('div', { className: 'stw-msg-who' }, roleLabel('tool')),
                     h('div', { className: 'stw-pre', style: { background: 'transparent', padding: '0' } }, block.text));
                 }
                 if (block.kind === 'result') {
@@ -1890,6 +4644,248 @@ window.__ModuleLoader__.load({
                 if (block.kind === 'note') return h('div', { key: 'b-' + bi, className: 'stw-msg-note' }, block.text);
                 return h('div', { key: 'b-' + bi, className: 'stw-msg-text' }, block.text);
               }));
+          };
+
+          // 乐观发送的气泡（FR-6）：发送后立刻出现；pending「发送中…」；failed 标红 + 重试/关闭
+          const renderOptimistic = () => {
+            const list = selected && Array.isArray(optimistic[selected]) ? optimistic[selected] : [];
+            if (list.length === 0) return null;
+            const sessionId = selected;
+            return h('div', { className: 'stw-section stw-optimistic' },
+              list.map((item) => h('div', {
+                key: item.id,
+                className: 'stw-msg-row stw-msg-row-user',
+                role: 'log', 'aria-label': t('roleUser'),
+              },
+                h('div', { className: 'stw-msg stw-msg-user stw-msg-pending' + (item.status === 'failed' ? ' stw-msg-failed' : '') },
+                  h('div', { className: 'stw-msg-body' }, String(item.text || '')),
+                  h('div', { className: 'stw-msg-note' }, item.status === 'pending' ? t('msgPending') : item.status === 'sent' ? t('askSent') : t('msgFailed')),
+                  item.status === 'failed'
+                    ? h('div', { className: 'stw-row' },
+                      h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { void retryOptimistic(sessionId, item); } }, t('retrySend')),
+                      h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => dismissOptimistic(sessionId, item.id) }, t('close')))
+                    : null)),
+              ));
+          };
+
+          // 0.3.5：总管家对子会话的往来卡片不再单独成块，而是追加到触发它的那条管家气泡里。
+          // 每个目标会话一张卡片，默认收起，点标题展开看「发过去的内容」和「子会话返回的内容」。
+          const renderInteractionCard = (item, index, turnTag) => {
+            if (!item || typeof item !== 'object' || !item.sessionId) return null;
+            const targetId = String(item.sessionId);
+            const sent = Array.isArray(item.sent) ? item.sent : [];
+            const reply = item.reply && typeof item.reply.text === 'string' && item.reply.text.trim() !== '' ? item.reply : null;
+            const cardKey = 'int-' + turnTag + '-' + targetId;
+            const open = expandedBlocks[cardKey] === true;
+            const actionLabel = (action) => {
+              const key = 'interactionAction_' + String(action || '');
+              const label = t(key);
+              return label === key ? String(action || '') : label;
+            };
+            return h('div', { key: 'interaction-' + turnTag + '-' + targetId + '-' + index, className: 'stw-interaction' },
+              h('button', {
+                type: 'button', className: 'stw-interaction-head', 'aria-expanded': open ? 'true' : 'false',
+                'aria-label': (open ? '▾ ' : '▸ ') + String(item.display || targetId),
+                onClick: () => setExpandedBlocks((prev) => ({ ...prev, [cardKey]: !open })),
+              },
+              h('span', { className: 'stw-interaction-name' }, (open ? '▾ ' : '▸ ') + String(item.display || targetId)),
+              h('span', { className: 'stw-chip' }, fmt(t('interactionCount'), { n: sent.length })),
+              h('span', { className: 'stw-chip' }, reply ? t('interactionReplyHas') : t('interactionReplyNone'))),
+              open
+                ? h('div', { className: 'stw-interaction-body' },
+                    h('div', { className: 'stw-interaction-label' }, t('interactionSent')),
+                    sent.map((entry, si) => h('div', { key: 'sent-' + si, className: 'stw-msg stw-msg-user' },
+                      h('div', { className: 'stw-interaction-label' },
+                        actionLabel(entry.action) + (entry.failed ? ' · ' + t('interactionFailed') : '')
+                        + (typeof entry.at === 'number' ? ' · ' + formatTime(entry.at) : '')),
+                      h('div', { className: 'stw-msg-body' }, String(entry.text || '')),
+                      entry.error ? h('div', { className: 'stw-msg-note', style: { color: 'var(--dsw-alias-state-error-primary)' } }, String(entry.error)) : null)),
+                    h('div', { className: 'stw-interaction-label' }, t('interactionReply')),
+                    h('div', { className: 'stw-msg stw-msg-assistant' },
+                      reply
+                        ? h('div', { className: 'stw-msg-body' }, reply.text)
+                        : h('div', { className: 'stw-msg-note' }, t('interactionNoReply')),
+                      reply && typeof reply.at === 'number'
+                        ? h('div', { className: 'stw-msg-note' }, formatTime(reply.at))
+                        : null),
+                    canOpenSession
+                      ? h('div', { className: 'stw-row' },
+                          h('button', {
+                            type: 'button', className: 'stw-btn',
+                            onClick: () => { if (!openSession(targetId)) setNotice({ tone: 'warn', text: t('openUnavailable') }); },
+                          }, t('interactionOpen')))
+                      : null)
+                : null);
+          };
+
+          // 0.3.5：往来归属到触发的轮次；旧数据没有 turn 字段时挂到最新一轮。
+          const interactionsForTurn = (turnNo, isAssistant, isLastAssistant) => {
+            if (!isAssistant || !isLastAssistant) return [];
+            const list = detail && detail.sessionId === selected && Array.isArray(detail.interactions) ? detail.interactions : [];
+            if (list.length === 0) return [];
+            const hasTurnInfo = list.some((group) => group && Array.isArray(group.sent) && group.sent.some((entry) => entry && typeof entry.turn === 'number'));
+            if (hasTurnInfo) {
+              if (typeof turnNo !== 'number') return [];
+              return list.filter((group) => group && Array.isArray(group.sent) && group.sent.some((entry) => entry && entry.turn === turnNo));
+            }
+            const lastVisible = visibleTurns.length > 0 ? visibleTurns[visibleTurns.length - 1].turn : null;
+            if (typeof lastVisible === 'number' && turnNo !== lastVisible) return [];
+            return list;
+          };
+
+          // 0.3.5：会话的元信息 / 操作 / 头像 / 提纲 / 模型全部迁到「设置」标签页；
+          // 对话页只保留聊天、待答提示和发送框。
+          const renderSessionSettings = () => {
+            // 0.3.13：自动生成提纲与汇总的开关（全局设置；没选中会话时也能改）
+            const autoDigestBlock = h('div', { className: 'stw-settings-section' },
+              h('div', { className: 'stw-section-title' }, t('autoDigestTitle')),
+              h('div', { className: 'stw-row' },
+                h('span', { className: 'stw-chip' }, autoDigestEnabled ? t('autoDigestOn') : t('autoDigestOff')),
+                h('button', {
+                  type: 'button',
+                  className: 'stw-btn' + (autoDigestEnabled ? ' stw-btn-danger' : ' stw-btn-primary'),
+                  disabled: busy || Boolean(accessRef.current && accessRef.current.readOnly),
+                  onClick: () => { void saveAutoDigest(!autoDigestEnabled); },
+                }, autoDigestEnabled ? t('autoDigestDisable') : t('autoDigestEnable'))),
+              h('div', { className: 'stw-hint' }, t('autoDigestHint')));
+            if (!selectedRow) {
+              return h('div', { className: 'stw-settings-page' },
+                h('div', { className: 'stw-settings' },
+                  h('div', { className: 'stw-tab-empty' },
+                    h('div', { className: 'stw-note' }, t('settingsHint')),
+                    h('div', { className: 'stw-row' },
+                      h('button', { type: 'button', className: 'stw-btn stw-btn-primary', onClick: () => setTab('list') }, t('tabList')))),
+                  autoDigestBlock));
+            }
+            const row = selectedRow;
+            const display = row ? (row.display || row.alias || row.title || row.sessionId) : String(selected || '');
+            const isSteward = Boolean(stewardId && selected === stewardId);
+            // 0.3.14：子代理会话（origin === 'subagent'）改模型只改它自己，不改全局默认
+            const rowIsSubagent = Boolean(row && row.origin === 'subagent');
+            const canOpen = canOpenSession && row && row.sessionId;
+            const detailIsForSelected = Boolean(detail && detail.sessionId === selected);
+            const outline = detailIsForSelected && detail.outline ? detail.outline : null;
+            const outlineMeta = outline
+              ? 'v' + (outline.revision !== undefined ? outline.revision : '?') + ' · ' + formatIsoTime(outline.generatedAt) + (outline.generatedBy ? ' · ' + String(outline.generatedBy) : '')
+              : t('outlineEmpty');
+            const readOnly = Boolean(accessRef.current && accessRef.current.readOnly);
+            const actions = h('div', { className: 'stw-row' },
+              h('button', {
+                type: 'button', className: 'stw-btn',
+                disabled: busy || !canOpen,
+                title: canOpen ? undefined : t('openUnavailable'),
+                onClick: () => { if (!canOpen) { setNotice({ tone: 'warn', text: t('openUnavailable') }); return; } if (!openSession(selected)) setNotice({ tone: 'warn', text: t('openUnavailable') }); },
+              }, t('open')),
+              selectedIsTop ? h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { void togglePin(row); } }, row.pinned ? t('unpin') : t('pin')) : null,
+              selectedIsTop && !renaming ? h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { setRenameDraft(row.alias || ''); setRenaming(true); } }, t('rename')) : null,
+              selectedIsTop ? h('button', { type: 'button', className: 'stw-btn stw-btn-danger', disabled: busy, onClick: () => setPendingAction({ kind: 'unwatch', sessionId: row.sessionId, display: String(display) }) }, t('unwatch')) : null,
+              h('button', {
+                type: 'button', className: 'stw-btn' + (isSteward ? '' : ' stw-btn-primary'), disabled: busy,
+                onClick: () => setPendingAction({ kind: 'adopt', sessionId: row.sessionId, clear: isSteward, display: String(display) }),
+              }, isSteward ? t('adoptCancel') : t('adopt')),
+              selectedIsTop && !canOpen ? h('div', { className: 'stw-hint' }, t('openUnavailable')) : null,
+              !selectedIsTop ? h('div', { className: 'stw-hint' }, t('childNoWatchOps')) : null,
+              renaming ? h('div', { className: 'stw-section' },
+                h('input', {
+                  className: 'stw-input', type: 'text', value: renameDraft, placeholder: t('aliasPlaceholder'), 'aria-label': t('aliasPlaceholder'),
+                  onChange: (event) => setRenameDraft(event && event.target ? String(event.target.value) : ''),
+                  onKeyDown: (event) => { if (event && event.key === 'Enter') { void saveRename(row); } },
+                }),
+                h('div', { className: 'stw-row' },
+                  h('button', { type: 'button', className: 'stw-btn stw-btn-primary', disabled: busy, onClick: () => { void saveRename(row); } }, t('renameSave')),
+                  h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { setRenaming(false); setRenameDraft(''); } }, t('cancel')))) : null);
+            const metaBlock = h('div', { className: 'stw-settings-section' },
+              h('div', { className: 'stw-section-title' }, t('settingsTitle') + ' · ' + String(display)),
+              h('div', { className: 'stw-row' },
+                modelLabelOf(row) ? h('span', { className: 'stw-chip' }, t('model') + '：' + modelLabelOf(row)) : null,
+                row.cwd ? h('span', { className: 'stw-code' }, String(row.cwd)) : null,
+                row.updatedAt !== null && row.updatedAt !== undefined ? h('span', { className: 'stw-chip' }, t('colTime') + '：' + formatTime(row.updatedAt)) : null),
+              h('div', { className: 'stw-code' }, String(row.sessionId)),
+              actions);
+            const avatarBlock = isSteward
+              ? h('div', { className: 'stw-settings-section' },
+                  h('div', { className: 'stw-section-title' }, t('avatarTitle')),
+                  h('div', { className: 'stw-row' },
+                    renderAvatar(stewardAvatar, 'md'),
+                    h('div', { className: 'stw-hint', style: { flex: '1 1 160px' } }, t('avatarHint'))),
+                  access.readOnly ? null : h('div', { className: 'stw-section' },
+                    h('div', { className: 'stw-row' },
+                      h('label', { className: 'stw-btn' + (busy || avatarBusy ? ' stw-disabled' : '') },
+                        t('avatarPick'),
+                        h('input', {
+                          type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif',
+                          className: 'stw-visually-hidden', disabled: busy || avatarBusy,
+                          'aria-label': t('avatarPick'),
+                          onChange: (event) => {
+                            const input = event && event.target;
+                            const file = input && input.files && input.files[0];
+                            void pickAvatarFile(file, input);
+                          },
+                        })),
+                      h('input', {
+                        className: 'stw-input', type: 'text', style: { flex: '1 1 160px', width: 'auto' },
+                        value: avatarDraft, placeholder: t('avatarPlaceholder'), 'aria-label': t('avatarTitle'),
+                        disabled: busy || avatarBusy,
+                        onChange: (event) => { setAvatarError(null); setAvatarDraft(event && event.target ? String(event.target.value) : ''); },
+                      })),
+                    h('div', { className: 'stw-row' },
+                      h('button', {
+                        type: 'button', className: 'stw-btn stw-btn-primary',
+                        disabled: busy || avatarBusy || avatarDraft.trim() === '',
+                        onClick: () => { void saveAvatar(avatarDraft); },
+                      }, avatarBusy ? t('refreshing') : t('avatarSave')),
+                      stewardAvatar !== '' ? h('button', {
+                        type: 'button', className: 'stw-btn stw-btn-danger', disabled: busy || avatarBusy,
+                        onClick: () => { void saveAvatar(''); },
+                      }, t('avatarClear')) : null),
+                    avatarError !== null ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' }, String(avatarError)) : null,
+                    h('div', { className: 'stw-hint' }, t('avatarHint')))) : null;
+            const outlineBlock = h('div', { className: 'stw-settings-section' },
+              h('div', { className: 'stw-section-title' }, t('outlineTitle')),
+              h('div', { className: 'stw-chip' }, outlineMeta),
+              outlineDirty ? h('div', { className: 'stw-chip', style: { color: 'var(--dsw-alias-state-warn-primary)' } }, '● ' + t('outlineDirty')) : null,
+              h('textarea', {
+                className: 'stw-textarea', rows: 6, value: outlineDraftText, placeholder: t('outlineEmpty'), 'aria-label': t('outlineTitle'),
+                style: { minHeight: '110px' },
+                onChange: (event) => editOutline(event && event.target ? String(event.target.value) : ''),
+              }),
+              h('div', { className: 'stw-row' },
+                h('button', { type: 'button', className: 'stw-btn', disabled: busy || outlineDrafting || outlineSaving, onClick: () => { void draftOutline(); } }, outlineDrafting ? t('outlineDrafting') : t('outlineDraft')),
+                h('button', {
+                  type: 'button', className: 'stw-btn stw-btn-primary',
+                  disabled: busy || outlineSaving || outlineDrafting || outlineDraftText.trim() === '',
+                  onClick: () => { void saveOutline(); },
+                }, outlineSaving ? t('outlineSaving') : t('outlineSave'))));
+            const modelBlock = h('div', { className: 'stw-settings-section' },
+              h('div', { className: 'stw-section-title' }, t('model')),
+              catalogError !== null ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' }, t('modelCatalogFail') + String(catalogError)) : null,
+              catalog === null && catalogError === null ? h('div', { className: 'stw-hint' }, t('loading')) : null,
+              catalog !== null && modelOptions.length === 0 ? h('div', { className: 'stw-hint' }, t('modelCatalogEmpty')) : null,
+              modelOptions.length > 0 ? h('div', { className: 'stw-field' },
+                h('select', {
+                  className: 'stw-select', value: targetModel, 'aria-label': t('modelPick'),
+                  disabled: busy || modelOptions.length === 0 || readOnly,
+                  onChange: (event) => setTargetModel(event && event.target ? String(event.target.value) : ''),
+                },
+                h('option', { value: '' }, t('modelPick')),
+                modelOptions.map((option) => h('option', { key: option.value, value: option.value }, option.label)))) : null,
+              h('div', { className: 'stw-row' },
+                h('button', {
+                  type: 'button', className: 'stw-btn stw-btn-primary', disabled: busy || targetModel === '' || readOnly,
+                  onClick: () => {
+                    const hit = modelOptions.find((option) => option.value === targetModel);
+                    if (!hit) return;
+                    setPendingAction({ kind: 'model', sessionId: selected, provider: hit.provider, model: hit.model, display: String(display), subagent: rowIsSubagent });
+                  },
+                }, t('modelSet'))),
+              h('div', { className: 'stw-hint' }, rowIsSubagent ? t('modelSubagentWarn') : t('modelGlobalWarn')));
+            return h('div', { className: 'stw-settings-page' },
+              h('div', { className: 'stw-settings' },
+                metaBlock,
+                avatarBlock,
+                autoDigestBlock,
+                outlineBlock,
+                modelBlock));
           };
 
           const renderDetail = () => {
@@ -1906,133 +4902,92 @@ window.__ModuleLoader__.load({
             const isSteward = Boolean(stewardId && selected === stewardId);
             const canOpen = canOpenSession && row && row.sessionId;
             const detailIsForSelected = Boolean(detail && detail.sessionId === selected);
-            const outline = detailIsForSelected && detail.outline ? detail.outline : null;
-            const outlineMeta = outline
-              ? 'v' + (outline.revision !== undefined ? outline.revision : '?') + ' · ' + formatIsoTime(outline.generatedAt) + (outline.generatedBy ? ' · ' + String(outline.generatedBy) : '')
-              : t('outlineEmpty');
-            return h('div', { className: 'stw-section' },
+            const readOnly = Boolean(accessRef.current && accessRef.current.readOnly);
+            const transcriptBlock = h('div', { className: 'stw-chat-block' },
               h('div', { className: 'stw-row' },
-                h('button', { type: 'button', className: 'stw-btn stw-back', onClick: backToList }, t('back')),
-                h('button', { type: 'button', className: 'stw-btn', disabled: busy || refreshing, onClick: () => { void refresh(); } }, t('refresh')),
-                h('span', { className: 'stw-space' })),
-              row ? h('div', { className: 'stw-block' },
-                h('div', { className: 'stw-row' },
-                  h('span', { className: 'stw-section-title', style: { flex: '1 1 180px' } }, String(display)),
-                  row.status ? statusBadge(row.status) : null,
-                  isSteward ? h('span', { className: 'stw-badge', style: { color: 'var(--dsw-alias-brand-primary)' } }, t('stewardBadge')) : null),
-                h('div', { className: 'stw-code' }, String(row.sessionId)),
-                modelLabelOf(row) ? h('div', { className: 'stw-chip' }, t('model') + '：' + modelLabelOf(row)) : null,
-                row.cwd ? h('div', { className: 'stw-code' }, String(row.cwd)) : null,
-                row.updatedAt !== null && row.updatedAt !== undefined ? h('div', { className: 'stw-chip' }, t('colTime') + '：' + formatTime(row.updatedAt)) : null,
-                h('div', { className: 'stw-row' },
-                  h('button', {
-                    type: 'button', className: 'stw-btn',
-                    disabled: busy || !canOpen,
-                    title: canOpen ? undefined : t('openUnavailable'),
-                    onClick: () => { if (!canOpen) { setNotice({ tone: 'warn', text: t('openUnavailable') }); return; } if (!openSession(selected)) setNotice({ tone: 'warn', text: t('openUnavailable') }); },
-                  }, t('open')),
-                  selectedIsTop ? h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { void togglePin(row); } }, row.pinned ? t('unpin') : t('pin')) : null,
-                  selectedIsTop && !renaming ? h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { setRenameDraft(row.alias || ''); setRenaming(true); } }, t('rename')) : null,
-                  selectedIsTop ? h('button', { type: 'button', className: 'stw-btn stw-btn-danger', disabled: busy, onClick: () => setPendingAction({ kind: 'unwatch', sessionId: row.sessionId, display: String(display) }) }, t('unwatch')) : null,
-                  h('button', {
-                    type: 'button', className: 'stw-btn' + (isSteward ? '' : ' stw-btn-primary'), disabled: busy,
-                    onClick: () => setPendingAction({ kind: 'adopt', sessionId: row.sessionId, clear: isSteward, display: String(display) }),
-                  }, isSteward ? t('adoptCancel') : t('adopt'))),
-                selectedIsTop && !canOpen ? h('div', { className: 'stw-hint' }, t('openUnavailable')) : null,
-                !selectedIsTop ? h('div', { className: 'stw-hint' }, t('childNoWatchOps')) : null,
-                renaming ? h('div', { className: 'stw-section' },
-                  h('input', {
-                    className: 'stw-input', type: 'text', value: renameDraft, placeholder: t('aliasPlaceholder'), 'aria-label': t('aliasPlaceholder'),
-                    onChange: (event) => setRenameDraft(event && event.target ? String(event.target.value) : ''),
-                    onKeyDown: (event) => { if (event && event.key === 'Enter') { void saveRename(row); } },
-                  }),
-                  h('div', { className: 'stw-row' },
-                    h('button', { type: 'button', className: 'stw-btn stw-btn-primary', disabled: busy, onClick: () => { void saveRename(row); } }, t('renameSave')),
-                    h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { setRenaming(false); setRenameDraft(''); } }, t('cancel')))) : null) : null,
-              detailError !== null ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' },
-                h('div', null, t('detailLoadFail') + String(detailError)),
-                h('div', { className: 'stw-row', style: { marginTop: '6px' } },
-                  h('button', { type: 'button', className: 'stw-btn', onClick: retryDetail }, t('retry')))) : null,
-              detailLoading && !detailIsForSelected ? h('div', { className: 'stw-note', role: 'status' }, t('loadingDetail')) : null,
-              detailIsForSelected ? h('div', { className: 'stw-block' },
-                h('div', { className: 'stw-row' },
-                  h('span', { className: 'stw-section-title', style: { flex: '1 1 160px' } }, t('detail')),
-                  detailLoading ? h('span', { className: 'stw-chip', role: 'status' }, t('refreshing')) : null),
-                h('div', { className: 'stw-chip' },
-                  totalTurns !== null
-                    ? t('turnsShown').replace('{shown}', String(shownTurns)).replace('{total}', String(totalTurns))
-                    : t('turnsShownUnknown').replace('{shown}', String(shownTurns))),
-                detail.truncated ? h('div', { className: 'stw-notice stw-notice-warn' }, t('truncated')) : null,
-                h('label', { className: 'stw-check' },
-                  h('input', { type: 'checkbox', checked: showTools, onChange: toggleTools }),
-                  h('span', null, t('showTools'))),
-                parsedTurns.length === 0
-                  ? h('div', { className: 'stw-hint' }, t('noTurns'))
-                  : parsedTurns.map(renderTurn),
-                hasMoreTurns ? h('div', { className: 'stw-row' },
-                  h('button', { type: 'button', className: 'stw-btn', disabled: detailLoading, onClick: loadMoreTurns }, t('loadMore')),
-                  detailTurns >= MAX_TURNS || detailTurns + TURN_STEP > MAX_TURNS ? h('span', { className: 'stw-chip' }, t('turnsMax')) : null) : null,
-                detailTurns >= MAX_TURNS ? h('div', { className: 'stw-chip' }, t('turnsMax')) : null) : (detailLoading ? null : null),
-              h('div', { className: 'stw-section' }, renderAttention()),
-              h('div', { className: 'stw-block' },
-                h('div', { className: 'stw-section-title' }, t('outlineTitle')),
-                h('div', { className: 'stw-chip' }, outlineMeta),
-                outlineDirty ? h('div', { className: 'stw-chip', style: { color: 'var(--dsw-alias-state-warn-primary)' } }, '● ' + t('outlineDirty')) : null,
-                h('textarea', {
-                  className: 'stw-textarea', rows: 8, value: outlineDraftText, placeholder: t('outlineEmpty'), 'aria-label': t('outlineTitle'),
-                  style: { minHeight: '140px' },
-                  onChange: (event) => editOutline(event && event.target ? String(event.target.value) : ''),
-                }),
-                h('div', { className: 'stw-row' },
-                  h('button', { type: 'button', className: 'stw-btn', disabled: busy || outlineDrafting || outlineSaving, onClick: () => { void draftOutline(); } }, outlineDrafting ? t('outlineDrafting') : t('outlineDraft')),
-                  h('button', {
-                    type: 'button', className: 'stw-btn stw-btn-primary',
-                    disabled: busy || outlineSaving || outlineDrafting || outlineDraftText.trim() === '',
-                    onClick: () => { void saveOutline(); },
-                  }, outlineSaving ? t('outlineSaving') : t('outlineSave')))),
-              h('div', { className: 'stw-block' },
-                h('div', { className: 'stw-section-title' }, t('askTitle')),
-                h('textarea', {
-                  className: 'stw-textarea', rows: 3, value: askText, placeholder: t('askPlaceholder'), 'aria-label': t('askTitle'),
-                  onChange: (event) => setAskText(event && event.target ? String(event.target.value) : ''),
-                }),
-                h('div', { className: 'stw-field' },
-                  h('select', {
-                    className: 'stw-select', value: askMode, 'aria-label': t('askTitle'),
-                    onChange: (event) => setAskMode(event && event.target && event.target.value === 'steer' ? 'steer' : 'queue'),
-                  },
-                  h('option', { value: 'queue' }, t('askQueue')),
-                  h('option', { value: 'steer' }, t('askSteer'))),
-                  h('div', { className: 'stw-hint' }, askMode === 'steer' ? t('askSteerHint') : t('askQueueHint'))),
-                h('div', { className: 'stw-row' },
-                  h('button', {
-                    type: 'button', className: 'stw-btn stw-btn-primary',
-                    disabled: busy || askText.trim() === '',
-                    onClick: () => { void sendAsk(); },
-                  }, busy ? t('askSending') : t('askSend')))),
-              h('div', { className: 'stw-block' },
-                h('div', { className: 'stw-section-title' }, t('model')),
-                catalogError !== null ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' }, t('modelCatalogFail') + String(catalogError)) : null,
-                catalog === null && catalogError === null ? h('div', { className: 'stw-hint' }, t('loading')) : null,
-                catalog !== null && modelOptions.length === 0 ? h('div', { className: 'stw-hint' }, t('modelCatalogEmpty')) : null,
-                modelOptions.length > 0 ? h('div', { className: 'stw-field' },
-                  h('select', {
-                    className: 'stw-select', value: targetModel, 'aria-label': t('modelPick'),
-                    disabled: busy || modelOptions.length === 0,
-                    onChange: (event) => setTargetModel(event && event.target ? String(event.target.value) : ''),
-                  },
-                  h('option', { value: '' }, t('modelPick')),
-                  modelOptions.map((option) => h('option', { key: option.value, value: option.value }, option.label)))) : null,
-                h('div', { className: 'stw-row' },
-                  h('button', {
-                    type: 'button', className: 'stw-btn stw-btn-primary', disabled: busy || targetModel === '',
-                    onClick: () => {
-                      const hit = modelOptions.find((option) => option.value === targetModel);
-                      if (!hit) return;
-                      setPendingAction({ kind: 'model', sessionId: selected, provider: hit.provider, model: hit.model, display: String(display) });
-                    },
-                  }, t('modelSet'))),
-                h('div', { className: 'stw-hint' }, t('modelGlobalWarn'))));
+                h('span', { className: 'stw-section-title', style: { flex: '1 1 160px' } }, t('detail')),
+                detailLoading ? h('span', { className: 'stw-chip', role: 'status' }, t('refreshing')) : null),
+              detailIsForSelected && detail.truncated ? h('div', { className: 'stw-notice stw-notice-warn' }, t('truncated')) : null,
+              // 0.3.3：简洁 / 详细两档，默认简洁
+              h('div', { className: 'stw-mode-toggle', role: 'group', 'aria-label': t('detailMode') },
+                h('button', {
+                  type: 'button', className: 'stw-mode-btn' + (showTools ? '' : ' stw-mode-btn-active'),
+                  'aria-pressed': showTools ? 'false' : 'true', onClick: () => setDetailMode(false),
+                }, t('detailSimple')),
+                h('button', {
+                  type: 'button', className: 'stw-mode-btn' + (showTools ? ' stw-mode-btn-active' : ''),
+                  'aria-pressed': showTools ? 'true' : 'false', onClick: () => setDetailMode(true),
+                }, t('detailFull'))),
+              h('div', { className: 'stw-hint' }, t('detailModeHint')),
+              // 0.3.10：更早的上下文在对话顶部加载（拉到最上面才看得到按钮）
+              hasMoreTurns ? h('div', { className: 'stw-row stw-chat-older' },
+                h('button', { type: 'button', className: 'stw-btn', disabled: detailLoading, onClick: loadMoreTurns }, t('loadMore')),
+                totalTurns !== null ? h('span', { className: 'stw-chip' }, fmt(t('turnsShown'), { shown: shownTurns, total: totalTurns })) : null) : null,
+              visibleTurns.length === 0
+                ? h('div', { className: 'stw-section' },
+                    h('div', { className: 'stw-hint' }, t('noTurns')),
+                    renderOptimistic())
+                : h('div', { className: 'stw-chat-area' },
+                    renderTurnRail(),
+                    h('div', { className: 'stw-chat-list' }, visibleTurns.map(renderTurn)),
+                    renderOptimistic()));
+
+            const composer = h('div', { className: 'stw-composer' },
+              h('div', { className: 'stw-row' },
+                h('span', { className: 'stw-hint', style: { flex: '1 1 auto' } }, t('askTitle')),
+                h('span', { className: 'stw-hint' }, t('askEnterHint'))),
+              h('textarea', {
+                className: 'stw-textarea stw-composer-input', rows: 2, value: askText, placeholder: t('askPlaceholder'), 'aria-label': t('askTitle'),
+                disabled: readOnly || busy,
+                onChange: (event) => setAskText(event && event.target ? String(event.target.value) : ''),
+                onKeyDown: (event) => {
+                  if (!event || event.key !== 'Enter') return;
+                  // 输入法选字期间按 Enter 是确认候选词，不发送
+                  const composing = Boolean(event.isComposing || (event.nativeEvent && event.nativeEvent.isComposing));
+                  if (composing || event.shiftKey) return; // Shift+Enter 换行
+                  if (event.ctrlKey || event.metaKey || event.altKey) {
+                    if (event.ctrlKey || event.metaKey) { event.preventDefault(); void sendAsk(); }
+                    return;
+                  }
+                  event.preventDefault();
+                  void sendAsk();
+                },
+              }),
+              h('div', { className: 'stw-row' },
+                h('select', {
+                  className: 'stw-select', value: askMode, 'aria-label': t('askTitle'), style: { width: 'auto', flex: '0 1 auto', minHeight: '36px' },
+                  disabled: readOnly || busy,
+                  onChange: (event) => setAskMode(event && event.target && event.target.value === 'steer' ? 'steer' : 'queue'),
+                },
+                h('option', { value: 'queue' }, t('askQueue')),
+                h('option', { value: 'steer' }, t('askSteer'))),
+                h('span', { className: 'stw-space' }),
+                h('button', {
+                  type: 'button', className: 'stw-btn stw-btn-primary',
+                  disabled: busy || askText.trim() === '' || readOnly,
+                  onClick: () => { void sendAsk(); },
+                }, busy ? t('askSending') : t('askSend'))),
+              readOnly ? h('div', { className: 'stw-hint' }, t('readOnlyAction')) : null);
+
+            return h('div', { className: 'stw-detail-wrap' },
+              h('div', { className: 'stw-detail-head' },
+                h('div', { className: 'stw-detail-head-row' },
+                  h('button', { type: 'button', className: 'stw-btn stw-back', onClick: backToList }, t('back')),
+                  isSteward ? renderAvatar(stewardAvatar, 'sm') : null,
+                  h('span', { className: 'stw-section-title', style: { flex: '1 1 120px' } }, String(display)),
+                  row && row.status ? statusBadge(row.status) : null,
+                  isSteward ? h('span', { className: 'stw-badge', style: { color: 'var(--dsw-alias-brand-primary)' } }, t('stewardBadge')) : null,
+                  h('span', { className: 'stw-space' }),
+                  h('button', { type: 'button', className: 'stw-btn', disabled: busy || refreshing, onClick: () => { void refresh({ force: true }); } }, t('refresh')))),
+              h('div', { className: 'stw-detail-body', ref: chatBodyRef, onScroll: onChatScroll },
+                detailError !== null ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' },
+                  h('div', null, t('detailLoadFail') + String(detailError)),
+                  h('div', { className: 'stw-row', style: { marginTop: '6px' } },
+                    h('button', { type: 'button', className: 'stw-btn', onClick: retryDetail }, t('retry')))) : null,
+                detailLoading && !detailIsForSelected ? h('div', { className: 'stw-note', role: 'status' }, t('loadingDetail')) : null,
+                renderAttention(),
+                transcriptBlock),
+              composer);
           };
 
           // ───────────── 渲染：弹层 ─────────────
@@ -2049,7 +5004,7 @@ window.__ModuleLoader__.load({
             } else if (action.kind === 'model') {
               lines.push(fmt(t('confirmModel'), { id: action.display || action.sessionId }));
               lines.push(action.provider + ' / ' + action.model);
-              lines.push(t('modelGlobalWarn'));
+              lines.push(t(action.subagent ? 'modelSubagentWarn' : 'modelGlobalWarn'));
             } else if (action.kind === 'card') {
               title = t('confirmTitle') + ' · ' + t('cardTitle');
               lines.push(fmt(t('confirmCard'), { title: action.title || action.verb }));
@@ -2064,6 +5019,9 @@ window.__ModuleLoader__.load({
             } else if (action.kind === 'shareStop') {
               lines.push(t('confirmShareStop'));
               if (action.link) lines.push(String(action.link));
+            } else if (action.kind === 'feishuReset') {
+              lines.push(t('feishuResetHint'));
+              lines.push(t('feishuReset'));
             } else if (action.kind === 'unwatch') {
               lines.push(fmt(t('confirmUnwatch'), { id: action.display || action.sessionId }));
               if (action.display) lines.push(String(action.sessionId));
@@ -2073,8 +5031,8 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'stw-dialog-title' }, title),
                 lines.map((line, i) => h('div', { key: 'dl-' + i, className: 'stw-note', style: { background: 'transparent', padding: '0', border: '0' } }, line)),
                 h('div', { className: 'stw-row' },
-                  h('button', { type: 'button', className: 'stw-btn' + (action.kind === 'shareStop' ? ' stw-btn-danger' : ' stw-btn-primary'), disabled: busy, onClick: confirmPending },
-                    action.kind === 'shareStop' ? t('stopConfirm') : (action.kind === 'share' ? t('shareConfirm') : (action.kind === 'card' ? t('cardRun') : t('confirm')))),
+                  h('button', { type: 'button', className: 'stw-btn' + ((action.kind === 'shareStop' || action.kind === 'feishuReset') ? ' stw-btn-danger' : ' stw-btn-primary'), disabled: busy, onClick: confirmPending },
+                    action.kind === 'shareStop' ? t('stopConfirm') : (action.kind === 'share' ? t('shareConfirm') : (action.kind === 'feishuReset' ? t('feishuReset') : (action.kind === 'card' ? t('cardRun') : t('confirm'))))),
                   h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: close }, t('cancel')))));
           };
 
@@ -2082,10 +5040,41 @@ window.__ModuleLoader__.load({
             if (!shareOptionsOpen) return null;
             const ttlValue = shareDraft.ttl;
             const mode = shareDraft.mode === 'write' ? 'write' : 'view';
+            // 0.4.0：分享方式二选一 —— 手机网页链接（Liveshare）/ 推送到飞书机器人
+            const channel = shareDraft.channel === 'feishu' ? 'feishu' : 'liveshare';
+            const fs = snapshot && snapshot.feishu && typeof snapshot.feishu === 'object' ? snapshot.feishu : null;
+            const botConnected = Boolean(fs && fs.state === 'connected');
+            const botBound = Boolean(fs && fs.bound);
+            const botReady = botConnected && botBound;
+            const pickChannel = (next) => setShareDraft((prev) => ({ ...prev, channel: next }));
             return h('div', { className: 'stw-overlay' },
               h('div', { className: 'stw-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': t('shareOptionsTitle') },
                 h('div', { className: 'stw-dialog-title' }, t('shareOptionsTitle')),
                 h('div', { className: 'stw-field' },
+                  h('div', { className: 'stw-strong' }, t('feishuChannel')),
+                  h('label', { className: 'stw-check' },
+                    h('input', { type: 'radio', name: 'stw-share-channel', checked: channel === 'liveshare', onChange: () => pickChannel('liveshare') }),
+                    h('span', null, t('feishuChannelLink'))),
+                  h('label', { className: 'stw-check' },
+                    h('input', { type: 'radio', name: 'stw-share-channel', checked: channel === 'feishu', onChange: () => pickChannel('feishu') }),
+                    h('span', null, t('feishuChannelBot'))),
+                  h('div', { className: 'stw-hint' }, channel === 'feishu' ? t('feishuChannelBotHint') : t('feishuChannelLinkHint'))),
+                channel === 'feishu' ? h('div', { className: 'stw-field' },
+                  h('div', { className: 'stw-row' },
+                    h('span', { className: 'stw-chip' }, botConnected ? t('feishuConnected') : t('feishuStopped')),
+                    h('span', { className: 'stw-chip' }, botBound ? t('feishuBound') : t('feishuUnbound'))),
+                  !botReady ? h('div', { className: 'stw-hint' }, !fs || !fs.appId || !botConnected ? t('feishuChannelNotReady') : t('feishuChannelNotBound')) : null,
+                  botBound && botConnected ? h('div', { className: 'stw-hint' }, '「' + t('feishuPush') + '」把提纲、汇总、常用会话和待你拍板完整推到飞书。') : null,
+                  h('div', { className: 'stw-row' },
+                    h('button', {
+                      type: 'button', className: 'stw-btn stw-btn-primary', disabled: busy || !botReady,
+                      onClick: () => { setShareOptionsOpen(false); void pushFeishu(''); },
+                    }, t('feishuPush')),
+                    h('button', {
+                      type: 'button', className: 'stw-btn',
+                      onClick: () => { setShareOptionsOpen(false); setTab('more'); },
+                    }, t('tabMore')))) : null,
+                channel === 'liveshare' ? h('div', { className: 'stw-field' },
                   h('div', { className: 'stw-strong' }, t('shareMode')),
                   h('label', { className: 'stw-check' },
                     h('input', { type: 'radio', name: 'stw-share-mode', checked: mode === 'view', onChange: () => setShareDraft((prev) => ({ ...prev, mode: 'view' })) }),
@@ -2093,8 +5082,8 @@ window.__ModuleLoader__.load({
                   h('label', { className: 'stw-check' },
                     h('input', { type: 'radio', name: 'stw-share-mode', checked: mode === 'write', onChange: () => setShareDraft((prev) => ({ ...prev, mode: 'write' })) }),
                     h('span', null, t('shareModeWrite'))),
-                  h('div', { className: 'stw-hint' }, mode === 'write' ? t('shareModeWriteHint') : t('shareModeViewHint'))),
-                h('div', { className: 'stw-field' },
+                  h('div', { className: 'stw-hint' }, mode === 'write' ? t('shareModeWriteHint') : t('shareModeViewHint'))) : null,
+                channel === 'liveshare' ? h('div', { className: 'stw-field' },
                   h('div', { className: 'stw-strong' }, t('shareTtl')),
                   h('select', {
                     className: 'stw-select', value: ttlValue,
@@ -2106,17 +5095,19 @@ window.__ModuleLoader__.load({
                     },
                   },
                   TTL_PRESETS.map((minutes) => h('option', { key: String(minutes), value: String(minutes) }, t('ttl' + minutes))),
-                  h('option', { value: 'custom' }, t('ttlCustom')))),
-                ttlValue === 'custom' ? h('div', { className: 'stw-field' },
+                  h('option', { value: 'custom' }, t('ttlCustom')))) : null,
+                channel === 'liveshare' && ttlValue === 'custom' ? h('div', { className: 'stw-field' },
                   h('input', {
                     className: 'stw-input', type: 'text', inputMode: 'numeric', value: shareDraft.customTtl,
                     placeholder: t('shareCustomMinutes'), 'aria-label': t('shareCustomMinutes'),
                     onChange: (event) => { setShareFormError(null); setShareDraft((prev) => ({ ...prev, customTtl: event && event.target ? String(event.target.value) : '' })); },
                   })) : null,
                 shareFormError !== null ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' }, String(shareFormError)) : null,
-                h('div', { className: 'stw-hint' }, t('shareLinkNote')),
+                channel === 'liveshare' ? h('div', { className: 'stw-hint' }, t('shareLinkNote')) : null,
                 h('div', { className: 'stw-row' },
-                  h('button', { type: 'button', className: 'stw-btn stw-btn-primary', onClick: submitShareOptions }, t('shareConfirm')),
+                  channel === 'liveshare'
+                    ? h('button', { type: 'button', className: 'stw-btn stw-btn-primary', onClick: submitShareOptions }, t('shareConfirm'))
+                    : null,
                   h('button', { type: 'button', className: 'stw-btn', onClick: () => setShareOptionsOpen(false) }, t('cancel')))));
           };
 
@@ -2128,48 +5119,194 @@ window.__ModuleLoader__.load({
           }, String(notice.text)) : null;
 
           const pickPool = suggestions.length > 0 ? suggestions : suggestPool;
+          const shareCapability = snapshot && snapshot.shareCapability && typeof snapshot.shareCapability === 'object' ? snapshot.shareCapability : null;
+          const shareUnavailable = Boolean(shareCapability && shareCapability.available === false);
+          const shareCapabilityMessage = shareCapability && shareCapability.message ? String(shareCapability.message) : '';
+
+          // 0.3.5：五个并行标签页——摘要 / 列表 / 对话 | 更多 / 设置。
+          // 「更多」「设置」固定在右侧；面板都渲染进树，非当前标签用 hidden 隐藏。
+          const TAB_IDS = ['summary', 'list', 'chat', 'more', 'settings'];
+          const activeTab = TAB_IDS.indexOf(tab) !== -1 ? tab : 'summary';
+          const leftTabs = [
+            { id: 'summary', label: t('tabSummary') },
+            { id: 'list', label: t('tabList'), count: rows.length },
+            { id: 'chat', label: t('tabChat') },
+          ];
+          const rightTabs = [
+            { id: 'more', label: t('tabMore') },
+            { id: 'settings', label: t('tabSettings') },
+          ];
+          const renderTabButton = (item) => h('button', {
+              key: item.id, type: 'button', role: 'tab', id: 'stw-tab-' + item.id,
+              className: 'stw-tab' + (activeTab === item.id ? ' stw-tab-active' : ''),
+              'aria-selected': activeTab === item.id ? 'true' : 'false',
+              'aria-controls': 'stw-tabpanel-' + item.id,
+              onClick: () => {
+                setTab(item.id);
+                // 0.3.8：切到对话页看管家时熄灭未读红点，并强制定位到底部
+                if (item.id === 'chat') {
+                  chatForceRef.current = true;
+                  chatStickRef.current = true;
+                  if (selected === stewardId) markStewardSeen();
+                }
+              },
+            },
+            h('span', null, item.label),
+            item.id === 'list' && item.count > 0 ? h('span', { className: 'stw-tab-count' }, String(item.count)) : null);
+          const renderTabBar = () => h('div', { className: 'stw-tabs', role: 'tablist', 'aria-label': t('tabLabel') },
+            h('span', { className: 'stw-tabs-left' }, leftTabs.map(renderTabButton)),
+            h('span', { className: 'stw-space' }),
+            h('span', { className: 'stw-tabs-right' }, rightTabs.map(renderTabButton)));
+
+          const tabPanel = (id, className, content) => h('div', {
+            className: 'stw-tabpanel' + (className ? ' ' + className : ''),
+            id: 'stw-tabpanel-' + id,
+            role: 'tabpanel',
+            'aria-labelledby': 'stw-tab-' + id,
+            hidden: activeTab !== id ? true : undefined,
+            'data-tab': id,
+          }, content);
+
+          const renderOverview = () => h('div', { className: 'stw-main', style: { display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 12px', overflowY: 'auto' } },
+            h('div', { className: 'stw-row' },
+              h('span', { className: 'stw-section-title' }, t('overviewPage')),
+              h('span', { className: 'stw-space' }),
+              h('button', { type: 'button', className: 'stw-btn', onClick: () => setOverviewHtml(null) }, t('close'))),
+            h('iframe', { title: t('overviewPage'), srcDoc: overviewHtml, style: { width: '100%', flex: '1 1 auto', minHeight: '420px', border: '1px solid var(--stw-border)', borderRadius: '12px', background: 'transparent' } }));
+
+          // 0.3.5：「更多」从顶栏折叠区改成独立标签页，不占对话页
+          const renderMorePage = () => {
+            const lastOverview = lastOverviewRecord();
+            const lastOverviewPath = lastOverview && typeof lastOverview.path === 'string' ? lastOverview.path : '';
+            return h('div', { className: 'stw-more-page' },
+            h('div', { className: 'stw-row' },
+              h('span', { className: 'stw-section-title' }, t('morePageTitle')),
+              h('span', { className: 'stw-space' }),
+              h('button', { type: 'button', className: 'stw-btn', disabled: busy || overviewBusy, onClick: () => { void exportOverviewImage(); } }, t('exportImage'))),
+            // 0.3.9：总览图生成位置 + 一键打开 / 打开所在文件夹
+            h('div', { className: 'stw-section' },
+              h('div', { className: 'stw-section-title' }, t('overviewLastAt')),
+              lastOverviewPath !== ''
+                ? h('div', null,
+                    h('div', { className: 'stw-overview-result' },
+                      h('span', { className: 'stw-overview-path' }, lastOverviewPath + (lastOverview && lastOverview.format ? '（' + String(lastOverview.format).toUpperCase() + '）' : '')),
+                      h('button', {
+                        type: 'button', className: 'stw-btn stw-btn-primary',
+                        disabled: busy || access.readOnly,
+                        onClick: () => { void openOverviewArtifact('open'); },
+                      }, t('overviewOpenFile')),
+                      h('button', {
+                        type: 'button', className: 'stw-btn',
+                        disabled: busy || access.readOnly,
+                        onClick: () => { void openOverviewArtifact('reveal'); },
+                      }, t('overviewOpenFolder'))))
+                : h('div', { className: 'stw-hint' }, t('overviewNoneYet'))),
+            snapshot === null ? h('div', { className: 'stw-note', role: 'status' }, t('loading')) : renderShares(),
+            snapshot === null ? null : renderFeishu(),
+            snapshot === null ? null : renderSuggestions(),
+            h('div', { className: 'stw-section' },
+              h('div', { className: 'stw-section-title' }, t('manualAddTitle')),
+              h('div', { className: 'stw-row' },
+                h('input', {
+                  className: 'stw-input', type: 'text', style: { flex: '1 1 140px', width: 'auto' },
+                  list: 'stw-session-options', value: addId, placeholder: t('manualPlaceholder'), 'aria-label': t('manualAddTitle'), disabled: access.readOnly,
+                  onChange: (event) => setAddId(event && event.target ? String(event.target.value) : ''),
+                  onKeyDown: (event) => { if (event && event.key === 'Enter') { const raw = addId; void addWatch(raw, () => setAddId('')); } },
+                }),
+                h('button', { type: 'button', className: 'stw-btn', disabled: busy || addId.trim() === '' || access.readOnly, onClick: () => { const raw = addId; void addWatch(raw, () => setAddId('')); } }, t('addSession'))),
+              h('datalist', { id: 'stw-session-options' },
+                (snapshot && Array.isArray(snapshot.suggestPool) ? snapshot.suggestPool : []).map((item) => h('option', { key: item.sessionId, value: item.sessionId }, String(item.title || item.sessionId))))));
+          };
+
+          const renderTabPages = () => h('div', { className: 'stw-main' },
+            tabPanel('summary', 'stw-summary-page', renderSummaryPage()),
+            tabPanel('list', 'stw-list-page', h('div', { className: 'stw-list' },
+              snapshot === null && error === null ? h('div', { className: 'stw-note', role: 'status' }, t('loading')) : null,
+              snapshot !== null && rows.length === 0 ? h('div', { className: 'stw-note' }, t('empty')) : null,
+              rows.map(renderRowCard))),
+            tabPanel('chat', 'stw-chat-page', selected !== null
+              ? renderDetail()
+              : h('div', { className: 'stw-tab-empty' },
+                  h('div', { className: 'stw-note' }, t('tabChatHint')),
+                  h('div', { className: 'stw-row' },
+                    h('button', { type: 'button', className: 'stw-btn stw-btn-primary', onClick: () => setTab('list') }, t('tabList'))))),
+            tabPanel('more', 'stw-more-panel', renderMorePage()),
+            tabPanel('settings', 'stw-settings-panel', renderSessionSettings()));
 
           return h(React.Fragment, null,
             h('style', { dangerouslySetInnerHTML: { __html: CSS } }),
             h('div', { className: 'stw-page' },
-              h('div', { className: 'stw-header-area' },
-                h('div', { className: 'stw-row', style: { alignItems: 'flex-start' } },
-                  h('div', { className: 'stw-grow' },
-                    h('h2', { className: 'stw-title', style: { margin: '0' } }, t('title')),
-                    h('div', { className: 'stw-sub' }, t('subtitle'))),
-                  h('button', { type: 'button', className: 'stw-btn', disabled: refreshing, onClick: () => { void refresh(); } }, refreshing ? t('refreshing') : t('refresh'))),
-                h('div', { className: 'stw-row' },
-                  h('span', { className: 'stw-chip', style: { flex: '1 1 100%' } },
-                    stewardId ? t('stewardIs') + String(stewardName) : t('noSteward'))),
-                h('div', { className: 'stw-row' },
-                  h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { void renderOverview(); } }, t('image')),
-                  h('button', { type: 'button', className: 'stw-btn stw-btn-primary', disabled: busy || !stewardId, onClick: openShareOptions }, t('shareCreate'))),
+              (access.mode === 'viewer' || (snapshot !== null && renderShareResult() !== null) || (snapshot !== null && snapshot.sharesError) || error !== null || noticeView)
+                ? h('div', { className: 'stw-header-area' },
+                access.mode === 'viewer'
+                  ? h('div', { className: 'stw-banner' + (access.readOnly ? ' stw-banner-warn' : '') },
+                      (access.readOnly ? t('readOnlyBanner') : t('writeBanner'))
+                      + (access.expiresAt ? ' · ' + t('shareTtl') + '：' + formatIsoTime(access.expiresAt) : '')
+                      + (access.reason ? ' · ' + String(access.reason) : ''))
+                  : null,
                 snapshot === null ? null : renderShareResult(),
-                snapshot === null ? null : renderSuggestions(),
-                h('div', { className: 'stw-row' },
-                  h('input', {
-                    className: 'stw-input', type: 'text', style: { flex: '1 1 140px', width: 'auto' },
-                    list: 'stw-session-options', value: addId, placeholder: t('manualPlaceholder'), 'aria-label': t('manualAddTitle'),
-                    onChange: (event) => setAddId(event && event.target ? String(event.target.value) : ''),
-                    onKeyDown: (event) => { if (event && event.key === 'Enter') { const raw = addId; void addWatch(raw, () => setAddId('')); } },
-                  }),
-                  h('button', { type: 'button', className: 'stw-btn', disabled: busy || addId.trim() === '', onClick: () => { const raw = addId; void addWatch(raw, () => setAddId('')); } }, t('addSession'))),
-                h('datalist', { id: 'stw-session-options' },
-                  (snapshot && Array.isArray(snapshot.suggestPool) ? snapshot.suggestPool : []).map((item) => h('option', { key: item.sessionId, value: item.sessionId }, String(item.title || item.sessionId)))),
+                snapshot !== null && snapshot.sharesError ? h('div', { className: 'stw-notice stw-notice-warn', role: 'alert' }, t('shareProbeFail') + String(snapshot.sharesError)) : null,
                 error !== null ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' },
                   (snapshot !== null ? t('refreshFailKeep') : t('loadFail') + '：') + String(error),
                   h('div', { className: 'stw-row', style: { marginTop: '6px' } },
-                    h('button', { type: 'button', className: 'stw-btn', disabled: refreshing, onClick: () => { void refresh(); } }, t('retry')))) : null,
-                noticeView),
-              h('div', { className: 'stw-main' + (selected !== null ? ' stw-detail-open' : '') },
-                h('div', { className: 'stw-list' },
-                  snapshot === null && error === null ? h('div', { className: 'stw-note', role: 'status' }, t('loading')) : null,
-                  snapshot !== null && rows.length === 0 ? h('div', { className: 'stw-note' }, t('empty')) : null,
-                  snapshot !== null && rows.length > 0 && suggestions.length > 0 ? h('span', { className: 'stw-space' }) : null,
-                  rows.map(renderRowCard),
-                  snapshot !== null ? h('div', { className: 'stw-section', style: { marginTop: '8px' } }, renderShares()) : null),
-                h('div', { className: 'stw-side' + (selected === null ? ' stw-side-empty' : '') },
-                  selected !== null ? renderDetail() : h('div', { className: 'stw-note' }, t('sideHint')))),
+                    h('button', { type: 'button', className: 'stw-btn', disabled: refreshing, onClick: () => { void refresh({ force: true }); } }, t('retry')))) : null,
+                noticeView)
+                : null,
+              // 0.3.7：按原型改成「左侧常用会话列表 + 右侧标签页/对话」两栏布局。
+              // 窄屏时侧栏折到顶部（可手动收起）；原来的「列表」标签页仍保留完整卡片。
+              h('div', { className: 'stw-shell' + (sideCollapsed ? ' stw-shell-side-hidden' : '') },
+                h('aside', { className: 'stw-side' + (sideCollapsed ? ' stw-side-hidden' : ''), 'aria-label': t('summaryTableTitle') },
+                  h('div', { className: 'stw-side-head' },
+                    h('span', { className: 'stw-hint' }, t('summaryTotal', { n: rows.length })),
+                    h('button', {
+                      type: 'button', className: 'stw-btn stw-btn-ghost',
+                      'aria-expanded': sideCollapsed ? 'false' : 'true',
+                      onClick: () => setSideCollapsed((prev) => !prev),
+                    }, sideCollapsed ? t('expand') : t('collapse'))),
+                  sideCollapsed ? null : h('div', { className: 'stw-side-list' },
+                    snapshot === null ? h('div', { className: 'stw-hint' }, t('loading')) : null,
+                    snapshot !== null && rows.length === 0 ? h('div', { className: 'stw-hint' }, t('empty')) : null,
+                    rows.map((row) => {
+                      if (!row || typeof row !== 'object') return null;
+                      const isActive = selected === row.sessionId;
+                      const display = row.display || row.alias || row.title || row.sessionId;
+                      const pend = pendingSummary(row);
+                      const sub = pend.length > 0
+                        ? pend.join(' · ')
+                        : (row.outlineFirstLine ? String(row.outlineFirstLine) : (modelLabelOf(row) || String(row.sessionId)));
+                      const isStewardRow = Boolean(stewardId && row.sessionId === stewardId);
+                      const showUnread = isStewardRow && unreadSteward;
+                      return h('button', {
+                        key: 'side-' + row.sessionId, type: 'button',
+                        className: 'stw-side-item' + (isActive ? ' stw-side-item-active' : ''),
+                        'aria-current': isActive ? 'true' : undefined,
+                        title: String(display),
+                        onClick: () => selectSession(row.sessionId),
+                      },
+                        row.sessionId === stewardId ? renderAvatar(stewardAvatar, 'sm') : null,
+                        h('span', { className: 'stw-side-item-body' },
+                          h('span', { className: 'stw-side-item-top' },
+                            h('span', { className: 'stw-side-item-name' }, String(display)),
+                            showUnread
+                              ? h('span', {
+                                className: 'stw-side-unread', role: 'status',
+                                title: t('unreadNew'), 'aria-label': t('unreadNew'),
+                              }, null)
+                              : null,
+                            row.pinned ? h('span', { className: 'stw-side-pin' }, t('pinnedTag')) : null,
+                            h('span', { className: 'stw-dot', style: { background: (STATUS_META[row.status] || {}).color || 'var(--dsw-alias-label-tertiary)' }, 'aria-hidden': true })),
+                          h('span', { className: 'stw-side-item-sub' }, String(sub))));
+                    }))),
+                h('div', { className: 'stw-shell-main' },
+                  h('div', { className: 'stw-work-head' },
+                    h('div', { className: 'stw-row' },
+                      h('h2', { className: 'stw-title', style: { margin: '0', flex: '1 1 120px' } }, selectedRow ? String(selectedRow.display || selectedRow.alias || selectedRow.title || selectedRow.sessionId) : t('panel')),
+                      selectedRow && selectedRow.status ? statusBadge(selectedRow.status) : null,
+                      h('span', { className: 'stw-conn' + (conn === 'live' ? '' : ' stw-conn-warn'), role: 'status' }, connLabel()),
+                      h('span', { className: 'stw-space' }),
+                      h('button', { type: 'button', className: 'stw-btn', disabled: refreshing, onClick: () => { void refresh({ force: true }); } }, refreshing ? t('refreshing') : t('refresh'))),
+                    renderTabBar()),
+                  overviewHtml !== null ? renderOverview() : renderTabPages())),
               renderPendingDialog(),
               renderShareOptionsDialog()));
         }
@@ -2325,6 +5462,14 @@ window.__ModuleLoader__.load({
           locale: NS,
         }, PanelIcon)), 'steward: sidebar icon');
 
+        // 0.3.10：宿主侧栏面板行的行尾内容（红点）——展开态在标题后、折叠窄栏在图标右上角。
+        // 这是宿主官方槽位，不再把红点画在 sidebar.panellist 图标 SVG 里（那条路依赖面板挂载且会被宿主缓存）。
+        ctx.effect(() => ctx.slots.inject('sidebar.panellist.trailing', () => ctx.slots.register({
+          name: 'sidebar.panellist.trailing',
+          id: PANEL_ID,
+          locale: NS,
+        }, SidebarTrailing)), 'steward: sidebar trailing');
+
         ctx.effect(() => ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
           name: 'conversation.session.header.actions',
           id: 'steward-session-actions',
@@ -2336,9 +5481,18 @@ window.__ModuleLoader__.load({
         // 测试/排查用的只读钩子（挂在 globalThis，不暴露到页面 DOM）
         globalThis.__stewardInternals = {
           buildChildTree, parseTurns, isSafeQrSvg, formatIsoTime, formatTime, fmt,
+          simpleTurns, avatarKind,
+          renderMarkdown, safeMarkdownHref, markdownBlocks,
           errorMessage, errorFromPayload, unwrapResult, findRowInSnapshot,
           flattenTree, questionKey, modelOptionsFromCatalog,
-          call,
+          mergeSnapshot, pickNextSelected, turnsOfDetail, formatDiagnostic, isReadOnlyAccess,
+          isChatAtBottom, chatDistanceToBottom, chatAutoScroll, lastAssistantSignature, stewardUnreadState, CHAT_BOTTOM_THRESHOLD,
+          activeTurnFromScroll,
+          matchOutlineHeading, parseOutlineSections, OUTLINE_SECTION_DEFS,
+          refreshSidebarUnread, SidebarTrailing, iconUnread, sidebarView, sidebarCheck,
+          autoStewardSelection,
+          call, openFollowStream, detectAccess,
+          activeHeat,
           setRuntimeCtx(ctx) { runtimeCtx = ctx; },
           PanelApp, SessionActions, StarIcon, PanelIcon, zh, en, CSS,
         };

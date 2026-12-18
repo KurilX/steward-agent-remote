@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>总管家 · 可交互原型 0.3.6</title>
+<link rel="stylesheet" href="preview.css">
+<style>
+  :root { --pv-w: 1180px; }
+  body { background: #0d0f13; padding: 16px; }
+  .pv-wrap { width: min(var(--pv-w), 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+  .pv-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+  .pv-top strong { color: var(--dsw-alias-label-primary); font-size: 14px; }
+  .pv-top .spacer { flex: 1; }
+  .pv-demo { display: flex; gap: 8px; flex-wrap: wrap; }
+  .pv-shell { display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 640px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 14px; overflow: hidden; background: var(--dsw-alias-bg-base); }
+  .pv-side { border-right: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); display: flex; flex-direction: column; min-width: 0; }
+  .pv-side-head { padding: 12px; font-size: 12px; color: var(--dsw-alias-label-secondary); border-bottom: 1px solid var(--dsw-alias-border-l1); display: flex; justify-content: space-between; align-items: center; }
+  .pv-sess { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border: 0; border-bottom: 1px solid var(--dsw-alias-border-l1); background: transparent; text-align: left; cursor: pointer; color: inherit; font: inherit; }
+  .pv-sess:hover { background: var(--dsw-alias-interactive-bg-hover); }
+  .pv-sess.pv-active { background: var(--dsw-alias-bg-layer-2); box-shadow: inset 2px 0 0 var(--dsw-alias-brand-primary); }
+  .pv-sess-top { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+  .pv-sess-sub { font-size: 11px; color: var(--dsw-alias-label-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pv-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--dsw-alias-bg-base); }
+  .pv-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--dsw-alias-border-l1); flex-wrap: wrap; }
+  .pv-title { font-size: 14px; font-weight: 650; flex: 1; min-width: 120px; }
+  .pv-tabs { display: flex; gap: 2px; padding: 0 10px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+  .pv-tab { border: 0; border-bottom: 2px solid transparent; background: transparent; padding: 8px 12px; font: inherit; font-size: 13px; color: var(--dsw-alias-label-secondary); cursor: pointer; }
+  .pv-tab:hover { color: var(--dsw-alias-label-primary); }
+  .pv-tab[aria-selected="true"] { color: var(--dsw-alias-label-primary); border-bottom-color: var(--dsw-alias-brand-primary); font-weight: 600; }
+  .pv-page { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .pv-chat { gap: 4px; }
+  .pv-turn { display: flex; flex-direction: column; gap: 10px; padding: 6px 0; }
+  .pv-row { display: flex; align-items: flex-start; gap: 8px; }
+  .pv-row-user { justify-content: flex-end; }
+  .pv-row-assistant { justify-content: flex-start; }
+  .pv-avatar { width: 26px; height: 26px; border-radius: 50%; flex: 0 0 auto; display: grid; place-items: center; background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2); font-size: 13px; margin-top: 2px; }
+  .pv-msg { max-width: min(86%, 680px); padding: 8px 12px; border-radius: 16px; font-size: 14px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .pv-msg-user { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, var(--dsw-alias-bg-layer-2)); border-bottom-right-radius: 6px; }
+  .pv-msg-assistant { padding: 2px 0; max-width: min(90%, 700px); }
+  .pv-msg-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .pv-sys { align-self: flex-start; width: 100%; }
+  .pv-sys-btn { width: 100%; text-align: left; border: 0; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); padding: 6px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+  .pv-notify { display: flex; flex-direction: column; align-items: center; gap: 6px; width: 100%; margin: 4px 0; }
+  .pv-notify-btn { border: 1px solid var(--dsw-alias-border-l1); border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); padding: 4px 14px; font: inherit; font-size: 12px; cursor: pointer; max-width: 92%; }
+  .pv-notify-btn:hover { border-color: var(--dsw-alias-border-l2); color: var(--dsw-alias-label-primary); }
+  .pv-notify-body { width: min(100%, 660px); margin: 0; padding: 8px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .pv-interactions { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; width: 100%; }
+  .pv-inter-cap { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+  .pv-inter { border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); overflow: hidden; }
+  .pv-inter-head { display: flex; align-items: center; gap: 6px; width: 100%; border: 0; background: transparent; padding: 8px 10px; font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary); cursor: pointer; text-align: left; }
+  .pv-inter-body { padding: 4px 10px 10px; display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--dsw-alias-border-l1); }
+  .pv-inter-body .pv-msg { font-size: 13px; }
+  .pv-chip { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l1); font-size: 11px; color: var(--dsw-alias-label-secondary); }
+  .pv-label { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+  .pv-composer { border-top: 1px solid var(--dsw-alias-border-l1); padding: 10px 14px; display: flex; gap: 8px; align-items: flex-end; }
+  .pv-composer textarea { flex: 1; min-height: 40px; max-height: 120px; resize: none; }
+  .pv-card { border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .pv-card h3 { margin: 0; font-size: 13px; }
+  .pv-kv { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; border-bottom: 1px dashed var(--dsw-alias-border-l1); padding: 6px 0; }
+  .pv-kv span:first-child { color: var(--dsw-alias-label-secondary); }
+  .pv-kv span:last-child { text-align: right; overflow-wrap: anywhere; }
+  .pv-hint { font-size: 11px; color: var(--dsw-alias-label-tertiary); line-height: 1.6; }
+  .pv-list-item { display: flex; gap: 10px; align-items: flex-start; padding: 10px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); }
+  .pv-empty { padding: 24px; text-align: center; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
+  @media (max-width: 720px) {
+    body { padding: 8px; }
+    .pv-shell { grid-template-columns: 1fr; }
+    .pv-side { border-right: 0; border-bottom: 1px solid var(--dsw-alias-border-l1); max-height: 150px; overflow-y: auto; }
+    .pv-side-head { padding: 8px 12px; }
+    .pv-sess { padding: 8px 12px; }
+  }
+</style>
+</head>
+<body>
+<div class="pv-wrap">
+  <div class="pv-top">
+    <strong>总管家 · 可交互原型</strong>
+    <span>纯本地演示，不连宿主；所有发送、折叠都是页面内状态</span>
+    <span class="spacer"></span>
+    <span class="pv-chip" id="pv-mode-label">简洁</span>
+  </div>
+  <div class="pv-demo">
+    <button class="btn" id="pv-demo-notify" type="button">模拟：子会话完成一轮</button>
+    <button class="btn" id="pv-demo-send" type="button">模拟：普通对话新回合</button>
+    <button class="btn btn-ghost" id="pv-reset" type="button">重置演示</button>
+  </div>
+
+  <div class="pv-shell">
+    <aside class="pv-side">
+      <div class="pv-side-head"><span>常用会话</span><span id="pv-count"></span></div>
+      <div id="pv-sessions"></div>
+    </aside>
+    <main class="pv-main">
+      <div class="pv-head">
+        <div class="pv-title" id="pv-title"></div>
+        <button class="btn btn-ghost" id="pv-mode" type="button">切换到详细</button>
+      </div>
+      <nav class="pv-tabs" id="pv-tabs" role="tablist" aria-label="面板标签"></nav>
+      <section class="pv-page" id="pv-page" role="tabpanel"></section>
+      <div class="pv-composer" id="pv-composer">
+        <textarea id="pv-input" rows="1" placeholder="给总管家发消息…（Enter 发送，Shift+Enter 换行）" aria-label="消息"></textarea>
+        <button class="btn btn-primary" id="pv-send" type="button">发送</button>
+      </div>
+    </main>
+  </div>
+
+  <div class="pv-hint">
+    演示要点：① 自动通知是一条居中的折叠提示「N 个子会话完成了任务」，不在左也不在右，点开才看到原文；② 点「模拟：普通对话新回合」或发送消息后，旧轮次里的子会话往来卡片仍然挂在原来的管家气泡下面，不会消失；③ 子会话往来卡片默认收起，点标题展开发送与回复；④ 简洁/详细只影响工具、系统注入、结束原因等块。
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var STEWARD = 'session-steward-49243de1';
+  var CHILD = 'session-b5c6bead-94b3-4b01-a789-cbf33baadd4a';
+
+  function initialData() {
+    return {
+      selected: STEWARD,
+      tab: 'chat',
+      simple: true,
+      expanded: {},
+      sessions: [
+        { id: STEWARD, name: '总管家', sub: '常用 · 置顶', status: 'working', pinned: true },
+        { id: CHILD, name: '前后端拉取更新并检查一致性', sub: '小Y 下 · 刚刚完成', status: 'idle' },
+        { id: 'session-wei', name: '整理本周发布清单', sub: '等待你拍板', status: 'needs-you' }
+      ],
+      notificationText: '[自动通知] 1 个子会话刚刚完成了一轮，请查看并总结进展。\n需要细节时用 steward_detail 读会话内容；已经总结过就不必重复打扰用户。\n- 前后端拉取更新并检查一致性（' + CHILD + '）\n  最后回复：已更新后端项目的 README.md，主要是把最近两次修复和当前代码结构同步进去。前端项目没有 README，这次只改了后端这一个文件，尚未提交。',
+      turns: [
+        {
+          turn: 1,
+          blocks: [
+            { kind: 'user', text: '帮我问一下小Y 那边 README 更新完了没有。' },
+            { kind: 'system-injection', text: '<system-reminder>你现在是总管家，请先读台账。</system-reminder>', collapsed: true },
+            { kind: 'assistant', text: '好，我去问一下。', interactions: [
+              { sessionId: CHILD, display: '前后端拉取更新并检查一致性', sent: [{ action: 'ask', text: 'README 更新完了吗？', at: '10:12', failed: false }], reply: { text: '更新完了，后端 README 已同步最近两次修复。', at: '10:14' } }
+            ] }
+          ]
+        },
+        {
+          turn: 2,
+          blocks: [
+            { kind: 'auto-notify', text: '[自动通知] 1 个子会话刚刚完成了一轮，请查看并总结进展。\n需要细节时用 steward_detail 读会话内容；已经总结过就不必重复打扰用户。\n- 前后端拉取更新并检查一致性（' + CHILD + '）\n  最后回复：已更新后端项目的 README.md，主要是把最近两次修复和当前代码结构同步进去。' },
+            { kind: 'assistant', text: '收到，我去确认一下详情。' }
+          ]
+        }
+      ],
+      nextTurn: 3
+    };
+  }
+
+  var data = initialData();
+
+  function $(id) { return document.getElementById(id); }
+  function esc(value) {
+    return String(value == null ? '' : value).replace(/[&<>"]/g, function (ch) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch];
+    });
+  }
+  function byId(id) {
+    for (var i = 0; i < data.sessions.length; i++) if (data.sessions[i].id === id) return data.sessions[i];
+    return null;
+  }
+  function visibleBlocks(turn) {
+    if (!data.simple) return turn.blocks;
+    return turn.blocks.filter(function (b) {
+      return b.kind !== 'system-injection' && b.kind !== 'note' && b.kind !== 'tool' && b.kind !== 'result';
+    });
+  }
+  function keyOf(turnNo, index) { return 't' + turnNo + '-b' + index; }
+
+  function renderSessions() {
+    var html = '';
+    data.sessions.forEach(function (s) {
+      var dot = s.status === 'working' ? 'status-working' : s.status === 'needs-you' ? 'status-needs-you' : s.status === 'idle' ? 'status-idle' : 'status-cold';
+      html += '<button type="button" class="pv-sess' + (s.id === data.selected ? ' pv-active' : '') + '" data-session="' + esc(s.id) + '">' +
+        '<span class="pv-sess-top"><span class="status-dot ' + dot + '"></span>' + esc(s.name) + (s.pinned ? ' <span class="pv-chip">置顶</span>' : '') + '</span>' +
+        '<span class="pv-sess-sub">' + esc(s.sub) + '</span></button>';
+    });
+    $('pv-sessions').innerHTML = html;
+    $('pv-count').textContent = data.sessions.length + ' 个';
+  }
+
+  function renderTabs() {
+    var tabs = [['summary', '摘要'], ['list', '列表'], ['chat', '对话'], ['more', '更多'], ['settings', '设置']];
+    $('pv-tabs').innerHTML = tabs.map(function (tab) {
+      return '<button type="button" class="pv-tab" role="tab" data-tab="' + tab[0] + '" aria-selected="' + (data.tab === tab[0] ? 'true' : 'false') + '">' + tab[1] + '</button>';
+    }).join('');
+  }
+
+  function interactionHtml(item, turnNo, index) {
+    var cardKey = 'int-' + turnNo + '-' + item.sessionId + '-' + index;
+    var open = data.expanded[cardKey] === true;
+    var sent = item.sent || [];
+    var reply = item.reply && item.reply.text ? item.reply.text : '';
+    var html = '<div class="pv-interactions"><div class="pv-inter-cap">子会话往来</div>' +
+      '<div class="pv-inter">' +
+      '<button type="button" class="pv-inter-head" data-expand="' + esc(cardKey) + '" aria-expanded="' + (open ? 'true' : 'false') + '">' +
+      '<span>' + (open ? '▾ ' : '▸ ') + esc(item.display) + '</span>' +
+      '<span class="pv-chip">发送 ' + sent.length + ' 条</span>' +
+      '<span class="pv-chip">' + (reply ? '有回复' : '暂无回复') + '</span>' +
+      '</button>';
+    if (open) {
+      html += '<div class="pv-inter-body">';
+      html += '<div class="pv-label">发过去的内容</div>';
+      sent.forEach(function (entry) {
+        html += '<div class="pv-msg pv-msg-user"><div class="pv-label">' + esc(entry.action === 'ask' ? '发送（排队）' : entry.action === 'answer' ? '回答' : '决定') + (entry.at ? ' · ' + esc(entry.at) : '') + '</div><div class="pv-msg-body">' + esc(entry.text) + '</div></div>';
+      });
+      html += '<div class="pv-label">子会话返回</div>';
+      if (reply) {
+        html += '<div class="pv-msg pv-msg-assistant"><div class="pv-msg-body">' + esc(reply) + '</div>' + (item.reply.at ? '<div class="pv-label">' + esc(item.reply.at) + '</div>' : '') + '</div>';
+      } else {
+        html += '<div class="pv-label">暂时还没有回复。</div>';
+      }
+      html += '<div><button type="button" class="btn" data-open-session="' + esc(item.sessionId) + '">打开这个会话</button></div>';
+      html += '</div>';
+    }
+    html += '</div></div>';
+    return html;
+  }
+
+  function renderChat() {
+    var session = byId(data.selected);
+    // 子会话不是总管家：只给一段简短的「它自己的对话」样例，不显示总管家的往来卡片。
+    if (session && session.id !== STEWARD) {
+      var own = session.id === CHILD
+        ? { user: '更新一下项目 README。', assistant: '已更新后端项目的 README.md，主要是把最近两次修复和当前代码结构同步进去。前端项目没有 README，这次只改了后端这一个文件，尚未提交。' }
+        : { user: '整理一下本周发布清单。', assistant: '整理好了，等你确认要不要发给负责发布的同事。' };
+      return '<div class="pv-turn" data-turn="1">' +
+        '<div class="pv-row pv-row-user"><div class="pv-msg pv-msg-user"><div class="pv-msg-body">' + esc(own.user) + '</div></div></div>' +
+        '<div class="pv-row pv-row-assistant"><span class="pv-avatar" aria-hidden="true">子</span>' +
+        '<div class="pv-msg pv-msg-assistant"><div class="pv-msg-body">' + esc(own.assistant) + '</div></div></div>' +
+        '</div>';
+    }
+    var html = '';
+    data.turns.forEach(function (turn) {
+      html += '<div class="pv-turn" data-turn="' + turn.turn + '">';
+      var blocks = visibleBlocks(turn);
+      var lastAssistant = -1;
+      blocks.forEach(function (b, i) { if (b.kind === 'assistant') lastAssistant = i; });
+      blocks.forEach(function (b, i) {
+        if (b.kind === 'auto-notify') {
+          var key = 'notify-' + keyOf(turn.turn, i);
+          var open = data.expanded[key] === true;
+          var match = String(b.text || '').match(/\[自动通知\]\s*(\d+)\s*个/);
+          var count = match ? Number(match[1]) : 1;
+          html += '<div class="pv-notify" data-kind="auto-notify"><button type="button" class="pv-notify-btn" data-expand="' + esc(key) + '" aria-expanded="' + (open ? 'true' : 'false') + '">' +
+            (open ? '▾ ' : '▸ ') + (count > 1 ? count + ' 个子会话完成了任务' : '1 个子会话完成了任务') + '</button>' +
+            (open ? '<pre class="pv-notify-body">' + esc(b.text) + '</pre>' : '') + '</div>';
+        } else if (b.kind === 'system-injection') {
+          var skey = 'sys-' + keyOf(turn.turn, i);
+          var sopen = data.expanded[skey] === true;
+          html += '<button type="button" class="pv-sys-btn" data-expand="' + esc(skey) + '" aria-expanded="' + (sopen ? 'true' : 'false') + '">' + (sopen ? '▾ ' : '▸ ') + '系统注入 · 1 行</button>' +
+            (sopen ? '<pre class="pv-notify-body">' + esc(b.text) + '</pre>' : '');
+        } else if (b.kind === 'user') {
+          html += '<div class="pv-row pv-row-user"><div class="pv-msg pv-msg-user"><div class="pv-msg-body">' + esc(b.text) + '</div></div></div>';
+        } else if (b.kind === 'assistant') {
+          var attached = (i === lastAssistant && b.interactions) ? b.interactions : [];
+          html += '<div class="pv-row pv-row-assistant">' +
+            '<span class="pv-avatar" aria-hidden="true">管</span>' +
+            '<div class="pv-msg pv-msg-assistant"><div class="pv-msg-body">' + esc(b.text) + '</div>' +
+            attached.map(function (item, idx) { return interactionHtml(item, turn.turn, idx); }).join('') +
+            '</div></div>';
+        } else {
+          html += '<div class="pv-label">' + esc(b.text) + '</div>';
+        }
+      });
+      html += '</div>';
+    });
+    if (html === '') html = '<div class="pv-empty">这个会话还没有内容。</div>';
+    return html;
+  }
+
+  function renderSummary() {
+    var session = byId(data.selected);
+    if (!session || session.id !== STEWARD) return '<div class="pv-empty">总管家提纲只在总管家会话里显示。</div>';
+    return '<div class="pv-card"><h3>总管家提纲</h3>' +
+      '<div class="pv-msg-body">覆盖轮次：第 1–2 轮（共 2 轮）\n最近一次交代：帮用户问小Y 那边 README 更新进度\n最近一次回应：已发送询问，子会话回话 README 已同步。</div></div>' +
+      '<div class="pv-card"><h3>执行进度</h3>' +
+      '<div class="pv-kv"><span>总管家</span><span>工作中</span></div>' +
+      '<div class="pv-kv"><span>常用会话</span><span>' + data.sessions.length + ' 个</span></div>' +
+      '<div class="pv-kv"><span>待你拍板</span><span>1 项</span></div></div>';
+  }
+
+  function renderList() {
+    return data.sessions.map(function (s) {
+      var dot = s.status === 'working' ? 'status-working' : s.status === 'needs-you' ? 'status-needs-you' : s.status === 'idle' ? 'status-idle' : 'status-cold';
+      return '<div class="pv-list-item"><span class="status-dot ' + dot + '" style="margin-top:6px"></span>' +
+        '<div style="flex:1;min-width:0"><div style="font-size:13px">' + esc(s.name) + '</div>' +
+        '<div class="pv-hint">' + esc(s.sub) + ' · <span class="mono">' + esc(s.id) + '</span></div></div>' +
+        '<button type="button" class="btn" data-session="' + esc(s.id) + '">打开</button></div>';
+    }).join('');
+  }
+
+  function renderMore() {
+    return '<div class="pv-card"><h3>现有链接</h3>' +
+      '<div class="pv-hint">本地演示：没有真实分享链接。</div></div>' +
+      '<div class="pv-card"><h3>手动添加会话</h3>' +
+      '<div class="pv-hint">真实面板里这里可以粘贴会话 ID 把会话加入常用名单。</div>' +
+      '<input class="input" placeholder="session-..." aria-label="会话 ID"></div>' +
+      '<div class="pv-card"><h3>导出总览图</h3><div class="pv-hint">真实面板里导出 PNG / HTML。</div></div>';
+  }
+
+  function renderSettings() {
+    var session = byId(data.selected);
+    if (!session) return '<div class="pv-empty">先在「列表」里点一张会话卡片，再回来设置。</div>';
+    return '<div class="pv-card"><h3>会话设置</h3>' +
+      '<div class="pv-kv"><span>会话 ID</span><span class="mono">' + esc(session.id) + '</span></div>' +
+      '<div class="pv-kv"><span>状态</span><span>' + esc(session.status) + '</span></div>' +
+      '<div class="pv-kv"><span>备注</span><span>' + (session.pinned ? '置顶常用' : '常用') + '</span></div>' +
+      '<div class="pv-hint">真实面板里的元信息、操作、头像、提纲、模型都在这一页。</div></div>' +
+      '<div class="pv-card"><h3>总管家头像</h3><div class="pv-hint">演示：默认文字头像「管」。</div></div>';
+  }
+
+  function render() {
+    var session = byId(data.selected);
+    $('pv-title').textContent = session ? session.name : '未选中';
+    $('pv-mode-label').textContent = data.simple ? '简洁' : '详细';
+    $('pv-mode').textContent = data.simple ? '切换到详细' : '切换到简洁';
+    $('pv-composer').style.display = data.selected && data.tab === 'chat' ? 'flex' : 'none';
+    renderSessions();
+    renderTabs();
+    var page = $('pv-page');
+    page.className = 'pv-page' + (data.tab === 'chat' ? ' pv-chat' : '');
+    if (data.tab === 'chat') page.innerHTML = renderChat();
+    else if (data.tab === 'summary') page.innerHTML = renderSummary();
+    else if (data.tab === 'list') page.innerHTML = renderList();
+    else if (data.tab === 'more') page.innerHTML = renderMore();
+    else page.innerHTML = renderSettings();
+  }
+
+  function appendTurn(blocks) {
+    data.turns.push({ turn: data.nextTurn++, blocks: blocks });
+  }
+
+  function afterAction(focusComposer) {
+    render();
+    if (focusComposer) {
+      var page = $('pv-page');
+      page.scrollTop = page.scrollHeight;
+    }
+  }
+
+  $('pv-sessions').addEventListener('click', function (ev) {
+    var target = ev.target.closest('[data-session]');
+    if (!target) return;
+    data.selected = target.getAttribute('data-session');
+    data.tab = 'chat';
+    afterAction();
+  });
+
+  $('pv-tabs').addEventListener('click', function (ev) {
+    var target = ev.target.closest('[data-tab]');
+    if (!target) return;
+    data.tab = target.getAttribute('data-tab');
+    afterAction();
+  });
+
+  $('pv-page').addEventListener('click', function (ev) {
+    var expand = ev.target.closest('[data-expand]');
+    if (expand) {
+      var key = expand.getAttribute('data-expand');
+      data.expanded[key] = !(data.expanded[key] === true);
+      afterAction();
+      return;
+    }
+    var open = ev.target.closest('[data-open-session]');
+    if (open) {
+      data.selected = open.getAttribute('data-open-session');
+      data.tab = 'chat';
+      afterAction();
+      return;
+    }
+    var session = ev.target.closest('[data-session]');
+    if (session) {
+      data.selected = session.getAttribute('data-session');
+      data.tab = 'chat';
+      afterAction();
+    }
+  });
+
+  $('pv-mode').addEventListener('click', function () {
+    data.simple = !data.simple;
+    afterAction();
+  });
+
+  $('pv-demo-notify').addEventListener('click', function () {
+    appendTurn([
+      { kind: 'auto-notify', text: '' },
+      { kind: 'assistant', text: '收到自动通知，我去看一下子会话进展。' }
+    ]);
+    afterAction(true);
+  });
+
+  $('pv-demo-send').addEventListener('click', function () {
+    appendTurn([
+      { kind: 'user', text: '现在进展到哪了？' },
+      { kind: 'assistant', text: '刚确认完：后端 README 已同步，前端没有 README，暂未提交。' }
+    ]);
+    afterAction(true);
+  });
+
+  function send() {
+    var input = $('pv-input');
+    var text = input.value.trim();
+    if (text === '') return;
+    input.value = '';
+    data.turns.push({ turn: data.nextTurn++, blocks: [{ kind: 'user', text: text }] });
+    render();
+    var page = $('pv-page');
+    page.scrollTop = page.scrollHeight;
+    setTimeout(function () {
+      var last = data.turns[data.turns.length - 1];
+      if (!last) return;
+      last.blocks.push({ kind: 'assistant', text: '（本地演示）已收到：' + text });
+      render();
+      page.scrollTop = page.scrollHeight;
+    }, 450);
+  }
+
+  $('pv-send').addEventListener('click', send);
+  $('pv-input').addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      send();
+    }
+  });
+
+  $('pv-reset').addEventListener('click', function () {
+    data = initialData();
+    afterAction();
+  });
+
+  // 让预览逻辑可被测试：纯渲染出的状态只在本页内存里。
+  window.__stewardPreview = {
+    state: function () { return data; },
+    render: render,
+    send: send
+  };
+
+  render();
+})();
+</script>
+</body>
+</html>

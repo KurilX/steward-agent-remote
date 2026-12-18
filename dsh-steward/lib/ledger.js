@@ -17,10 +17,26 @@ export const DEFAULT_SETTINGS = {
     model: 'twice',
     share: 'twice',
     adopt: 'twice',
+    watch: 'twice',
   },
   imageBackend: 'auto',
   maxWatch: 40,
+  // 0.3.3：总管家头像（data:image base64 / http(s) 图片地址 / 不超过 8 个字符的文字或 emoji）
+  stewardAvatar: null,
+  // 0.3.13：子会话完成后默认自动重生成总管家提纲与常用会话汇总；可在设置里关闭回退手动。
+  autoDigest: { enabled: true },
+  // 兼容旧台账里的预留字段；新逻辑只读 autoDigest。
   outlineAuto: { enabled: false },
+  // 0.4.0：飞书分享 / 绑定（App Secret 不进台账，只在 credentials 记录或本地凭据文件里）。
+  feishu: {
+    appId: '',
+    domain: 'feishu',
+    enabled: false,
+    boundOpenId: null,
+    boundChatId: null,
+    boundName: null,
+    boundAt: null,
+  },
 }
 
 function dshHome() {
@@ -59,10 +75,22 @@ function normalize(raw) {
           ? raw.settings.confirmPolicy
           : {}),
       },
+      autoDigest: {
+        ...base.settings.autoDigest,
+        ...(raw.settings && raw.settings.autoDigest && typeof raw.settings.autoDigest === 'object'
+          ? raw.settings.autoDigest
+          : {}),
+      },
       outlineAuto: {
         ...base.settings.outlineAuto,
         ...(raw.settings && raw.settings.outlineAuto && typeof raw.settings.outlineAuto === 'object'
           ? raw.settings.outlineAuto
+          : {}),
+      },
+      feishu: {
+        ...base.settings.feishu,
+        ...(raw.settings && raw.settings.feishu && typeof raw.settings.feishu === 'object'
+          ? raw.settings.feishu
           : {}),
       },
     },

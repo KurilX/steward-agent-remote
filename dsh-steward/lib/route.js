@@ -3,13 +3,101 @@
 // 走 ctx.connection.fetch.register —— 信任与鉴权由宿主 Connection 统一处理，
 // 所以面板拿到的请求已经是「已认证的 owner」请求。
 
-import { buildRows, buildDetail, detectAttention, attachDescendants } from './observe.js'
-import { draftOutline } from './outline.js'
+import { buildRows, buildDetail, detectAttention, attachDescendants, readEvents, readTitle, collectInteractions, readQuestionState, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
+import { generateOutline } from './outline.js'
+import { generateSessionSummaries } from './summary.js'
 import { answerQuestion, decideCard } from './act.js'
 import { qrSvg } from './qr.js'
-import { createStewardShare, errorText } from './share.js'
+import { createStewardShare, errorText, shareFailure, probeLiveshare } from './share.js'
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { spawn } from 'node:child_process'
+import { buildOverviewHtml, overviewOutputDir, renderOverview as defaultRenderOverview } from './overview.js'
 
 const PREFIX = '/api/steward'
+
+/**
+ * 一键打开总览图 / 打开所在文件夹（0.3.9）：
+ * 优先走宿主 desktopFiles 服务（桌面端用它自己的打开逻辑）；不可用或拒绝时
+ * 退回本机 OS 命令。只接受总览输出目录里的文件，不接受任意路径。
+ */
+async function openHostTarget(ctx, targetPath, action) {
+  const desktopFiles = ctx && typeof ctx.get === 'function' ? ctx.get('desktopFiles') : null
+  if (desktopFiles && typeof desktopFiles.open === 'function') {
+    let canOpen = true
+    try {
+      if (typeof desktopFiles.canOpen === 'function') canOpen = desktopFiles.canOpen() !== false
+    } catch {
+      canOpen = false
+    }
+    if (canOpen) {
+      try {
+        await desktopFiles.open(action === 'reveal' ? { path: targetPath, action: 'reveal' } : { path: targetPath }, NO_ABORT_SIGNAL)
+        return { via: 'desktopFiles' }
+      } catch (err) {
+        // desktopFiles 只接受它自己映射过的路径；宿主账号目录下的总览文件可能被拒，退回 OS 命令
+      }
+    }
+  }
+  const platform = process.platform
+  let command
+  let args
+  if (platform === 'win32') {
+    if (action === 'reveal') {
+      command = 'explorer.exe'
+      args = [`/select,"${targetPath}"`]
+    } else {
+      command = 'cmd.exe'
+      // 路径可能带空格：给 start 的标题位留空，路径自己加引号
+      args = ['/d', '/c', 'start', '', `"${targetPath}"`]
+    }
+  } else if (platform === 'darwin') {
+    command = 'open'
+    args = action === 'reveal' ? ['-R', targetPath] : [targetPath]
+  } else {
+    command = 'xdg-open'
+    args = action === 'reveal' ? [path.dirname(targetPath)] : [targetPath]
+  }
+  const child = spawn(command, args, { detached: true, stdio: 'ignore', windowsHide: true })
+  child.unref()
+  return { via: 'os' }
+}
+
+function rememberOverview(ledger, result) {
+  if (!result || result.ok !== true || typeof result.path !== 'string' || result.path === '') return
+  const record = {
+    path: result.path,
+    format: typeof result.format === 'string' ? result.format : '',
+    at: new Date().toISOString(),
+  }
+  try {
+    return ledger.mutate((state) => {
+      if (!state.settings || typeof state.settings !== 'object') state.settings = {}
+      state.settings.lastOverview = record
+    })
+  } catch {
+    return undefined
+  }
+}
+
+/** 没记录过 lastOverview 时，在总览目录里找最近生成的一份（兼容升级前已生成的文件）。 */
+function latestOverviewPath(dir) {
+  try {
+    const names = fs.readdirSync(dir).filter((name) => /^overview-.*\.(png|html)$/i.test(name))
+    if (names.length === 0) return ''
+    const files = names.map((name) => {
+      const full = path.join(dir, name)
+      let mtime = 0
+      try { mtime = fs.statSync(full).mtimeMs } catch { mtime = 0 }
+      return { full, mtime, png: /\.png$/i.test(name) }
+    })
+    files.sort((a, b) => (b.mtime - a.mtime) || (Number(b.png) - Number(a.png)))
+    return files[0].full
+  } catch {
+    return ''
+  }
+}
 
 function json(status, body) {
   return new Response(JSON.stringify(body), {
@@ -19,12 +107,20 @@ function json(status, body) {
 }
 
 /** 纯数据结果：HTTP 路由把它包成 Response，Typert Remote 直接返回它。 */
-function fail(message, code = 'steward/failed') {
-  return { ok: false, error: { code, message } }
+function fail(message, code = 'steward/failed', details) {
+  return { ok: false, error: details === undefined ? { code, message } : { code, message, details } }
 }
 
 function pass(value) {
   return { ok: true, value }
+}
+
+function fingerprint(value) {
+  try {
+    return createHash('sha1').update(JSON.stringify(value)).digest('hex').slice(0, 16)
+  } catch {
+    return String(Date.now())
+  }
 }
 
 /** 把主会话行补上它的 agent 子会话（带完整状态），形成「主会话 → 子会话」两层。 */
@@ -56,6 +152,25 @@ async function withChildren(ctx, rows) {
 /** 面板 op 的核心实现。HTTP 路由与 Typert Remote 共用。 */
 export function createOps(deps) {
   const { getCtx, ledger, confirms, getStewardId } = deps
+  // 0.4.0：飞书通道实例由 index.js 创建（全局单例），通过 deps.feishu 传进来；
+  // 同一个实例也负责把面板 op 的 handle 挂进 index.js 的桥，供卡片按钮/指令调用。
+  const feishu = deps.feishu ?? null
+
+  // 增量轮询状态（PRD FR-7 / T9）：cursor 只在内容变化时前进；
+  // fingerprints 记录「上一次被任何 snapshot 调用看到的内容」的键 → 串，用于计算 items / removed。
+  const delta = {
+    seq: 0,
+    cursor: null,
+    fingerprints: null,
+    primed: false,
+    history: new Map(),
+    suggestions: [],
+    shares: [],
+    suggestPool: [],
+  }
+  const HISTORY_LIMIT = 8
+  // 0.3.2：子会话往来卡片读取目标会话回复的缓存（避免 2s 刷新重复读整份大日志）
+  const interactionCache = new Map()
 
   async function entries() {
     return Object.values(ledger.snapshot().watch)
@@ -76,7 +191,7 @@ export function createOps(deps) {
     let suggestions = []
     try {
       const controller = ctx.get('sessionController')
-      const value = await controller.list({})
+      const value = await controller.list({}, NO_ABORT_SIGNAL)
       const items = Array.isArray(value?.items) ? value.items : []
       const watched = new Set(Object.keys(state.watch))
       suggestions = items
@@ -99,6 +214,8 @@ export function createOps(deps) {
     }
 
     let shares = []
+    let sharesError = null
+    let shareCapability = null
     try {
       const service = ctx.get('liveshareShares')
       if (service) {
@@ -109,29 +226,194 @@ export function createOps(deps) {
           sessionId: share.sessionId ?? null,
           sessionMode: share.sessionMode ?? null,
         }))
+      } else {
+        shareCapability = await probeLiveshare(service)
       }
-    } catch {
+    } catch (err) {
       shares = []
+      sharesError = `读取分享列表失败（阶段 list）：${errorText(err)}`
+      shareCapability = { available: false, stage: 'service-error', message: sharesError }
     }
 
     return {
       stewardId: state.settings.stewardId,
       settings: state.settings,
+      // 0.3.3：摘要条直接显示总管家自己的提纲全文（其它行的提纲仍只给首行，别整表都塞长文本）
+      stewardOutline: state.settings.stewardId && state.outline[state.settings.stewardId]
+        ? String(state.outline[state.settings.stewardId].outline ?? '')
+        : null,
       rows,
       suggestions,
       suggestPool: Object.values(state.suggest ?? {}),
       shares,
+      sharesError,
+      shareCapability,
+      // 0.3.13：常用会话汇总落库（自动生成与手动生成共用），刷新页面/重连后仍能看到最近一次结果。
+      summary: state.digest?.summary ?? null,
       outlineAuto: state.settings.outlineAuto,
       confirmStoreSize: confirms.size(),
+      // 0.4.0：飞书分享通道状态（只含可读状态，不含 Secret）
+      feishu: feishu ? feishu.status() : { state: 'unavailable' },
+    }
+  }
+
+  function currentFingerprints(value) {
+    const map = new Map()
+    const add = (prefix, row) => {
+      if (!row || typeof row !== 'object' || typeof row.sessionId !== 'string') return
+      map.set(prefix + row.sessionId, JSON.stringify(row))
+      for (const child of Array.isArray(row.children) ? row.children : []) {
+        if (child && typeof child === 'object' && typeof child.sessionId === 'string') {
+          map.set(prefix + row.sessionId + '#' + child.sessionId, JSON.stringify(child))
+        }
+      }
+    }
+    for (const row of value.rows) add('r:', row)
+    for (const item of value.suggestions ?? []) map.set('sg:' + (item?.sessionId ?? ''), JSON.stringify(item))
+    for (const share of value.shares ?? []) map.set('sh:' + (share?.shareId ?? ''), JSON.stringify(share))
+    for (const item of value.suggestPool ?? []) map.set('sp:' + (item?.sessionId ?? ''), JSON.stringify(item))
+    map.set('meta', JSON.stringify({
+      stewardId: value.stewardId,
+      settings: value.settings,
+      outlineAuto: value.outlineAuto,
+      sharesError: value.sharesError,
+    }))
+    map.set('so', JSON.stringify(value.stewardOutline ?? null))
+    map.set('sm', JSON.stringify(value.summary ?? null))
+    map.set('fs', JSON.stringify(value.feishu ?? null))
+    return map
+  }
+
+  function sameFingerprints(a, b) {
+    if (a.size !== b.size) return false
+    for (const [key, value] of a) {
+      if (b.get(key) !== value) return false
+    }
+    return true
+  }
+
+  function makeCursor(seq) {
+    return `c-${seq}`
+  }
+
+  function remember() {
+    if (!delta.cursor || !delta.fingerprints) return
+    delta.history.set(delta.cursor, {
+      fingerprints: new Map(delta.fingerprints),
+      suggestions: delta.suggestions,
+      shares: delta.shares,
+      suggestPool: delta.suggestPool,
+    })
+    while (delta.history.size > HISTORY_LIMIT) {
+      const oldest = delta.history.keys().next().value
+      delta.history.delete(oldest)
+    }
+  }
+
+  /**
+   * 全量快照 + 增量游标（PRD FR-7 / T9）：
+   * - 不带 since：返回完整 rows + 当前 cursor。
+   * - 带 since：返回 items（新增或变更的 rows）+ removed（被移除的 sessionId）+ 新 cursor；
+   *   未变化的旧条目不出现在 items，由客户端保留。
+   * - 状态无变化时 cursor 保持不变；有变化时前进；首次之后的再读也前进一次，建立稳定基线。
+   */
+  async function snapshotWithCursor(since) {
+    const value = await snapshot()
+    const next = currentFingerprints(value)
+    const prev = delta.fingerprints
+    const sinceStr = typeof since === 'string' ? since : ''
+
+    if (prev === null) {
+      delta.seq = 1
+      delta.fingerprints = next
+      delta.cursor = makeCursor(delta.seq)
+      delta.primed = false
+      delta.suggestions = value.suggestions
+      delta.shares = value.shares
+      delta.suggestPool = value.suggestPool
+      remember()
+      return { ...value, cursor: delta.cursor }
+    }
+
+    const changed = !sameFingerprints(prev, next)
+    if (changed || !delta.primed) {
+      delta.seq += 1
+      delta.fingerprints = next
+      delta.cursor = makeCursor(delta.seq)
+      delta.primed = true
+    }
+
+    const suggestionsChanged = JSON.stringify(delta.suggestions) !== JSON.stringify(value.suggestions)
+    const sharesChanged = JSON.stringify(delta.shares) !== JSON.stringify(value.shares)
+    const suggestPoolChanged = JSON.stringify(delta.suggestPool) !== JSON.stringify(value.suggestPool)
+    delta.suggestions = value.suggestions
+    delta.shares = value.shares
+    delta.suggestPool = value.suggestPool
+
+    // since 就是最新游标：内容没变 → 直接回空增量（不整表重发）
+    if (sinceStr && sinceStr === delta.cursor) {
+      remember()
+      return { cursor: delta.cursor, items: [], removed: [], confirmStoreSize: value.confirmStoreSize }
+    }
+    const base = sinceStr ? delta.history.get(sinceStr) : null
+    remember()
+
+    if (!base) {
+      // 首次加载 / 手动刷新 / 客户端游标已过期：回全量，让客户端重新对齐
+      return { ...value, cursor: delta.cursor }
+    }
+
+    const items = []
+    for (const row of value.rows) {
+      const old = base.fingerprints.get('r:' + row.sessionId)
+      if (old !== JSON.stringify(row)) {
+        items.push(row)
+        continue
+      }
+      const children = Array.isArray(row.children) ? row.children : []
+      const childChanged = children.some((child) => {
+        if (!child || typeof child !== 'object' || typeof child.sessionId !== 'string') return false
+        return base.fingerprints.get('r:' + row.sessionId + '#' + child.sessionId) !== JSON.stringify(child)
+      })
+      if (childChanged) items.push(row)
+    }
+    const alive = new Set(value.rows.map((row) => row.sessionId))
+    const removed = []
+    for (const key of base.fingerprints.keys()) {
+      if (!key.startsWith('r:') || key.includes('#')) continue
+      const id = key.slice(2)
+      if (!alive.has(id)) removed.push(id)
+    }
+
+    // 0.3.3：settings 变化（例如换总管家头像）时，增量里也要带上新 settings / stewardId，
+    // 否则客户端靠增量刷新永远看不到头像更新，只能等一次全量。
+    const metaChanged = base.fingerprints.get('meta') !== next.get('meta')
+    const outlineChanged = base.fingerprints.get('so') !== next.get('so')
+    const summaryChanged = base.fingerprints.get('sm') !== next.get('sm')
+    const feishuChanged = base.fingerprints.get('fs') !== next.get('fs')
+
+    return {
+      cursor: delta.cursor,
+      items,
+      removed,
+      ...(metaChanged ? { stewardId: value.stewardId, settings: value.settings, outlineAuto: value.outlineAuto } : {}),
+      ...(outlineChanged ? { stewardOutline: value.stewardOutline } : {}),
+      ...(summaryChanged ? { summary: value.summary } : {}),
+      ...(feishuChanged ? { feishu: value.feishu } : {}),
+      ...(suggestionsChanged ? { suggestions: value.suggestions } : {}),
+      ...(sharesChanged ? { shares: value.shares, sharesError: value.sharesError, shareCapability: value.shareCapability } : {}),
+      ...(suggestPoolChanged ? { suggestPool: value.suggestPool } : {}),
+      confirmStoreSize: value.confirmStoreSize,
     }
   }
 
   async function handle(op, body) {
     const ctx = getCtx()
+    const input = body && typeof body === 'object' ? body : {}
 
     switch (op) {
       case 'snapshot':
-        return pass(await snapshot())
+        return pass(await snapshotWithCursor(input.since))
 
       case 'watch.add': {
         const sessionId = String(body.sessionId ?? '').trim()
@@ -196,9 +478,9 @@ export function createOps(deps) {
       }
 
       case 'adopt': {
-        const sessionId = String(body.sessionId ?? '').trim()
-        const clear = body.clear === true
-        let token = typeof body.confirmToken === 'string' ? body.confirmToken : ''
+        const sessionId = String(input.sessionId ?? '').trim()
+        const clear = input.clear === true
+        let token = typeof input.confirmToken === 'string' ? input.confirmToken : ''
         if (token === '') {
           // 面板里是用户自己点的，视为已经确认过；仍然发一张并立刻用掉，
           // 保证「执行」这个动作在台账里记成 twice。
@@ -207,7 +489,33 @@ export function createOps(deps) {
         const check = confirms.consume(token, 'adopt')
         if (!check.ok) return fail(check.reason, 'steward/confirm-required')
         await ledger.mutate((s) => {
-          s.settings.stewardId = clear ? null : sessionId
+          if (clear) {
+            // OQ-4：取消总管家时保留在常用名单、取消置顶，不自动移出常用。
+            const previous = s.settings.stewardId
+            s.settings.stewardId = null
+            const entry = s.watch[sessionId] ?? (previous ? s.watch[previous] : null)
+            if (entry) entry.pinned = false
+            return
+          }
+          s.settings.stewardId = sessionId
+          const existing = s.watch[sessionId]
+          if (existing) {
+            // 已在 watch：置顶，保留别名/备注/顺序
+            existing.pinned = true
+          } else {
+            // OQ-3：maxWatch 上限对 adopt 豁免——总管家必须可见，且不挤掉已有条目。
+            s.watch[sessionId] = {
+              sessionId,
+              alias: null,
+              note: null,
+              addedAt: new Date().toISOString(),
+              addedBy: 'adopt',
+              order: Object.keys(s.watch).length,
+              pinned: true,
+              suggestReason: null,
+            }
+            if (s.suggest?.[sessionId]) delete s.suggest[sessionId]
+          }
         })
         await ledger.audit({
           action: 'adopt',
@@ -220,13 +528,28 @@ export function createOps(deps) {
 
       case 'detail': {
         const sessionId = String(body.sessionId ?? '').trim()
+        const events = await readEvents(ctx, sessionId)
         const detail = await buildDetail(ctx, sessionId, {
           turns: typeof body.turns === 'number' ? body.turns : 8,
           includeTools: body.includeTools === true,
+          events,
         })
         const attention = await detectAttention(ctx, sessionId)
         const stored = ledger.snapshot().outline[sessionId] ?? null
-        return pass({ ...detail, attention, outline: stored })
+        // 0.3.2：总管家对子会话做过什么（发了什么、子会话回了什么）按目标会话分组返回，
+        // 面板在总管家自己的回复下面列成可展开的卡片，不再混进总管家对话里。
+        const watch = ledger.snapshot().watch
+        const interactions = await collectInteractions(ctx, events, {
+          cache: interactionCache,
+          turns: detail.turns,
+          resolveName: async (targetId) => {
+            const alias = watch?.[targetId]?.alias
+            if (typeof alias === 'string' && alias.trim() !== '') return alias.trim()
+            const title = await readTitle(ctx, targetId, null)
+            return typeof title === 'string' && title.trim() !== '' ? title.trim() : targetId
+          },
+        })
+        return pass({ ...detail, attention, outline: stored, interactions })
       }
 
       case 'outline.save': {
@@ -248,11 +571,65 @@ export function createOps(deps) {
       }
 
       case 'outline.draft': {
-        // 面板里的「生成提纲」按钮：先给一版骨架，用户可改再存。
+        // 0.3.5：面板里的「生成提纲」按钮走真实模型总结（ctx.llm.stream），返回提纲文本给用户改后再保存。
         const sessionId = String(body.sessionId ?? '').trim()
-        const detail = await buildDetail(ctx, sessionId, { turns: 8, includeTools: false })
-        const attention = await detectAttention(ctx, sessionId)
-        return pass({ outline: draftOutline(detail, attention), turnsCovered: detail.turns[detail.turns.length - 1] ?? 0 })
+        if (sessionId === '') return fail('需要 sessionId')
+        try {
+          const result = await generateOutline(ctx, sessionId)
+          return pass({
+            outline: result.outline,
+            turnsCovered: result.turnsCovered,
+            provider: result.provider,
+            model: result.model,
+          })
+        } catch (err) {
+          return fail(`生成提纲失败：${err?.message ?? String(err)}`, 'steward/outline-failed')
+        }
+      }
+
+      case 'summary': {
+        // 0.3.7：按「大致情况 / 待拍板 / 待验收」三列汇总常用会话，内容由真实模型生成。
+        const state = ledger.snapshot()
+        const rows = await withChildren(ctx, await buildRows(ctx, await entries()))
+        // 只汇总顶层常用会话（子会话属于父会话的树，不单独占一行）
+        const targets = rows.map((row) => ({
+          sessionId: row.sessionId,
+          display: row.display || row.sessionId,
+          status: row.status,
+          modelLabel: row.model ? (row.model.label || [row.model.provider, row.model.model].filter(Boolean).join('/')) : '',
+          pendingQuestions: row.pendingQuestions ?? 0,
+          pendingCards: row.pendingCards ?? 0,
+          queueCount: row.queueCount ?? 0,
+          updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : null,
+        }))
+        if (targets.length === 0) return fail('常用名单还是空的，没有可汇总的会话', 'steward/summary-empty')
+        try {
+          const result = await generateSessionSummaries(ctx, targets, { anchorSessionId: state.settings.stewardId || targets[0].sessionId })
+          // 0.3.13：汇总结果落库，自动生成与手动生成写同一处；面板靠 snapshot 就能看到最新结果。
+          await ledger.mutate((s) => {
+            s.digest = s.digest && typeof s.digest === 'object' ? s.digest : {}
+            s.digest.summary = { ...result, generatedBy: 'manual' }
+          })
+          await ledger.audit({
+            action: 'summary',
+            target: state.settings.stewardId || 'steward',
+            after: { count: result.count, provider: result.provider, model: result.model, generatedAt: result.generatedAt },
+            confirmation: 'n/a',
+          })
+          return pass(ledger.snapshot().digest.summary)
+        } catch (err) {
+          return fail(`汇总失败：${err?.message ?? String(err)}`, 'steward/summary-failed')
+        }
+      }
+
+      case 'settings.autoDigest': {
+        // 0.3.13：设置里开关「自动生成提纲与汇总」；默认开启，关闭后回退手动按钮。
+        const enabled = body.enabled !== false
+        await ledger.mutate((s) => {
+          s.settings.autoDigest = { ...(s.settings.autoDigest && typeof s.settings.autoDigest === 'object' ? s.settings.autoDigest : {}), enabled }
+        })
+        await ledger.audit({ action: 'auto-digest', target: 'steward', after: { enabled }, confirmation: 'n/a' })
+        return pass(await snapshot())
       }
 
       case 'ask': {
@@ -260,15 +637,22 @@ export function createOps(deps) {
         const text = String(body.text ?? '')
         const mode = body.mode === 'steer' ? 'steer' : 'queue'
         if (text.trim() === '') return fail('消息不能为空')
+        // 可选自定义 requestId：飞书转进来的消息用它认领对应轮的回复（普通面板/工具不传，保持原样）
+        const customRequestId = typeof body.requestId === 'string' ? body.requestId.trim().slice(0, 120) : ''
         const controller = ctx.get('sessionController')
         try {
-          await controller.prompt({
-            requestId: `steward-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
-            sessionId,
-            mode,
-            content: [{ type: 'text', text }],
-            clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-          })
+          await controller.prompt(
+            {
+              requestId: customRequestId !== ''
+                ? customRequestId
+                : `steward-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+              sessionId,
+              mode,
+              content: [{ type: 'text', text }],
+              clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            },
+            NO_ABORT_SIGNAL,
+          )
         } catch (err) {
           return fail(`发送失败：${err?.code ?? ''} ${err?.message ?? String(err)}`)
         }
@@ -277,18 +661,62 @@ export function createOps(deps) {
       }
 
       case 'answer': {
-        const sessionId = String(body.sessionId ?? '').trim()
-        const callId = String(body.callId ?? '').trim()
+        const sessionId = String(input.sessionId ?? '').trim()
+        const callId = String(input.callId ?? '').trim()
         if (callId === '') return fail('需要 callId')
-        const raw = Array.isArray(body.answers) ? body.answers : []
+        const raw = Array.isArray(input.answers) ? input.answers : []
         const answers = raw.map((item) => ({
           id: String(item?.id ?? ''),
           selected: Array.isArray(item?.selected) ? item.selected.map(String) : [],
           ...(typeof item?.custom === 'string' && item.custom !== '' ? { custom: item.custom } : {}),
         }))
-        if (answers.length === 0) return fail('没有给出任何答案')
+        if (answers.length === 0) {
+          const result = { status: 'refused', message: '没有给出任何答案。', code: 'EMPTY_ANSWER' }
+          await ledger.audit({
+            action: 'answer',
+            target: sessionId,
+            after: { callId, status: result.status, count: 0 },
+            confirmation: 'once',
+          })
+          return pass(result)
+        }
+        // FR-21：提交前校验投影里该 callId 仍是 continued；open 直接 not-ready，不调用宿主 answer。
+        const currentState = await readQuestionState(ctx, sessionId, callId)
+        if (currentState === 'open') {
+          const result = {
+            status: 'not-ready',
+            message: '这个提问还处于 open（模型仍在跑、尚未挂起），不能提交；等它变成 continued 再答。',
+            code: 'NOT_READY',
+          }
+          await ledger.audit({
+            action: 'answer',
+            target: sessionId,
+            after: { callId, status: result.status, count: answers.length },
+            confirmation: 'once',
+          })
+          return pass(result)
+        }
+        if (currentState === 'missing' || currentState === 'settled') {
+          const result = {
+            status: 'stale',
+            message: '这个提问已经不在了（可能已经在原生界面被回答，或这一轮结束了）。',
+            code: 'STALE',
+          }
+          await ledger.audit({
+            action: 'answer',
+            target: sessionId,
+            after: { callId, status: result.status, count: answers.length },
+            confirmation: 'once',
+          })
+          return pass(result)
+        }
         const controller = ctx.get('sessionController')
-        const resolved = await controller.resolveAgent(sessionId)
+        let resolved
+        try {
+          resolved = await controller.resolveAgent(sessionId)
+        } catch (err) {
+          resolved = { error: { code: err?.code ?? 'RESOLVE_FAILED', message: err?.message ?? String(err) } }
+        }
         const result = await answerQuestion(ctx, resolved, callId, answers)
         await ledger.audit({
           action: 'answer',
@@ -317,6 +745,34 @@ export function createOps(deps) {
         return pass(result)
       }
 
+      case 'avatar.set': {
+        // 0.3.3：配置总管家头像。存成一行字符串：data:image base64 / http(s) 图片地址 / 短文字或 emoji。
+        // 不接受 svg（防脚本）、file:// 或超长 data URL。
+        const raw = Object.prototype.hasOwnProperty.call(input, 'avatar') ? input.avatar : ''
+        const value = raw === null || raw === undefined ? '' : String(raw).trim()
+        if (value === '') {
+          await ledger.mutate((s) => {
+            s.settings.stewardAvatar = null
+          })
+          await ledger.audit({ action: 'avatar', target: 'steward', after: { cleared: true }, confirmation: 'n/a' })
+          return pass(await snapshot())
+        }
+        if (value.length > 420000) {
+          return fail('头像太大了，请换一张小一点的图片（约 300KB 以内）')
+        }
+        const isDataImage = /^data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(value)
+        const isHttpUrl = /^https?:\/\/\S+$/i.test(value) && value.length <= 2048
+        const isShortText = Array.from(value).length <= 8 && !/^[a-z][a-z0-9+.-]*:/i.test(value)
+        if (!isDataImage && !isHttpUrl && !isShortText) {
+      return fail('头像只支持 http(s) 图片地址、data:image base64，或不超过 8 个字符的文字')
+        }
+        await ledger.mutate((s) => {
+          s.settings.stewardAvatar = value
+        })
+        await ledger.audit({ action: 'avatar', target: 'steward', after: { size: value.length }, confirmation: 'n/a' })
+        return pass(await snapshot())
+      }
+
       case 'model.set': {
         const sessionId = String(body.sessionId ?? '').trim()
         const provider = String(body.provider ?? '').trim()
@@ -328,32 +784,32 @@ export function createOps(deps) {
         }
         const check = confirms.consume(token, 'model')
         if (!check.ok) return fail(check.reason, 'steward/confirm-required')
-        const controller = ctx.get('sessionController')
         try {
-          const result = await controller.selectModel({
-            sessionId,
+          const result = await setSessionModel(ctx, sessionId, {
             provider,
             model,
             ...(typeof body.reasoningEffort === 'string' && body.reasoningEffort !== ''
               ? { reasoningEffort: body.reasoningEffort }
               : {}),
           })
+          if (!result.ok) return fail(result.message, result.code)
           await ledger.audit({
             action: 'model',
             target: sessionId,
-            after: { provider, model, selected: result?.selected },
+            after: { provider, model, selected: result.selected, kind: result.kind },
             confirmation: 'twice',
           })
-          return pass({ selected: result?.selected ?? null, note: '宿主同时更新了全局默认模型' })
+          return pass({ selected: result.selected ?? null, kind: result.kind, note: result.note })
         } catch (err) {
           return fail(`切换失败：${err?.code ?? ''} ${err?.message ?? String(err)}`)
         }
       }
 
       case 'model.catalog': {
-        const controller = ctx.get('sessionController')
+        // 宿主没有 sessionController.modelCatalog；真实入口是 modelController.catalog()
+        // （@deepseek-ai/dsh-api-settings-controller，Remote 名 models/catalog）。
         try {
-          const catalog = await controller.modelCatalog()
+          const catalog = await readModelCatalog(ctx)
           return pass({
             default: catalog?.default ?? null,
             groups: (catalog?.groups ?? []).map((group) => ({
@@ -370,30 +826,60 @@ export function createOps(deps) {
 
       case 'share.create': {
         const service = ctx.get('liveshareShares')
-        if (!service) return fail('这个 profile 没装 liveshare 能力')
+        if (!service) {
+          const result = shareFailure(
+            'steward/liveshare-unavailable',
+            'liveshare 能力未安装或未启用（liveshareShares 服务当前不可见）；请到插件页确认 liveshare 已安装并启用。',
+            'no-service',
+          )
+          await ledger.audit({
+            action: 'share',
+            target: 'none',
+            after: { ok: false, stage: 'no-service', code: result.error.code },
+            confirmation: 'n/a',
+          })
+          return result
+        }
         const stewardId = getStewardId()
-        if (!stewardId) return fail('还没设总管家')
-        const mode = body.sessionMode === 'write' ? 'write' : 'view'
-        const ttlMinutes = typeof body.ttlMinutes === 'number' ? body.ttlMinutes : 720
-        let token = typeof body.confirmToken === 'string' ? body.confirmToken : ''
+        if (!stewardId) {
+          return shareFailure('steward/no-steward', '还没设总管家（阶段 steward）；先选一个会话做总管家。', 'steward')
+        }
+        const mode = input.sessionMode === 'write' ? 'write' : 'view'
+        const ttlMinutes = typeof input.ttlMinutes === 'number' ? input.ttlMinutes : 720
+        let token = typeof input.confirmToken === 'string' ? input.confirmToken : ''
         if (token === '') token = confirms.issue('share', { mode, ttlMinutes })
         const check = confirms.consume(token, 'share')
         if (!check.ok) return fail(check.reason, 'steward/confirm-required')
         try {
           const result = await createStewardShare({ service, ledger, stewardId, mode, ttlMinutes, logger: deps.logger })
-          if (!result.ok) return fail(result.error.message, result.error.code)
+          if (!result.ok) {
+            await ledger.audit({
+              action: 'share',
+              target: 'none',
+              after: { ok: false, stage: result.error.details?.stage ?? 'unknown', code: result.error.code },
+              confirmation: 'twice',
+            })
+            return result
+          }
           const { created, capabilities, warnings, others } = result
           await ledger.audit({
             action: 'share',
             target: created?.shareId ?? 'unknown',
-            after: { mode, ttlMinutes, sessions: others.length, capabilities, warnings },
+            after: { ok: true, stage: 'done', mode, ttlMinutes, sessions: others.length, capabilities, warnings },
             confirmation: 'twice',
           })
           const link = created?.link ?? ''
           const qr = link === '' ? null : await qrSvg(link, {}, deps.logger)
           return pass({ link, shareId: created?.shareId ?? '', qr, capabilities, warnings, snapshot: await snapshot() })
         } catch (err) {
-          return fail(`创建失败：${errorText(err)}`)
+          const failed = shareFailure('steward/liveshare-failed', `创建失败：${errorText(err)}`, 'create')
+          await ledger.audit({
+            action: 'share',
+            target: 'none',
+            after: { ok: false, stage: 'create', code: failed.error.code },
+            confirmation: 'twice',
+          })
+          return failed
         }
       }
 
@@ -407,22 +893,184 @@ export function createOps(deps) {
 
       case 'share.stop': {
         const service = ctx.get('liveshareShares')
-        if (!service) return fail('这个 profile 没装 liveshare 能力')
-        const shareId = String(body.shareId ?? '').trim()
+        if (!service) {
+          const result = shareFailure(
+            'steward/liveshare-unavailable',
+            'liveshare 能力未安装或未启用（liveshareShares 服务当前不可见）；请到插件页确认 liveshare 已安装并启用。',
+            'no-service',
+          )
+          await ledger.audit({
+            action: 'share',
+            target: String(input.shareId ?? ''),
+            after: { ok: false, stopped: false, stage: 'no-service', code: result.error.code },
+            confirmation: 'n/a',
+          })
+          return result
+        }
+        const shareId = String(input.shareId ?? '').trim()
         if (shareId === '') return fail('需要 shareId')
         try {
           await service.stop({ shareId })
-          await ledger.audit({ action: 'share', target: shareId, after: { stopped: true }, confirmation: 'n/a' })
+          await ledger.audit({ action: 'share', target: shareId, after: { stopped: true, stage: 'stop' }, confirmation: 'n/a' })
           return pass(await snapshot())
         } catch (err) {
-          return fail(`停止失败：${err?.message ?? String(err)}`)
+          const failed = shareFailure('steward/liveshare-failed', `停止失败（阶段 stop）：${err?.message ?? String(err)}`, 'stop')
+          await ledger.audit({
+            action: 'share',
+            target: shareId,
+            after: { ok: false, stopped: false, stage: 'stop', code: failed.error.code },
+            confirmation: 'n/a',
+          })
+          return failed
         }
+      }
+
+      case 'share.probe': {
+        const service = ctx.get('liveshareShares')
+        return pass(await probeLiveshare(service))
+      }
+
+      // ── 0.4.0：飞书分享 / 绑定操控 ──
+
+      case 'feishu.status':
+        if (!feishu) return fail('飞书通道未初始化', 'steward/feishu-unavailable')
+        return pass(feishu.status())
+
+      case 'feishu.configure': {
+        if (!feishu) return fail('飞书通道未初始化', 'steward/feishu-unavailable')
+        const result = await feishu.configure({
+          appId: input.appId,
+          appSecret: input.appSecret,
+          domain: input.domain,
+        })
+        await ledger.audit({
+          action: 'feishu-configure',
+          target: 'feishu',
+          after: { appId: typeof input.appId === 'string' ? input.appId.slice(0, 40) : '(unchanged)', domain: input.domain ?? '(unchanged)', hasSecret: typeof input.appSecret === 'string' && input.appSecret !== '' },
+          confirmation: 'once',
+        })
+        if (!result.ok) return fail(result.message, result.code)
+        return pass({
+          ...result,
+          snapshot: await snapshot(),
+        })
+      }
+
+      case 'feishu.connect': {
+        if (!feishu) return fail('飞书通道未初始化', 'steward/feishu-unavailable')
+        const result = await feishu.connect()
+        if (!result.ok) return fail(result.message, result.code)
+        return pass({ ...result, snapshot: await snapshot() })
+      }
+
+      case 'feishu.disconnect': {
+        if (!feishu) return fail('飞书通道未初始化', 'steward/feishu-unavailable')
+        const result = await feishu.disconnect()
+        return pass({ ...result, snapshot: await snapshot() })
+      }
+
+      case 'feishu.bindCode': {
+        if (!feishu) return fail('飞书通道未初始化', 'steward/feishu-unavailable')
+        const result = await feishu.issueBindCode()
+        await ledger.audit({ action: 'feishu-bind-code', target: 'feishu', after: { expiresAt: result.expiresAt }, confirmation: 'n/a' })
+        return pass(result)
+      }
+
+      // 0.4.2：扫码创建机器人（设备注册）。Secret 只落在网关里，不经过面板与审计。
+      case 'feishu.qr.start': {
+        if (!feishu) return fail('飞书通道未初始化', 'steward/feishu-unavailable')
+        if (typeof feishu.startQr !== 'function') return fail('飞书通道不支持扫码创建机器人', 'steward/feishu-qr-unavailable')
+        const result = await feishu.startQr({ domain: input.domain })
+        await ledger.audit({ action: 'feishu-qr-start', target: 'feishu', after: { ok: result.ok === true, domain: input.domain ?? '(current)' }, confirmation: 'once' })
+        if (!result.ok) return fail(result.message, result.code)
+        return pass({ ...result, snapshot: await snapshot() })
+      }
+
+      case 'feishu.qr.cancel': {
+        if (!feishu) return fail('飞书通道未初始化', 'steward/feishu-unavailable')
+        if (typeof feishu.cancelQr !== 'function') return fail('飞书通道不支持扫码创建机器人', 'steward/feishu-qr-unavailable')
+        const result = feishu.cancelQr()
+        await ledger.audit({ action: 'feishu-qr-cancel', target: 'feishu', confirmation: 'n/a' })
+        return pass({ ...result, snapshot: await snapshot() })
+      }
+
+      case 'feishu.unbind': {
+        if (!feishu) return fail('飞书通道未初始化', 'steward/feishu-unavailable')
+        const result = await feishu.unbind()
+        await ledger.audit({ action: 'feishu-unbind', target: 'feishu', confirmation: 'n/a' })
+        return pass({ ...result, snapshot: await snapshot() })
+      }
+
+      case 'feishu.reset': {
+        if (!feishu) return fail('飞书通道未初始化', 'steward/feishu-unavailable')
+        const result = await feishu.reset()
+        await ledger.audit({ action: 'feishu-reset', target: 'feishu', confirmation: 'once' })
+        return pass({ ...result, snapshot: await snapshot() })
+      }
+
+      case 'feishu.push': {
+        if (!feishu) return fail('飞书通道未初始化', 'steward/feishu-unavailable')
+        const result = await feishu.push({ sessionId: input.sessionId })
+        await ledger.audit({
+          action: 'feishu-push',
+          target: typeof input.sessionId === 'string' ? input.sessionId : 'panel',
+          after: { ok: result.ok === true, sent: result.sent ?? 0 },
+          confirmation: 'n/a',
+        })
+        if (!result.ok) return fail(result.message, result.code)
+        return pass(result)
+      }
+
+      case 'overview': {
+        const state = ledger.snapshot()
+        const rows = await withChildren(ctx, await buildRows(ctx, await entries()))
+        for (const row of rows) {
+          const stored = state.outline[row.sessionId]
+          row.outline = stored?.outline ? String(stored.outline) : null
+          row.outlineFirstLine = stored?.outline
+            ? String(stored.outline).split('\n').find((line) => line.trim() !== '')?.trim().slice(0, 40) ?? null
+            : null
+        }
+        const html = buildOverviewHtml(rows, {
+          title: '总管家总览',
+          viewer: input.viewer === true,
+          readOnly: input.readOnly === true,
+          now: Date.now(),
+        })
+        return pass({ html, generatedAt: new Date().toISOString() })
       }
 
       case 'image.render': {
         const rows = await buildRows(ctx, await entries())
-        const result = await deps.renderOverview(rows, { format: body.format === 'html' ? 'html' : 'png', ctx })
+        const render = typeof deps.renderOverview === 'function' ? deps.renderOverview : defaultRenderOverview
+        const result = await render(rows, { format: input.format === 'html' ? 'html' : 'png', ctx })
+        await rememberOverview(ledger, result)
         return pass(result)
+      }
+
+      case 'overview.open': {
+        // 0.3.9：一键打开最近一次总览图（action=open）或打开所在文件夹（action=reveal）
+        const action = input.action === 'reveal' ? 'reveal' : 'open'
+        const state = ledger.snapshot()
+        const last = state.settings && state.settings.lastOverview ? state.settings.lastOverview : null
+        const rawPath = typeof input.path === 'string' && input.path.trim() !== '' ? input.path.trim() : (last && typeof last.path === 'string' ? last.path : '')
+        // 只允许打开总览输出目录里的文件，不能变成任意路径打开器
+        const dir = path.resolve(overviewOutputDir())
+        const fallback = rawPath === '' ? latestOverviewPath(dir) : ''
+        const resolved = rawPath !== '' ? path.resolve(rawPath) : (fallback !== '' ? path.resolve(fallback) : '')
+        if (resolved === '') {
+          return fail('还没有生成过总览图，先在「更多」页点「导出总览图」', 'steward/overview-missing')
+        }
+        if (resolved !== dir && !resolved.startsWith(dir + path.sep)) {
+          return fail('只能打开总览目录里的文件', 'steward/overview-denied')
+        }
+        if (!fs.existsSync(resolved)) return fail(`总览文件不存在：${resolved}`, 'steward/overview-missing')
+        try {
+          const opened = await openHostTarget(ctx, resolved, action)
+          return pass({ opened: true, path: resolved, action, via: opened.via })
+        } catch (err) {
+          return fail(`打开失败：${err?.message ?? String(err)}`, 'steward/overview-open-failed')
+        }
       }
 
       default:
@@ -436,6 +1084,8 @@ export function createOps(deps) {
 export function createRoute(deps) {
   const { getCtx } = deps
   const { handle } = createOps(deps)
+  // 0.4.0：飞书通道通过 deps.opsRef 拿到面板 op 的 handle（与 HTTP 面板同一套逻辑）
+  if (deps.opsRef && typeof deps.opsRef === 'object') deps.opsRef.handle = handle
 
   return function register() {
     const ctx = getCtx()
