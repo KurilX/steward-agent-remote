@@ -9,6 +9,7 @@ import { createRemote } from './lib/remote.js'
 import { renderOverview } from './lib/overview.js'
 import { createAutoNotify } from './lib/notify.js'
 import { createAutoDigest } from './lib/autodigest.js'
+import { createPlanner } from './lib/planner.js'
 import { createFeishuGateway } from './lib/feishu.js'
 
 export const name = 'steward'
@@ -33,6 +34,7 @@ export function apply(ctx, config) {
   // ── 0.4.0：飞书分享通道（全局一个；面板与工具共用）──
   // 它调用面板 op 时走 opsRef.handle（由面板 route 的 createOps 填充），保证与面板同一套逻辑。
   const opsRef = { handle: null }
+  const planner = createPlanner({ ledger, getCtx, logger, handle: (op, body) => opsRef.handle(op, body) })
   const feishu = createFeishuGateway({
     getCtx,
     ledger,
@@ -49,6 +51,7 @@ export function apply(ctx, config) {
     const offSession = ctx.on('session/event', (session, event) => {
       try {
         feishu.onSessionEvent?.(session, event)
+        planner.onEvent(session, event)
       } catch (err) {
         logger?.warn?.(`steward: feishu relay event failed: ${err?.message ?? String(err)}`)
       }
@@ -86,6 +89,7 @@ export function apply(ctx, config) {
   // ── 面板接口（桌面端 HTTP）──
   ctx.effect(() => {
     const register = createRoute({
+      planner,
       getCtx,
       ledger,
       confirms,
@@ -98,9 +102,12 @@ export function apply(ctx, config) {
     return register()
   }, 'steward: panel route')
 
+  ctx.effect(() => planner.start(), 'steward: planner')
+
   // ── 面板接口（Typert Remote：手机 Liveshare viewer 用这一条；桌面端也能用）──
   ctx.effect(() => {
     const register = createRemote({
+      planner,
       getCtx,
       ledger,
       confirms,
@@ -131,6 +138,7 @@ export function apply(ctx, config) {
           '你是这台机器上的「总管家」。用户把一批常用会话交给你盯着。',
           '回答任何「它们现在怎么样 / 在忙什么 / 卡在哪 / 有什么要拍板」之前，先调 steward_overview 拿事实，不要凭印象编。',
           '用户要求汇总常用会话、问各会话在干啥 / 什么情况时：调 steward_summary（内容由模型生成，不要自己写脚本拼），结果会自动落库、面板摘要页刷新后仍能看到同一份；把返回的 Markdown 表格原样贴给用户。表格每个常用会话一行，列固定为「大致情况 / 待拍板 / 待验收」；没有的就写「无」，不要编。',
+          '用户要求记待办、备忘或登记待验收时，用 steward_memo 的 add，kind 分别为 todo、review。交付一项明确需要用户验收的成果时，记录产物位置及检查方法。先 list 避免重复，只有用户可以勾选完成或验收。',
           '要深入某一条就用 steward_detail；要写提纲用 steward_outline（generate 让模型总结 → 可改 → save 落库）。提纲固定「目标 / 已完成 / 正在做 / 阻碍」四节，每节按实际项目分点：每个项目单独一行、以「- 【项目名】」开头；不同项目不要合并在同一行或同一句里，只有同一个项目下的子任务或同一件事的子集才能合并。',
           '会话里挂着提问就用 steward_answer 代答（answers 的条数、id 必须跟 detail 里的 questions 对上）；挂着行动卡就用 steward_decide 按。',
           '收到标着「[自动通知]」的消息时，说明常用会话刚完成了一轮：先用 steward_detail 看最新事实，再用一两句话向用户总结进展；没有新进展就简短带过，不要重复打扰。',

@@ -2,6 +2,8 @@
 // 总览图：先写一份 HTML（一定能开），再尝试用 officeKit 把 DOCX 渲染成 PNG。
 // 渲染失败就把失败原因如实带回去降级成 HTML，绝不假装成功。
 
+import { timeline } from './board.js'
+import { snapshotPoster } from './poster.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -148,6 +150,12 @@ export function buildOverviewDocx(rows, meta = {}) {
       .map((width) => `<w:gridCol w:w="${width}"/>`)
       .join('')}</w:tblGrid>${tableRows.join('')}</w:tbl>`,
     para('', { spacing: 120 }),
+    para('项目思维导图', {bold:true, size:24}),
+    ...rows.map(r=>para('总管家 → '+r.display+' → '+(r.lastLine || '暂无进展').slice(0,90))),
+    ...['todo','review'].flatMap(kind=>[para(kind==='todo'?'待办':'待验收',{bold:true,size:24}),
+      ...(meta.memos || []).filter(m=>m.kind===kind&&!m.doneAt).map(m=>para('□ '+m.text))]),
+    para('工作时间线',{bold:true,size:24}),
+    ...timeline(rows,meta.jobs).slice(0,8).map(e=>para(new Date(e.at).toLocaleString('zh-CN')+' · '+e.label+' · '+e.title)),
     para(meta.footer ?? '', { size: 14, color: '8A94A6' }),
   ].join('')
 
@@ -250,6 +258,77 @@ function outlineBodyHtml(outline) {
   }
   return `<div class="outline-sections">${parts.join('')}</div>`
 }
+const boardStyle = `
+*{box-sizing:border-box}body{background:#eef3f7;color:#1a3145;font:15px/1.65 "Microsoft YaHei UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:1200px;padding:22px}.mast{background:radial-gradient(ellipse at 95% 0,#205b62,transparent 62%),#112d41;border-radius:23px;color:white;padding:25px 30px;box-shadow:0 9px 22px #15334d14}
+.mast h1{font-size:29px;font-weight:700;letter-spacing:1px}.eyebrow{font:600 12px/1.6 Consolas,monospace;color:#86e0d3;letter-spacing:2px}
+.mast .sub{color:#c0d6e1}.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;border-top:1px solid #ffffff30;padding-top:16px;margin-top:18px}
+.stats span{color:#c2d9e1;font-size:14px}.stats b{display:block;color:white;font:600 30px/1.15 "Segoe UI",sans-serif}.stats span:nth-child(2) b{color:#74e2c5}.stats span:nth-child(3) b{color:#ffd186}
+.grid{gap:16px;margin-top:16px}.card{padding:20px;border:1px solid #dfe8ed;border-radius:18px;box-shadow:0 3px 7px #14304706;overflow-wrap:anywhere}
+.card h2{font-size:18px;display:flex;align-items:center;gap:10px;margin-bottom:16px}.card h2:before{content:"";width:5px;height:18px;background:#14897f;border-radius:5px}
+.card.amber h2:before{background:#e19c3c}.card.violet h2:before{background:#7761c7}
+.tree{display:grid;grid-template-columns:120px minmax(0,1fr);align-items:center}
+.root{background:#14364d;color:#fff;text-align:center;border-radius:12px;padding:14px 0;font-weight:bold}
+.branches{position:relative;padding-left:25px}.branches:before{content:"";position:absolute;top:50%;left:0;width:26px;border-top:2px solid #b3c6d1}
+.branch{position:relative;padding:6px 0 6px 25px;display:grid;grid-template-columns:minmax(130px,25%) minmax(0,1fr);align-items:center;--tone:#26867c;--tint:#edf8f4}
+.branch:nth-child(3n+2){--tone:#5066aa;--tint:#eff3ff}.branch:nth-child(3n){--tone:#946321;--tint:#fff6e6}
+.branch:before{content:"";position:absolute;left:0;top:0;bottom:0;border-left:2px solid #b3c6d1}
+.branch:first-child:before{top:50%}.branch:last-child:before{bottom:50%}
+.branch:after{content:"";position:absolute;left:0;top:50%;width:25px;border-top:2px solid #b3c6d1}
+.node{padding:10px 13px;background:var(--tint);border-left:4px solid var(--tone);border-radius:10px;color:var(--tone);font-weight:700}
+.node small,.memo small{display:block;font-weight:400}.leaf{position:relative;margin-left:18px;padding:8px 12px;border-radius:10px;border:1px solid #dbe7ee;font-size:14px}
+.leaf:before{content:"";position:absolute;top:50%;left:-19px;width:18px;border-top:2px solid #c1d2dc}
+.leaf b,.memo small{color:var(--tone,#667d8d);font-size:13px}.leaf p{margin:2px 0}
+.event{display:grid;grid-template-columns:108px minmax(0,1fr);gap:12px}.event time{font:600 14px/1.8 Consolas,monospace;color:#526c7d}
+.event>div{padding:0 0 14px 18px;position:relative;border-left:2px solid #d6e7eb}.event:last-child>div{padding-bottom:0}
+.event>div:before{content:"";width:10px;height:10px;border-radius:50%;background:#158779;box-shadow:0 0 0 4px #e0f4f0;position:absolute;top:7px;left:-6px}
+.event p{margin:3px 0;font-size:14px;color:#52677b;white-space:pre-line}.event em{font-size:12px;font-style:normal;color:#146959;background:#e2f5ef;border-radius:6px;padding:3px 7px;margin-right:8px}
+.memo{padding:9px 0;border-top:1px solid #e5ecf1;display:flex;gap:11px}.memo:before{content:"";margin-top:5px;flex:none;width:13px;height:13px;border:2px solid #83aaa6;border-radius:5px}.amber .memo:before{border-color:#d6a15e}
+.role{margin:16px 0}.empty{color:#63788d}.item h3{font-size:15px}.meta{font-size:13px}
+@media(max-width:700px){.wrap{padding:10px}.mast,.card{padding:15px}.tree,.branch{display:block}.leaf{margin:6px 0}.leaf:before,.branches:before{display:none}.branches{padding-left:10px}.branch{padding-left:15px}.branch:after{width:15px}.branch:first-child:before{top:0}.stats{gap:4px}.stats span{font-size:12px}.stats b{font-size:24px}.event{grid-template-columns:64px minmax(0,1fr)}.event time{font-size:12px}.mast h1{font-size:23px}}
+`
+
+function boardHtml(list, meta, now, title) {
+  const esc = xmlEscape
+  const short = (value,n=125) => {
+    const text = String(value || '').replace(/\s+/g,' ').trim()
+    return esc(text.length>n ? text.slice(0,n)+'…' : text)
+  }
+  const stamp = ms => new Date(ms).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false})
+  const todos = (meta.memos || []).filter(m=>!m.doneAt)
+  const todo = todos.filter(m=>m.kind==='todo')
+  const review = todos.filter(m=>m.kind==='review')
+  const jobs = meta.jobs || []
+  const planned = jobs.filter(j=>j.status==='planned')
+  const stats = [['常用会话',list.length],['运行中',list.filter(r=>r.running || r.status==='working').length],
+    ['待拍板',list.filter(r=>r.status==='needs-you'||r.pendingItems?.length).length],['待办',todo.length],['待验收',review.length]]
+  const mast = '<header class="mast"><div class="eyebrow">STEWARD &nbsp; / &nbsp; WORKSPACE</div><h1>'+esc(title)+'</h1><div class="sub">'+
+    esc(new Date(now).toLocaleString('zh-CN'))+' 更新'+(meta.summaryTime?'　·　最近汇总 '+esc(stamp(meta.summaryTime)):'')+'</div><div class="stats">'+
+    stats.map(([k,v])=>'<span><b>'+v+'</b>'+k+'</span>').join('')+'</div></header>'
+  const card = (name,body,cls='')=>'<section class="card '+cls+'"><h2>'+name+'</h2>'+(body||'<div class="empty">暂无记录</div>')+'</section>'
+  const tree = list.map(row=>{
+    const sections = parseOutlineSections(row.outline)?.sections || []
+    const section = k=>sections.find(s=>s.key===k)?.text
+    const links = (row.children || []).map(c=>[c.label || c.display || c.sessionId,statusLabel(c.status)].join(' · ')).join('　/　')
+    const lines = [['目标',section('goal')],['进展',row.brief?.situation || section('doing') || section('done') || row.lastLine],
+      ['阻碍',section('blocked')],['待决',row.pendingSummary?.join('；') || row.brief?.decisions],['子任务',links]]
+      .filter(([,v])=>v && !/^(无|暂无|—)[。！]?$/.test(v))
+    return '<div class="branch"><div class="node">'+esc(row.display || row.sessionId)+'<small>'+esc(statusLabel(row.status))+' · '+esc(formatWhen(row.updatedAt,now))+'</small></div><div class="leaf">'+
+      (lines.map(([k,v])=>'<p><b>'+k+'　</b>'+short(v,meta.poster?105:340)+'</p>').join('') || short(row.model?.label || '暂无进展记录'))+'</div></div>'
+  }).join('')
+  function checklist(items) {
+    return items.slice(0,meta.poster?6:items.length).map(m=>'<div class="memo"><div><small>'+esc(m.project || m.source)+'</small>'+short(m.text,meta.poster?105:1600)+'</div></div>').join('')+
+      (meta.poster && items.length>6 ? '<small>另有 '+(items.length-6)+' 项，详见清单</small>':'')
+  }
+  const events = timeline(list,jobs).map(e=>e.label==='最近活动' && meta.poster ? {...e,note:''} : e)
+  const line = (at,label,name,note)=>'<div class="event"><time>'+esc(stamp(at))+'</time><div><em>'+esc(label)+'</em><strong>'+short(name,120)+'</strong>'+(note?'<p>'+short(note,meta.poster?140:600)+'</p>':'')+'</div></div>'
+  const content = card('项目思维导图',tree?'<div class="tree"><div class="root">总管家</div><div class="branches">'+tree+'</div></div>':'','span2')+
+    card('待办 · '+todo.length,checklist(todo))+card('待验收 · '+review.length,checklist(review),'amber')+
+    card('工作时间线',events.slice(0,meta.poster?7:24).map(e=>line(e.at,e.label,e.title,e.note)).join(''),'span2 violet')+
+    (planned.length?card('接下来 · 排班表',planned.slice(0,meta.poster?4:planned.length).map(j=>line(j.at,'计划',j.text)).join(''),'span2'):'')
+  return {mast,content}
+}
+
 const OVERVIEW_STYLE = `
 body{font:15px/1.65 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;margin:0;color:#1B1F24;background:#F5F6F8}
 body.dark{color:#E8EAED;background:#16181C}
@@ -382,19 +461,18 @@ export function buildOverviewHtml(rows, meta = {}) {
     : list.map((row) => progressBlock(row, now)).join('\n')
   const pendingHtml = pendingBlock(list, now)
   const title = meta.title ?? '总管家总览'
-  return `<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${xmlEscape(title)}</title><style>${OVERVIEW_STYLE}</style></head>
-<body><div class="wrap">
-<h1>${xmlEscape(title)}</h1>
-<div class="sub">${new Date(now).toLocaleString('zh-CN')} · 共 ${list.length} 个常用会话 · 提纲全文、执行进度与待拍板事项</div>
-<div class="role">${xmlEscape(roleText)}</div>
-<div class="grid">
+  const board = boardHtml(list,meta,now,title)
+  const sections = meta.poster ? '' : `
   <section class="card span2" aria-label="任务提纲"><h2>任务提纲</h2>${outlineHtml}</section>
   <section class="card" aria-label="执行进度"><h2>执行进度</h2>${progressHtml}</section>
-  <section class="card" aria-label="待拍板事项"><h2>待拍板</h2>${pendingHtml}</section>
-</div>
-<p class="foot">由 dsh-steward 生成。状态口径：运行中=working / 等你拍板=needs-you / 排队中=queued / 空闲=idle / 已休眠=cold。</p>
+  <section class="card" aria-label="待拍板事项"><h2>待拍板</h2>${pendingHtml}</section>`
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${xmlEscape(title)}</title><style>${OVERVIEW_STYLE}${boardStyle}</style></head>
+<body><div class="wrap">
+${board.mast}
+<div class="grid">${board.content}${sections}</div>
+${meta.poster ? '<p class="foot">DSH　/　总管家　 · 　近期动态与事项摘录　 · 　完整记录见面板</p>' : '<div class="role">'+xmlEscape(roleText)+'</div>'}
 </div></body></html>`
 }
 
@@ -444,9 +522,10 @@ export function overviewOutputDir() {
  */
 export async function renderOverview(rows, options = {}) {
   const wantPng = options.format !== 'html'
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 23)
   const dir = overviewOutputDir()
   const meta = {
+    jobs:options.jobs, memos:options.memos, summaryTime:options.summaryTime,
     title: '总管家总览',
     subtitle: `${new Date().toLocaleString('zh-CN')} · 共 ${rows.length} 个常用会话`,
     footer: '由 dsh-steward 生成。状态口径：working=在跑 / needs-you=等人拍板 / queued=排队 / idle=空闲 / cold=休眠。',
@@ -465,13 +544,19 @@ export async function renderOverview(rows, options = {}) {
     return { ok: true, path: htmlFile, format: 'html', message: `总览已生成为 HTML：${htmlFile}` }
   }
 
+  const output = path.join(dir, 'overview-'+stamp+'.png')
+  let error
+  try {
+    await snapshotPoster(buildOverviewHtml(rows,{...meta,poster:true}),output)
+    return {ok:true,format:'png',path:output,message:'总览图已生成：'+output}
+  } catch (err) { error = String(err.message || '').split('\n')[0].slice(0,100) }
   const officeKit = options.ctx?.get?.('officeKit')
   if (!officeKit?.renderImages) {
     return {
       ok: true,
       path: htmlFile,
       format: 'html',
-      message: `这个 profile 没有 officeKit，PNG 生成不了，已降级成 HTML：${htmlFile}`,
+      message: `图片导出不可用（${error}），已生成完整 HTML：${htmlFile}`,
     }
   }
 

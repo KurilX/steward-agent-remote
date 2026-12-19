@@ -8,7 +8,7 @@ import { resolveOutlineModel, resolveLlmService } from './outline.js'
 
 const SUMMARY_TIMEOUT_MS = 90_000
 const SUMMARY_DETAIL_TURNS = 6
-const MATERIAL_PER_SESSION = 1400
+const MATERIAL_PER_SESSION = 2800
 
 export const SUMMARY_COLUMNS = ['会话', '状态', '活跃时间', '大致情况', '待拍板', '待验收']
 
@@ -41,9 +41,9 @@ const SUMMARY_SYSTEM_PROMPT = [
   '{"rows":[{"sessionId":"会话 id","situation":"大致情况","decisions":"待拍板","acceptance":"待验收"}]}',
   '要求：',
   '- 每个输入会话恰好一行，sessionId 必须原样照抄；不要增加、合并或遗漏会话。',
-  '- situation（大致情况）：这个会话最近在做什么、做到哪一步，一两句话，60 字以内。',
-  '- decisions（待拍板）：现在需要用户拍板/回答/确认的事；没有就写「无」。',
-  '- acceptance（待验收）：已经做完、等用户验收/查看结果的事；没有就写「无」。',
+  '- situation（大致情况）：先点明项目和交付目标，再写实际进展、验证证据及下一步。标明卡点，避免只说正在处理，140 字以内。',
+  '- decisions（待拍板）：只写尚未解决的具体问题、可选项和影响，已回答的不再列出；没有就写「无」。',
+  '- acceptance（待验收）：写明待验收的产物位置、检查方法与期望结果，区分已测和未测；没有就写「无」。',
   '- 只能依据给出的素材，不要编造素材里没有的进展、数字或链接。',
   '- 三个字段都是纯文本，不要放换行符；不要用 Markdown 表格语法。',
 ].join('\n')
@@ -70,7 +70,7 @@ export function buildSummaryMaterial(items) {
     if (Number(item.queueCount) > 0) lines.push(`排队消息数: ${item.queueCount}`)
     lines.push('【最近对话摘录】')
     const text = String(item.materialText ?? '').trim()
-    lines.push(text === '' ? '（最近几轮没有可读的对话内容）' : clipText(text, MATERIAL_PER_SESSION))
+    lines.push(text === '' ? '（最近几轮没有可读的对话内容）' : text.slice(-MATERIAL_PER_SESSION))
     const attention = Array.isArray(item.attention) ? item.attention : []
     if (attention.length > 0) {
       lines.push('【待处理迹象】')
@@ -157,7 +157,7 @@ export async function summarizeSessionsWithModel(ctx, anchorSessionId, items) {
       model,
       system: SUMMARY_SYSTEM_PROMPT,
       messages: [{ role: 'user', content: [{ type: 'text', text: material }] }],
-      maxTokens: Math.min(4000, 300 + list.length * 260),
+      maxTokens: Math.min(8000, 300 + list.length * 420),
       signal: controller.signal,
     }
     for await (const chunk of llm.stream(options)) {

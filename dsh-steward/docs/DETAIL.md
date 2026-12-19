@@ -134,6 +134,7 @@
 - 直接发自然语言：不以指令词开头的文本自动转给总管家对话（`ask` op，`queue` 模式，带 `steward-feishu-*` 的 `requestId`）；没有指定总管家时回可读提示。总管家会话的 `user/message`（同 `rpcId`）到 `turn/end` 之间的 `assistant/message` 文本由网关 `onSessionEvent` 收集，回合结束后回传到原飞书聊天；`index.js` 订阅宿主 `session/event` 并转发，卸载时解除。
 - 0.4.4 转发成功不再回默认回执；只有快照里总管家在跑（`running === true` 或 `status === 'working'`）且以 `queue` 模式转发时才提示已排队并告知 `插队 <内容>`。`插队 <内容>` 以 `mode: 'steer'` 调用 `ask`，打断总管家当前回合。
 - 0.4.4 提问主动推送：网关监听 `session/event` 的 `tool/call`（`name === 'ask_user_question'`）与 `tool/result`，在总管家及常用名单（含子会话）范围内调面板 `detail` 读待答问题，把问题、选项与作答方式推成互动卡片到绑定聊天；同一 `sessionId:callId` 只推一次（30 分钟去重）。按钮为 `{ a:'ans', s, c, q, v:[label] }`；文字用 `答 <会话> <callId> <答案>`。若 `answer` op 返回 `not-ready`（提问仍是 `open`，宿主未挂起），答案暂存在网关（30 分钟 TTL），后续同步发现可答时自动提交并回执；已被原生网页面板先答掉时得到 `stale` 并清理暂存。原生网页端仍以 `user-questions/request` 作答，本插件不拦截该事件。
+- 0.4.5 回复排版（`formatReplyText` / `convertMarkdownTables` / `sanitizeLocalLinks` / `looksLikeMarkdown`）：自然语言转给总管家后的助手回复在回传前先处理——GFM 管道表格改成按行分条（首列作标题行，其余列写成 `· 列名：内容`；只有一列或无数据行时给简写），`D:\...`、`\\server\...`、`file://` 的本机链接改成「文字（路径）」，`http(s)` 外链不动。原始文本若含标题/列表/粗体/行内代码/外链/管道表格则用 `buildCards` 发「总管家回复」互动卡片（被拒回退纯文本），否则和超过 2 万字的回复仍走 `sendText`。
 - 所有操作都调用与网页面板相同的 `handle(op, body)`（`snapshot` / `detail` / `answer` / `decide` / `ask` / `model.set` / `watch.*` / `summary` / `image.render`），写操作照常落审计。
 - 卡片按约 24KB 预算分卡（最多 6 张），超长截断并注明，按钮挂最后一张；首张卡片被拒时回退纯文本分片。总览图用 `im.image.create` 上传后发图片消息。
 
@@ -196,12 +197,13 @@
 
 ---
 
-适用 DSH 版本：**0.3.0-rc.2**（`package.json` 的 `engines.dsh: ^0.3.0-rc.2`）。本版为 **0.4.4**，完整变更见 [CHANGELOG.md](../CHANGELOG.md)。
+适用 DSH 版本：**0.3.0-rc.2**（`package.json` 的 `engines.dsh: ^0.3.0-rc.2`）。本版为 **0.4.5**，完整变更见 [CHANGELOG.md](../CHANGELOG.md)。
 
 > 0.4.1：提纲四节内按项目分点（跨项目不合并，只有同一项目子集才合并）；面板新增手机断点（≤600/≤420px，汇总表转卡片、标签栏横滚、dvh 弹层）；`steward_summary` 工具生成结果改为落库，修复刷新后汇总丢失。
 >
 > 0.4.0：新增飞书机器人分享通道（长连接、绑定码绑定唯一飞书用户、面板/详情互动卡片推送、按钮与文字指令操控、只认绑定的 open_id、Secret 走 credentials 记录）。
 > 0.4.4：飞书转发静默（仅总管家在跑时提示已排队并可「插队 <内容>」）；总管家/常用会话的提问主动推送到飞书（按钮/文字作答，open 时暂存、挂起后自动提交）；总管家限定常用会话及子会话范围，新增常用会话必须用户批准。
+> 0.4.5：飞书自然语言回复的管道表格改按行分条、本机文件链接改「文字（路径）」、富文本回复走互动卡片（被拒回退纯文本）。
 
 > 0.3.4：面板改为「摘要 / 列表 / 对话」三个并行标签页；聊天式对话（用户靠右、总管家靠左带头像、无昵称、Markdown 渲染、轮次小方块、Enter 发送 / Shift+Enter 换行）；子会话往来只在最新一轮触发时显示。
 

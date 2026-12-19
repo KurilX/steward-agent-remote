@@ -309,6 +309,11 @@ window.__ModuleLoader__.load({
       avatarTooBig: '图片太大了，请换一张约 300KB 以内的图片。',
       avatarFail: '设置头像失败：',
       avatarDefault: '管',
+      syncBotAvatar: '同步飞书头像',
+      refreshBotAvatar: '刷新飞书头像',
+      restoreAvatar: '恢复自定义头像',
+      stopBotAvatar: '停止同步',
+      followingAvatar: '正在跟随飞书机器人头像，每 30 分钟刷新',
       avatarHint: '头像会显示在总管家卡片、详情标题和顶部摘要条上；只存在本机台账里。',
       avatarBadType: '只支持 PNG、JPEG、WebP、GIF 图片。',
       avatarReadFail: '读取图片失败，请重试或改用图片地址。',
@@ -710,6 +715,11 @@ window.__ModuleLoader__.load({
       avatarTooBig: 'Image is too large — use one under about 300KB.',
       avatarFail: 'Could not set avatar: ',
       avatarDefault: '管',
+      syncBotAvatar: 'Use Feishu avatar',
+      refreshBotAvatar: 'Refresh Feishu avatar',
+      restoreAvatar: 'Restore custom avatar',
+      stopBotAvatar: 'Stop syncing',
+      followingAvatar: 'Using the bot avatar, refreshed every 30 minutes',
       avatarHint: 'Shown on the steward card, detail header and summary bar; stored in the local ledger only.',
       avatarBadType: 'Only PNG, JPEG, WebP and GIF images are supported.',
       avatarReadFail: 'Could not read the image — try again or use an image URL.',
@@ -1066,6 +1076,12 @@ window.__ModuleLoader__.load({
       '.stw-interactions{display:flex;flex-direction:column;gap:8px;min-width:0}',
       '.stw-interactions-cap{font-size:11.5px;line-height:1.4;color:var(--dsw-alias-label-secondary);padding-left:2px}',
       // 0.3.3：摘要条 / 头像 / 简洁-详细模式切换
+      '.stw-memos{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:14px;flex:none}',
+      '.stw-memo-box{min-width:0;display:flex;flex-direction:column;gap:10px;padding:15px;border-radius:16px;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--stw-border-soft);border-top:3px solid #169781}',
+      '.stw-memo-box+ .stw-memo-box{border-top-color:#cc8521}.stw-memo-box summary{cursor:pointer;color:var(--stw-tertiary);font-size:13px;padding:8px 0}',
+      '.stw-memo-line{display:flex;gap:10px;align-items:flex-start;padding:9px 2px;min-height:44px;border-top:1px solid var(--stw-border-soft);cursor:pointer;overflow-wrap:anywhere}',
+      '.stw-memo-line input{width:20px;height:20px;accent-color:#158671;flex:none;margin-top:4px}.stw-memo-line s{display:block;color:var(--stw-tertiary)}',
+      '.stw-memo-editor{display:flex;gap:6px}.stw-memo-editor .stw-input{min-width:0;flex:1;width:0}.stw-memo-list{max-height:320px;overflow:auto}',
       '.stw-summary{flex:1 1 auto;min-height:0;min-width:0;display:flex;flex-direction:column;gap:14px;padding:16px 14px;overflow-y:auto;align-self:stretch}',
       // 0.3.12：摘要页是固定高度的纵向 flex 滚动区——子块一律不许被压缩（flex-shrink:0），否则提纲一长就会被压扁、
       // 内容溢出压在下方汇总表上（0.3.11 的四节提纲更容易触发）。滚动交给 .stw-summary 自己。
@@ -1192,6 +1208,46 @@ window.__ModuleLoader__.load({
         + '.stw-avatar-lg{width:44px;height:44px;font-size:22px}'
         + '.stw-msg-row{gap:6px}'
         + '}',
+      ".stw-page{--stw-ink:var(--dsw-alias-brand-primary,#3366db);--stw-wash:color-mix(in srgb,var(--stw-ink) 8%,transparent);--stw-elevation:0 3px 12px rgba(23,43,78,.06)}",
+      ".stw-page .stw-work-head{background:linear-gradient(112deg,var(--stw-wash),transparent 72%)}",
+      ".stw-page .stw-tab-active{background:var(--stw-wash);border-radius:10px 10px 0 0}",
+      ".stw-page .stw-btn-primary{box-shadow:0 3px 10px color-mix(in srgb,var(--stw-ink) 18%,transparent)}",
+      ".stw-page .stw-card,.stw-page .stw-side-item-active{border-color:var(--stw-border-soft);box-shadow:var(--stw-elevation);border-radius:14px}",
+      ".stw-page .stw-side-item-active{box-shadow:inset 3px 0 var(--stw-ink);background:var(--stw-wash)}",
+      ".stw-page .stw-msg-user{background:linear-gradient(135deg,var(--stw-active),var(--stw-wash));border-radius:18px 18px 5px 18px;padding:10px 15px}",
+      ".stw-page .stw-msg-assistant{line-height:1.75}",
+      ".stw-page .stw-plan:not([hidden]){overflow:auto;overscroll-behavior:contain;display:block;padding:16px 16px calc(24px + env(safe-area-inset-bottom))}",
+      ".stw-plan-inner{max-width:940px;margin:auto;display:grid;grid-template-columns:minmax(0,1fr);gap:18px}",
+      ".stw-plan-compose{display:grid;gap:12px;padding:16px;background:linear-gradient(125deg,var(--stw-wash),transparent);border:1px solid var(--stw-border-soft);border-radius:18px;box-shadow:var(--stw-elevation)}",
+      ".stw-plan-compose .stw-textarea{width:100%;resize:vertical;min-height:80px;max-height:30vh}",
+      ".stw-plan-compose .stw-input{flex:1 1 190px;max-width:100%;min-width:0}",
+      ".stw-plan-mode{display:flex;gap:4px;border-radius:13px;padding:4px;background:var(--stw-skeleton);width:fit-content;max-width:100%}",
+      ".stw-plan-mode button{border:0;background:transparent;font-weight:600}",
+      ".stw-plan-mode button[aria-pressed=true]{background:var(--dsw-alias-bg-base);color:var(--stw-ink);box-shadow:var(--stw-elevation)}",
+      ".stw-job{position:relative;margin-left:7px;padding:0 0 18px 19px;border-left:2px solid var(--stw-border-soft);overflow-wrap:anywhere}",
+      ".stw-job:before{content:\"\";position:absolute;left:-6px;top:13px;width:10px;height:10px;background:var(--stw-ink);border-radius:50%;box-shadow:0 0 0 4px var(--stw-wash)}",
+      ".stw-job[data-status=running]:before,.stw-job[data-status=done]:before{background:#15987c}",
+      ".stw-job[data-status=failed]:before,.stw-job[data-status=unknown]:before{background:#dd8224}",
+      ".stw-job time{font-size:13px;font-variant-numeric:tabular-nums;color:var(--stw-tertiary)}",
+      ".stw-job-body{padding:12px 14px;border-radius:14px;border:1px solid var(--stw-border-soft);display:grid;grid-template-columns:minmax(0,1fr);gap:9px;box-shadow:var(--stw-elevation)}",
+      ".stw-job-note{white-space:pre-wrap;font-size:13px;line-height:1.8;background:var(--stw-skeleton);border-radius:10px;padding:10px}",
+      ".stw-job-state{border-radius:20px;padding:3px 10px;background:var(--stw-wash);font-size:12px;font-weight:600}",
+      "@keyframes stw-enter{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}",
+      "@keyframes stw-pulse{50%{box-shadow:0 0 0 7px rgba(21,152,124,.17)}}",
+      "@media(prefers-reduced-motion:no-preference){",
+      ".stw-page .stw-tabpanel:not([hidden]),.stw-page .stw-msg-row,.stw-page .stw-job-body,.stw-page .stw-note{animation:stw-enter .22s ease-out}",
+      ".stw-page :is(.stw-card,.stw-btn,.stw-tab,.stw-side-item){transition:background-color .18s,transform .18s,box-shadow .18s}",
+      ".stw-page .stw-btn:active:not(:disabled){transform:scale(.97)}",
+      ".stw-job[data-status=running]:before{animation:stw-pulse 1.6s ease-in-out infinite}}",
+      "@media(hover:hover) and (prefers-reduced-motion:no-preference){.stw-page :is(.stw-card,.stw-btn:not(:disabled)):hover{transform:translateY(-1px);box-shadow:var(--stw-elevation)}}",
+      "@media(max-width:640px){",
+      ".stw-page .stw-plan:not([hidden]){padding:10px 10px calc(20px + env(safe-area-inset-bottom))}",
+      ".stw-page .stw-tab{min-height:42px;padding-inline:7px}",
+      ".stw-plan-compose{padding:12px;gap:10px}",
+      ".stw-page .stw-plan :is(.stw-input,.stw-textarea){font-size:16px;flex-basis:100%}",
+      ".stw-plan .stw-btn{min-height:44px}",
+      ".stw-job{padding-left:13px}.stw-job-body{padding:10px}",
+      ".stw-plan-mode{width:100%}.stw-plan-mode button{flex:1}}",
     ].join('\n');
 
     // ───────────────────────────── 小工具 ─────────────────────────────
@@ -3165,6 +3221,7 @@ window.__ModuleLoader__.load({
           };
 
           const openShareOptions = () => {
+            if (feishuState?.bound) setShareDraft(prev=>({...prev,channel:'feishu'}));
             setShareFormError(null);
             setShareOptionsOpen(true);
           };
@@ -3788,7 +3845,27 @@ window.__ModuleLoader__.load({
           const savedAvatar = snapshot && snapshot.settings && typeof snapshot.settings === 'object'
             ? snapshot.settings.stewardAvatar
             : null;
-          const stewardAvatar = typeof savedAvatar === 'string' ? savedAvatar.trim() : '';
+          const customAvatar = typeof savedAvatar === 'string' ? savedAvatar.trim() : '';
+          const botAvatarUrl = snapshot?.settings?.feishu?.avatarUrl || '';
+          const followAvatar = snapshot?.settings?.followBotAvatar ?? !customAvatar;
+          const stewardAvatar = (followAvatar && botAvatarUrl) || customAvatar;
+          const avatarControls = () => {
+            if (access.readOnly || (!feishuState?.bot && !botAvatarUrl)) return null;
+            const change = async enabled => {
+              if (access.readOnly) return;
+              setAvatarError(null);
+              const res = await run(() => call('avatar.follow', {enabled}), t('avatarSaved'), t('avatarFail'));
+              if (res.ok && aliveRef.current) applySnapshot(res.value);
+            };
+            const following = followAvatar && Boolean(botAvatarUrl);
+            return h('div', {className:'stw-row'},
+              botAvatarUrl ? renderAvatar(botAvatarUrl, 'sm') : null,
+              h('button', {type:'button',className:'stw-btn',disabled:busy || avatarBusy || !feishuState?.bot,
+                onClick:()=>change(true)}, t(following ? 'refreshBotAvatar' : 'syncBotAvatar')),
+              following ? h('button', {type:'button',className:'stw-btn',disabled:busy || avatarBusy,
+                onClick:()=>change(false)}, t(customAvatar ? 'restoreAvatar' : 'stopBotAvatar')) : null,
+              following ? h('span',{className:'stw-hint'},t('followingAvatar')) : null);
+          };
           // 0.3.13：自动生成提纲与汇总（默认开启，settings.autoDigest.enabled === false 才关闭）
           const savedAutoDigest = snapshot && snapshot.settings && typeof snapshot.settings === 'object'
             ? snapshot.settings.autoDigest
@@ -3993,10 +4070,12 @@ window.__ModuleLoader__.load({
               h('span', { className: 'stw-space' }),
               access.readOnly ? null : h('button', {
                 type: 'button', className: 'stw-btn stw-btn-primary',
-                disabled: busy || !stewardId || shareUnavailable,
+                disabled: busy || !stewardId || (shareUnavailable && !feishuState?.bound),
                 title: shareUnavailable ? (shareCapabilityMessage || t('shareNoServiceHint')) : undefined,
                 onClick: openShareOptions,
               }, t('shareCreate')),
+              access.readOnly ? null : h('button',{className:'stw-btn stw-btn-primary',type:'button',disabled:busy,
+                onClick:()=>feishuState?.bound ? pushFeishu('') : setTab('more')},feishuState?.bound?'发送飞书面板':'绑定飞书'),
               h('button', {
                 type: 'button', className: 'stw-btn', disabled: busy || overviewBusy, title: t('overviewPage'),
                 onClick: () => { void openOverviewPage(); },
@@ -4008,6 +4087,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'stw-section stw-summary-outline-block' },
               h('div', { className: 'stw-section-title' }, t('summaryOutlineTitle')),
               renderOutlineBody()),
+            renderMemos(),
             renderSummaryTable());
 
           const pendingSummary = (row) => {
@@ -4339,6 +4419,7 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'stw-chip' }, stateLabel),
                 fs.sdkAvailable === false ? h('span', { className: 'stw-chip', style: { color: 'var(--dsw-alias-state-error-primary)' } }, t('feishuNoSdk')) : null),
               h('div', { className: 'stw-hint' }, t('feishuHint')),
+              avatarControls(),
               fs.bot && fs.bot.openId ? h('div', { className: 'stw-hint' }, t('feishuBot') + '：' + String(fs.bot.name || '') + '（' + String(fs.bot.openId) + '）') : null,
               h('div', { className: 'stw-section', 'aria-label': t('feishuQrTitle') },
                 h('div', { className: 'stw-strong' }, t('feishuQrTitle')),
@@ -4502,6 +4583,10 @@ window.__ModuleLoader__.load({
                 : (!badLink ? h('div', { className: 'stw-row' },
                   h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { void loadQr(shareLink); } }, t('shareShowQr')),
                   h('span', { className: 'stw-hint' }, t('qrMissing'))) : null),
+              !badLink && result.shareId && access.mode === 'owner' ? h('button', {
+                type:'button', className:'stw-btn', disabled:busy || capsFailed,
+                onClick:()=>feishuRun(()=>call('feishu.link',{shareId:result.shareId}), '已私发给绑定的飞书用户', t('feishuPushFail')),
+              }, result.mode === 'write' ? '将可操作面板私发到飞书' : '将只读面板私发到飞书') : null,
               h('div', { className: 'stw-hint' }, t('shareLinkNote')));
           };
 
@@ -4838,6 +4923,7 @@ window.__ModuleLoader__.load({
                         type: 'button', className: 'stw-btn stw-btn-danger', disabled: busy || avatarBusy,
                         onClick: () => { void saveAvatar(''); },
                       }, t('avatarClear')) : null),
+                    avatarControls(),
                     avatarError !== null ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' }, String(avatarError)) : null,
                     h('div', { className: 'stw-hint' }, t('avatarHint')))) : null;
             const outlineBlock = h('div', { className: 'stw-settings-section' },
@@ -5064,7 +5150,7 @@ window.__ModuleLoader__.load({
                     h('span', { className: 'stw-chip' }, botConnected ? t('feishuConnected') : t('feishuStopped')),
                     h('span', { className: 'stw-chip' }, botBound ? t('feishuBound') : t('feishuUnbound'))),
                   !botReady ? h('div', { className: 'stw-hint' }, !fs || !fs.appId || !botConnected ? t('feishuChannelNotReady') : t('feishuChannelNotBound')) : null,
-                  botBound && botConnected ? h('div', { className: 'stw-hint' }, '「' + t('feishuPush') + '」把提纲、汇总、常用会话和待你拍板完整推到飞书。') : null,
+                  botBound && botConnected ? h('div', { className: 'stw-hint' }, '「' + t('feishuPush') + '」将提纲、汇总、会话和日程入口完整推到飞书。直接在卡片中派单、查看总览图、勾选待办及验收，无需网页分享。') : null,
                   h('div', { className: 'stw-row' },
                     h('button', {
                       type: 'button', className: 'stw-btn stw-btn-primary', disabled: busy || !botReady,
@@ -5123,14 +5209,105 @@ window.__ModuleLoader__.load({
           const shareUnavailable = Boolean(shareCapability && shareCapability.available === false);
           const shareCapabilityMessage = shareCapability && shareCapability.message ? String(shareCapability.message) : '';
 
-          // 0.3.5：五个并行标签页——摘要 / 列表 / 对话 | 更多 / 设置。
+          const [draftJob, setDraftJob] = React.useState('');
+          const [whenJob, setWhenJob] = React.useState('');
+          const [historyMode, setHistoryMode] = React.useState(false);
+          const composer = React.useRef(null);
+          const sendPlan = async (input) => {
+            if (access.readOnly || !stewardId) return;
+            const result = await run(() => call('plan', input),
+              input.action === 'cancel' ? '已取消排班' : input.at ? '已加入排班' : '已提交给总管家', '日程操作失败 · ');
+            if (!result.ok) return;
+            if (input.action === 'add') { setDraftJob(''); setWhenJob(''); }
+            setHistoryMode(input.action !== 'cancel' && !input.at);
+            void refresh();
+          };
+          const [memoDraft, setMemoDraft] = React.useState({todo:'',review:''});
+          const updateMemo = async input => {
+            if (access.readOnly) return;
+            const result = await run(()=>call('memo',input), input.action === 'add' ? '已记录' :
+              !input.done ? '已恢复' : input.kind === 'todo' ? '已完成' : '已验收', '备忘更新失败 · ');
+            if (result.ok) {
+              if (input.action === 'add') setMemoDraft(prev=>({...prev,[input.kind]:''}));
+              await refresh({force:true,silent:true});
+            }
+          };
+          const renderMemos = () => h('div',{className:'stw-memos'}, ['todo','review'].map(kind=>{
+            const review = kind === 'review';
+            const title = review ? '待验收' : '待办';
+            const items = (snapshot?.memos || []).filter(item=>item.kind===kind);
+            const open = items.filter(m=>!m.doneAt);
+            const closed = items.filter(m=>m.doneAt).sort((a,b)=>b.doneAt-a.doneAt);
+            const disabled = busy || access.readOnly || !stewardId;
+            const line = m => h('label',{key:m.id,className:'stw-memo-line'},
+              h('input',{type:'checkbox',checked:Boolean(m.doneAt),disabled,
+                'aria-label':(m.doneAt?'恢复':review?'验收':'完成')+' '+m.text,
+                onChange:()=>updateMemo({action:'check',id:m.id,kind,done:!m.doneAt})}),
+              h('span',null,h('small',{className:'stw-hint'},[m.project,m.source,m.doneAt?new Date(m.doneAt).toLocaleString():null].filter(Boolean).join(' · ')),
+                h(m.doneAt?'s':'div',null,m.text)));
+            return h('section',{key:kind,className:'stw-memo-box','aria-label':title},
+              h('div',{className:'stw-row'},h('strong',null,title),h('span',{className:'stw-chip'},String(open.length)),
+                h('span',{className:'stw-space'}),h('small',{className:'stw-hint'},review?'勾选即验收':'勾选即完成')),
+              !access.readOnly ? h('form',{className:'stw-memo-editor',onSubmit:e=>{
+                e.preventDefault();
+                if (!disabled && memoDraft[kind].trim()) void updateMemo({action:'add',kind,text:memoDraft[kind]});
+              }}, h('input',{className:'stw-input',maxLength:1600,disabled,value:memoDraft[kind],
+                placeholder:review?'交付物和验收标准':'记录下一件要做的事','aria-label':'添加'+title,
+                onChange:e=>setMemoDraft({...memoDraft,[kind]:e.target.value})}),
+                h('button',{type:'submit',className:'stw-btn',disabled:disabled||!memoDraft[kind].trim()},'添加')) : null,
+              h('div',{className:'stw-memo-list'},open.length?open.map(line):h('div',{className:'stw-hint'},'暂无'+title+'事项')),
+              closed.length ? h('details',null,h('summary',null,(review?'已验收':'已完成')+' · '+closed.length),h('div',{className:'stw-memo-list'},closed.map(line))) : null);
+          }));
+          const renderPlan = () => {
+            const jobs = snapshot && Array.isArray(snapshot.jobs) ? snapshot.jobs : [];
+            const planned = jobs.filter(j => j.status === 'planned');
+            const history = jobs.filter(j => j.status !== 'planned').sort((a,b) => (b.end || b.sent || b.at) - (a.end || a.sent || a.at));
+            const list = historyMode ? history : planned;
+            const disabled = busy || access.readOnly || !stewardId;
+            const stamp = ms => new Date(ms).toLocaleString('zh-CN', { year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false });
+            const button = (label, click, primary, off) => h('button', {
+              type:'button', className:'stw-btn' + (primary ? ' stw-btn-primary' : ''), disabled:disabled || Boolean(off), onClick:click,
+            }, label);
+            return h('div', {className:'stw-plan-inner'},
+              h('div', {className:'stw-plan-compose'},
+                h('div',{className:'stw-row'},
+                  h('strong', {className:'stw-title'}, '管家日程'),
+                  h('span',{className:'stw-space'}),
+                  h('button',{type:'button',className:'stw-btn',disabled:busy || access.readOnly,onClick:()=>pushFeishu('')},'发送面板到飞书')),
+                h('textarea',{className:'stw-textarea',ref:composer,rows:3,maxLength:2000,disabled,value:draftJob,
+                  'aria-label':'工作指令',placeholder:stewardId ? '交给管家做什么？写下任务、交付物和验收条件…' : '请先指定总管家',
+                  onChange:e=>setDraftJob(e.target.value)}),
+                h('div',{className:'stw-row'},
+                  h('input',{type:'datetime-local',className:'stw-input',disabled,value:whenJob,'aria-label':'执行时间',onChange:e=>setWhenJob(e.target.value)}),
+                  whenJob ? button('清除时间',()=>setWhenJob('')) : null,
+                  button(whenJob ? '加入排班' : '立即执行',()=>sendPlan({action:'add',text:draftJob,at:whenJob ? Date.parse(whenJob) : null}),true,!draftJob.trim() || (whenJob && !(Date.parse(whenJob)>Date.now())))),
+                h('div',{className:'stw-hint'},access.readOnly ? t('readOnlyAction') : whenJob && !(Date.parse(whenJob)>Date.now()) ? '请选择未来时间' :
+                  '按设备当地时间预约 · 宿主离线时将在恢复后补发。每轮结束后由管家模型整理时间线。')),
+              renderMemos(),
+              h('div',{className:'stw-plan-mode'},[false,true].map(mode=>h('button',{key:String(mode),type:'button',className:'stw-btn','aria-pressed':historyMode===mode,onClick:()=>setHistoryMode(mode)},
+                mode ? '时间线 · '+ history.length : '排班表 · '+planned.length))),
+              !list.length ? h('div',{className:'stw-hint'},historyMode ? '暂无记录。管家收到指令后，进度会显示在这里。' : '暂无排班。选择时间，就能预约下一项工作。') :
+              h('div',null,list.map(j=>h('article',{key:j.id,className:'stw-job','data-status':j.status},
+                h('div',{className:'stw-job-body'},
+                  h('div',{className:'stw-row'},h('time',null,stamp(j.start || j.sent || j.at) + (j.end ? ' → '+stamp(j.end) : '')),
+                    h('span',{className:'stw-job-state'},j.label)),
+                  h('strong',null,j.text),
+                  j.note ? h('div',{className:'stw-job-note'},j.note) : null,
+                  h('div',{className:'stw-row'},historyMode ?
+                    button('基于此任务派单',()=>{ setDraftJob(j.text); setWhenJob(''); composer.current?.focus(); },false,Boolean(draftJob.trim())) :
+                    button('现在执行',()=>sendPlan({action:'run',id:j.id}),true),
+                    historyMode ? null : button('取消排班',()=>sendPlan({action:'cancel',id:j.id}))))))));
+          };
+
+          // 日程与对话共享快照。
           // 「更多」「设置」固定在右侧；面板都渲染进树，非当前标签用 hidden 隐藏。
-          const TAB_IDS = ['summary', 'list', 'chat', 'more', 'settings'];
+          const TAB_IDS = ['summary', 'list', 'chat', 'plan', 'more', 'settings'];
           const activeTab = TAB_IDS.indexOf(tab) !== -1 ? tab : 'summary';
           const leftTabs = [
             { id: 'summary', label: t('tabSummary') },
             { id: 'list', label: t('tabList'), count: rows.length },
             { id: 'chat', label: t('tabChat') },
+            { id: 'plan', label: '日程' },
           ];
           const rightTabs = [
             { id: 'more', label: t('tabMore') },
@@ -5170,6 +5347,7 @@ window.__ModuleLoader__.load({
           const renderOverview = () => h('div', { className: 'stw-main', style: { display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 12px', overflowY: 'auto' } },
             h('div', { className: 'stw-row' },
               h('span', { className: 'stw-section-title' }, t('overviewPage')),
+              access.readOnly ? null : h('button',{type:'button',className:'stw-btn stw-btn-primary',disabled:busy,onClick:()=>feishuRun(()=>call('feishu.overview',{}),'总览已发送到飞书',t('feishuPushFail'))},'发送总览到飞书'),
               h('span', { className: 'stw-space' }),
               h('button', { type: 'button', className: 'stw-btn', onClick: () => setOverviewHtml(null) }, t('close'))),
             h('iframe', { title: t('overviewPage'), srcDoc: overviewHtml, style: { width: '100%', flex: '1 1 auto', minHeight: '420px', border: '1px solid var(--stw-border)', borderRadius: '12px', background: 'transparent' } }));
@@ -5230,6 +5408,7 @@ window.__ModuleLoader__.load({
                   h('div', { className: 'stw-note' }, t('tabChatHint')),
                   h('div', { className: 'stw-row' },
                     h('button', { type: 'button', className: 'stw-btn stw-btn-primary', onClick: () => setTab('list') }, t('tabList'))))),
+            tabPanel('plan', 'stw-plan', activeTab === 'plan' ? renderPlan() : null),
             tabPanel('more', 'stw-more-panel', renderMorePage()),
             tabPanel('settings', 'stw-settings-panel', renderSessionSettings()));
 

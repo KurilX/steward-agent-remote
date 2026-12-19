@@ -138,6 +138,22 @@ const DETAIL = {
   interactions: [],
 }
 
+test('日程可切换排班、时间线并从历史派单', () => {
+  const app = loadClient()
+  app.render()
+  app.set(0, {...SNAPSHOT, jobs:[
+    {id:'1', at:Date.now(), text:'待检查', status:'planned', label:'待执行'},
+    {id:'2', at:Date.now(), text:'前次任务', status:'done', label:'已结束',note:'已生成报告'},
+  ]})
+  findByText(byType(app.render(),'button'),'日程').props.onClick()
+  const jobs=byType(app.render(),'button')
+  assert.ok(findByText(jobs,'取消排班'))
+  findByText(jobs,'时间线 · 1').props.onClick()
+  assert.ok(texts(app.render()).includes('已生成报告'))
+  findByText(byType(app.render(),'button'),'基于此任务派单').props.onClick()
+  assert.ok(byType(app.render(),'textarea').some(n=>n.props.value==='前次任务'))
+})
+
 function openStewardDetail() {
   const app = loadClient()
   app.render()
@@ -148,7 +164,7 @@ function openStewardDetail() {
   return app
 }
 
-test('0.3.5 客户端：五个并行标签页（摘要/列表/对话 | 更多/设置），不再有布局下拉', () => {
+test('0.3.5 客户端：六个并行标签页（摘要/列表/对话/日程 | 更多/设置），不再有布局下拉', () => {
   const app = loadClient()
   app.render()
   app.set(0, SNAPSHOT)
@@ -156,8 +172,8 @@ test('0.3.5 客户端：五个并行标签页（摘要/列表/对话 | 更多/�
 
   const tabs = byClass(tree, (c) => c.includes('stw-tab') && !c.includes('stw-tabpanel') && !c.includes('stw-tab-count') && !c.includes('stw-tab-empty'))
   const tabButtons = tabs.filter((node) => node.props && node.props.role === 'tab')
-  assert.equal(tabButtons.length, 5, '应有 摘要 / 列表 / 对话 / 更多 / 设置 五个标签按钮')
-  assert.deepEqual(tabButtons.map((node) => texts(node).join('')), ['摘要', '列表2', '对话', '更多', '设置'], '五个标签文案应为 摘要 / 列表（带数量）/ 对话 / 更多 / 设置')
+  assert.equal(tabButtons.length, 6, '日程是独立标签')
+  assert.deepEqual(tabButtons.map((node) => texts(node).join('')), ['摘要', '列表2', '对话', '日程', '更多', '设置'], '六个标签文案')
   assert.equal(tabButtons[2].props['aria-selected'], 'true', '0.3.10：默认激活对话标签')
   assert.equal(tabButtons[0].props['aria-selected'], 'false')
   assert.equal(tabButtons[1].props['aria-selected'], 'false')
@@ -172,7 +188,7 @@ test('0.3.5 客户端：五个并行标签页（摘要/列表/对话 | 更多/�
   assert.equal(select, undefined, '不应再有布局下拉')
 
   const panels = byClass(tree, (c) => c.includes('stw-tabpanel'))
-  assert.equal(panels.length, 5, '五个面板都渲染进树，由 hidden 控制显示')
+  assert.equal(panels.length, 6, '六个面板都渲染进树，由 hidden 控制显示')
   const panelOf = (id) => panels.find((node) => node.props['data-tab'] === id)
   assert.equal(panelOf('summary').props.hidden, true, '0.3.10：摘要面板默认隐藏')
   assert.equal(panelOf('list').props.hidden, true, '列表面板默认隐藏')

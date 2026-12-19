@@ -1,7 +1,8 @@
 // dsh-steward / lib/ledger.js
 // 台账：只用 node:fs 落 JSON，路径在 $DSH_HOME/state/dsh-steward/。
-// 五张表：settings / watch / digest / outline / audit，全部扁平对象 + 一个数组。
+// 设置、会话、排班、备忘、汇总、提纲与审计共享同一条持久化队列。
 
+import { captureReviews } from './memo.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -49,12 +50,16 @@ export function stateDir() {
   return path.join(dshHome(), 'state', 'dsh-steward')
 }
 
+
+
 function emptyState() {
   return {
     version: STATE_VERSION,
     settings: structuredClone(DEFAULT_SETTINGS),
     watch: {},
     suggest: {},
+    memos: [],
+    jobs: [],
     digest: {},
     outline: {},
     audit: [],
@@ -96,6 +101,8 @@ function normalize(raw) {
     },
     watch: raw.watch && typeof raw.watch === 'object' ? raw.watch : {},
     suggest: raw.suggest && typeof raw.suggest === 'object' ? raw.suggest : {},
+    memos: Array.isArray(raw.memos) ? raw.memos : [],
+    jobs: Array.isArray(raw.jobs) ? raw.jobs : [],
     digest: raw.digest && typeof raw.digest === 'object' ? raw.digest : {},
     outline: raw.outline && typeof raw.outline === 'object' ? raw.outline : {},
     audit: Array.isArray(raw.audit) ? raw.audit : [],
@@ -121,6 +128,7 @@ export function createLedger(logger) {
       }
       cache = emptyState()
     }
+    captureReviews(cache)
     return cache
   }
 
@@ -150,7 +158,9 @@ export function createLedger(logger) {
   /** 改一次并落盘 */
   async function mutate(fn) {
     const state = load()
+    const previousSummary = state.digest?.summary
     const result = await fn(state)
+    if (previousSummary !== state.digest?.summary) captureReviews(state)
     await flush()
     return result
   }

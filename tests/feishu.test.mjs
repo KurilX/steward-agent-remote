@@ -15,6 +15,10 @@ import {
   buildPanelButtons,
   createFeishuGateway,
   DEFAULT_FEISHU_SETTINGS,
+  convertMarkdownTables,
+  sanitizeLocalLinks,
+  formatReplyText,
+  looksLikeMarkdown,
 } from '../dsh-steward/lib/feishu.js'
 import { createLedgerStub } from './helpers.mjs'
 
@@ -210,7 +214,7 @@ function makeFakeSdk(options = {}) {
     constructor(params) { this.params = params; created.clients.push(this); this.im = fakeIm(this) }
     async request(req) {
       if (options.botInfoError) throw new Error('network down')
-      return { bot: { open_id: 'ou_bot', app_name: '总管家机器人' } }
+      return { bot: { open_id: 'ou_bot', app_name: '总管家机器人', avatar_url: options.avatarUrl } }
     }
   }
   function fakeIm(client) {
@@ -278,7 +282,7 @@ function makeGateway(options = {}) {
     if (op === 'answer') return { ok: true, value: { status: 'answered', message: '已提交答案。' } }
     if (op === 'decide') return { ok: true, value: { status: 'accepted', message: '已执行 approve（accepted）。' } }
     if (op === 'ask') return { ok: true, value: { accepted: true } }
-    if (op === 'watch.add' || op === 'watch.remove') return { ok: true, value: {} }
+    if (op === 'memo' || op === 'plan' || op === 'watch.add' || op === 'watch.remove') return { ok: true, value: {} }
     if (op === 'summary') return { ok: true, value: { rows: [] } }
     if (op === 'model.set') return { ok: true, value: { selected: { label: 'workbuddy/deepseek' }, note: '' } }
     if (op === 'image.render') return { ok: true, value: { path: '', format: 'html' } }
@@ -567,7 +571,7 @@ test('0.4.2 飞书：自然语言不拦截，自动转给总管家对话（queue
   assert.equal(noSteward.ops.some((item) => item.op === 'ask'), false)
 })
 
-test('0.4.4 飞书：总管家空闲时转发静默成功；「插队 <内容>」传 mode=steer 且不提示排队', async () => {
+test('0.4.4 飞书：总管家空闲时转发提供回执；「插队 <内容>」传 mode=steer 且不提示排队', async () => {
   const idleSnap = {
     ...SNAP,
     rows: SNAP.rows.map((row) => (row.sessionId === 's-1' ? { ...row, status: 'idle', running: false } : row)),
@@ -580,7 +584,7 @@ test('0.4.4 飞书：总管家空闲时转发静默成功；「插队 <内容>�
   const askOp = ops.find((item) => item.op === 'ask')
   assert.ok(askOp)
   assert.equal(askOp.body.mode, 'queue')
-  assert.equal(fake.created.sent.slice(before).filter((item) => item.msg_type === 'text').length, 0, '空闲转发不应有任何文字回执')
+  assert.ok(fake.created.sent.slice(before).some(item => item.content.includes('已接收')))
   // 插队
   fake.created.sent.length = 0
   await run(fake, gateway, '插队 马上停下手上的事')
@@ -589,7 +593,7 @@ test('0.4.4 飞书：总管家空闲时转发静默成功；「插队 <内容>�
   assert.equal(steerOp.body.mode, 'steer')
   assert.equal(steerOp.body.text, '马上停下手上的事')
   assert.equal(steerOp.body.sessionId, 's-1')
-  assert.equal(fake.created.sent.filter((item) => item.msg_type === 'text').length, 0, '插队成功不提示排队')
+  assert.ok(fake.created.sent.some(item => item.content.includes('已接收') && !item.content.includes('排队')))
   // 空内容给格式提示
   await run(fake, gateway, '插队')
   assert.ok(fake.created.sent.some((item) => item.content.includes('格式：插队 <内容>')))
@@ -849,6 +853,188 @@ test('0.4.4 飞书：文本「答 <会话> <callId> <答案>」走暂存路径�
   const text = fake.created.sent.slice(before).map((item) => item.content).join('\n')
   assert.ok(text.includes('答案已先记下'))
   assert.equal(gateway._internal.pendingAnswers.size, 1)
+})
+
+// ───────────── 0.4.5 回复排版：管道表格与本地链接 ─────────────
+
+test('0.4.5 飞书：convertMarkdownTables 把 GFM 管道表格改成按行分条，不再残留管道与分隔行', () => {
+  const md = [
+    '目前没有会话挂着提问或行动卡需要你立即拍板。',
+    '',
+    '| 会话 | 待处理事项 |',
+    '|---|---|',
+    '| 前后端拉取更新并检查一致性（smallY） | 后端 [README.md](<D:\\Develop\\Projects\\work\\smallY\\tour\\README.md>) 的更新还没提交；需要提交推送的话告诉我。 |',
+    '| 整理 ori 启用的动作关键帧 | 300×300 的帧和重新录制的实机 GIF 已更新到 ori-actions.html，等你打开验收。 |',
+    '| 智慧树课程章节自动化脚本 | 弹题自动作答的修复已通过本地夹具测试，还没在真实课程里验证。 |',
+    '',
+    '之后还有别的。',
+  ].join('\n')
+  const converted = convertMarkdownTables(md)
+  assert.equal(converted.includes('|'), false, '不应残留管道符号')
+  assert.equal(converted.includes('---'), false, '不应残留分隔行')
+  assert.ok(converted.includes('前后端拉取更新并检查一致性（smallY）'))
+  assert.ok(converted.includes('· 待处理事项：'))
+  assert.ok(converted.includes('整理 ori 启用的动作关键帧'))
+  assert.ok(converted.includes('之后还有别的。'))
+  // 普通文本里的竖线不受影响，非表格内容原样保留
+  const plain = 'a | b 不是表格\n第二行'
+  assert.equal(convertMarkdownTables(plain), plain)
+  // 只有表头+分隔符没有数据行也不崩
+  assert.ok(convertMarkdownTables('| A | B |\n|---|---|').includes('A / B'))
+  // 转义竖线算单元格内的字符
+  const escaped = '| 列 | 值 |\n|---|---|\n| x | a \\| b |'
+  const out = convertMarkdownTables(escaped)
+  assert.ok(out.includes('a | b'))
+})
+
+test('0.4.5 飞书：sanitizeLocalLinks 把本机文件链接改成「文字（路径）」，保留外链', () => {
+  const input = '看 [README.md](<D:\\Develop\\Projects\\work\\smallY\\README.md>) 和 [官网](https://example.com)'
+  const out = sanitizeLocalLinks(input)
+  assert.ok(out.includes('README.md（D:\\Develop\\Projects\\work\\smallY\\README.md）'))
+  assert.equal(out.includes('<D:'), false, '不应残留尖括号包裹的本地路径')
+  assert.ok(out.includes('[官网](https://example.com)'), '外部链接保持不变')
+  const fileLink = sanitizeLocalLinks('[x](file:///D:/a/b.txt)')
+  assert.ok(fileLink.includes('D:/a/b.txt'), 'file:// 链接也应转为可读路径')
+  assert.equal(fileLink.includes('](file://'), false)
+})
+
+test('0.4.5 飞书：formatReplyText 同时处理表格与本地链接；looksLikeMarkdown 判断富文本', () => {
+  const md = '| 会话 | 事项 |\n|---|---|\n| A | [说明](<D:\\x\\y.md>) |'
+  const out = formatReplyText(md)
+  assert.equal(out.includes('|'), false)
+  assert.ok(out.includes('说明（D:\\x\\y.md）'))
+  assert.equal(looksLikeMarkdown('普通一句话'), false)
+  assert.equal(looksLikeMarkdown('**加粗**'), true)
+  assert.equal(looksLikeMarkdown('1. 第一项\n2. 第二项'), true)
+})
+
+test('0.4.5 飞书：回传的表格回复走互动卡片，卡片被拒时回退纯文本且不再有管道表格', async () => {
+  const { gateway, ledger, fake, ops } = makeGateway()
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(gateway, ledger)
+  await run(fake, gateway, '现在有什么要处理的吗')
+  const askOp = ops.find((item) => item.op === 'ask')
+  const relay = gateway._internal
+  relay.onSessionEvent({ id: 's-1' }, { type: 'user/message', data: { source: { kind: 'user', rpcId: askOp.body.requestId }, content: [{ type: 'text', text: '现在有什么要处理的吗' }] } })
+  relay.onSessionEvent({ id: 's-1' }, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: '有几件收尾事项：\n\n| 会话 | 待处理事项 |\n|---|---|\n| A | 还没提交 |\n| B | 等你验收 |' }] } },
+  })
+  const before = fake.created.sent.length
+  relay.onSessionEvent({ id: 's-1' }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+  await wait(60)
+  const sent = fake.created.sent.slice(before)
+  assert.ok(sent.some((item) => item.msg_type === 'interactive'), '含表格的回复应走互动卡片')
+  const cardText = sent.filter((item) => item.msg_type === 'interactive').map((item) => item.content).join('\n')
+  assert.equal(cardText.includes('|'), false)
+  assert.ok(cardText.includes('待处理事项'))
+  assert.ok(cardText.includes('A') && cardText.includes('还没提交'))
+  // 卡片被拒：回退纯文本，同样没有管道表格
+  const rejected = makeGateway({ rejectCards: true })
+  await rejected.gateway.configure({ appId: CRED, appSecret: 'secret' })
+  await seedBinding(rejected.gateway, rejected.ledger)
+  await run(rejected.fake, rejected.gateway, '现在有什么要处理的吗')
+  const rejectedAsk = rejected.ops.find((item) => item.op === 'ask')
+  const r2 = rejected.gateway._internal
+  r2.onSessionEvent({ id: 's-1' }, { type: 'user/message', data: { source: { kind: 'user', rpcId: rejectedAsk.body.requestId }, content: [] } })
+  r2.onSessionEvent({ id: 's-1' }, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: '**汇总**\n\n| 会话 | 事项 |\n|---|---|\n| A | 待验收 |' }] } },
+  })
+  const rejectedBefore = rejected.fake.created.sent.length
+  r2.onSessionEvent({ id: 's-1' }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+  await wait(60)
+  const rejectedSent = rejected.fake.created.sent.slice(rejectedBefore)
+  const fallback = rejectedSent.filter((item) => item.msg_type === 'text').map((item) => JSON.parse(item.content).text).join('\n')
+  assert.ok(fallback.includes('事项'))
+  assert.ok(fallback.includes('待验收'))
+  assert.equal(fallback.includes('|'), false, '纯文本回退也不应有管道表格')
+})
+
+test('飞书原消息回表情，权限不足时回退文字，排班指令调用共享调度', async () => {
+  const { gateway, ledger, fake, ops } = makeGateway()
+  await gateway.configure({ appId:CRED, appSecret:'secret' })
+  await seedBinding(gateway, ledger)
+  await gateway.connect()
+  const reactions = []
+  const im = fake.created.clients.at(-1).im
+  im.messageReaction = { create: async payload => { reactions.push(payload); return { code:0 } } }
+  await run(fake,gateway,'插队 请检查')
+  assert.match(reactions[0].path.message_id,/^m/)
+  assert.equal(reactions[0].data.reaction_type.emoji_type,'OK')
+  assert.ok(!fake.created.sent.some(item => item.content.includes('已接收')))
+  im.messageReaction.create = async () => ({ code:999 })
+  await run(fake,gateway,'插队 再检查')
+  assert.ok(fake.created.sent.some(item => item.content.includes('已接收')))
+  await run(fake,gateway,'排班 2099-01-02 09:30 检查报告')
+  assert.deepEqual(ops.find(x=>x.op==='plan').body,{action:'add',text:'检查报告',at:+new Date('2099-01-02T09:30')})
+  gateway.dispose()
+})
+
+test('完整网页面板始终按 open_id 私发，群聊不能收到分享链接', async () => {
+  const { gateway, ledger, fake } = makeGateway()
+  await gateway.configure({ appId:CRED, appSecret:'secret' })
+  await seedBinding(gateway,ledger)
+  await gateway.pushLink('https://example.org/viewer','write')
+  const sent = fake.created.sent.at(-1)
+  assert.equal(sent.receive_id,'ou_owner')
+  assert.equal(JSON.parse(sent.content).elements[1].actions[0].url,'https://example.org/viewer')
+  await gateway.unbind()
+  await assert.rejects(gateway.pushLink('https://example.org/viewer','view'))
+  gateway.dispose()
+})
+
+test('飞书连接获取头像、手动刷新与异常保留，切换应用清除旧头像', async () => {
+  const options = { avatarUrl: 'https://example.org/bot.png' }
+  const {gateway,ledger} = makeGateway(options)
+  try {
+    await gateway.configure({appId:CRED,appSecret:'secret'})
+    assert.equal(gateway.status().bot.avatarUrl,options.avatarUrl)
+    options.avatarUrl = 'https://example.org/new.png'
+    await gateway.refreshAvatar()
+    assert.equal(ledger.snapshot().settings.feishu.avatarUrl,options.avatarUrl)
+    options.avatarUrl = 'file:///test'
+    await assert.rejects(gateway.refreshAvatar())
+    assert.equal(gateway.status().bot.avatarUrl,'https://example.org/new.png')
+    await gateway.configure({appId:'cli_0123456789abcdef',domain:'lark',appSecret:'second'})
+    assert.equal(ledger.snapshot().settings.feishu.avatarUrl,'')
+    await gateway.disconnect()
+    await assert.rejects(gateway.refreshAvatar())
+  } finally { gateway.dispose() }
+})
+
+test('原生面板支持菜单、备忘、验收与派单，无需网页分享',async()=>{
+  const {gateway,ledger,fake,ops}=makeGateway({snapshot:{...SNAP,memos:[{id:'r',kind:'review',text:'检查报表',source:'管家'}]}})
+  await gateway.configure({appId:CRED,appSecret:'secret'})
+  await seedBinding(gateway,ledger)
+  const menu=fake.created.dispatchers.at(-1).handlers['application.bot.menu_v6']
+  const open = open_id=>menu({operator:{operator_id:{open_id}},event_key:'steward_panel'})
+  open('other')
+  await wait(20)
+  assert.equal(fake.created.sent.length,0)
+  open('ou_owner')
+  await wait(20)
+  const content = fake.created.sent.at(-1).content
+  for(const label of ['总览图','待办','待验收','派单','检查报表']) assert.ok(content.includes(label),label)
+  await run(fake,gateway,'待办 整理图表')
+  assert.ok(ops.some(x=>x.op==='memo' && x.body.text==='整理图表'))
+  const click=async(value,form_value)=>{
+    await gateway._internal.handleCardAction({operator:{open_id:'ou_owner'},action:{value,form_value}})
+    await wait(20)
+  }
+  await click({a:'memo',kind:'review'})
+  const check=JSON.parse(fake.created.sent.at(-1).content).elements.find(e=>e.tag==='action').actions[0].value
+  await click(check)
+  assert.ok(ops.some(x=>x.op==='memo' && x.body.id==='r' && x.body.done===true))
+  await click({a:'compose',kind:'chat'})
+  const value=JSON.parse(fake.created.sent.at(-1).content).body.elements[1].elements[1].behaviors[0].value
+  await click(value,{instruction:'请整理进度'})
+  await click(value,{instruction:'请整理进度'})
+  assert.equal(ops.filter(x=>x.op==='ask' && x.body.text==='请整理进度').length,1)
+  assert.ok(!ops.some(x=>x.op.startsWith('share')))
+  await click({a:'overview'})
+  assert.ok(fake.created.sent.at(-1).content.includes('总管家面板'))
+  gateway.dispose()
 })
 
 async function seedBinding(gateway, ledger) {

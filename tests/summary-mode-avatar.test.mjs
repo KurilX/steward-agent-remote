@@ -20,9 +20,10 @@ const CHILD = 'session-child'
 
 // ───────────────────────────── 后端：头像 op ─────────────────────────────
 
-function makeOps(initial = {}) {
+function makeOps(initial = {}, feishu = null) {
   const ledger = createLedgerStub(initial)
   const ops = createOps({
+    feishu,
     getCtx: () => createCtxStub({
       sessionController: {
         list: async () => ({ items: [] }),
@@ -40,6 +41,32 @@ function makeOps(initial = {}) {
   })
   return { ledger, ops }
 }
+
+test('启用和停止跟随飞书保留自定义头像，刷新失败不更改用户选择', async () => {
+  const bot = {status:()=>({}), refreshAvatar:async()=> 'https://example.org/steward.png'}
+  const {ops,ledger} = makeOps({watch:{},settings:{stewardId:STEWARD,stewardAvatar:'🐳'}},bot)
+  assert.equal((await ops.handle('avatar.follow',{enabled:true})).value.settings.followBotAvatar,true)
+  assert.equal(ledger.state.settings.stewardAvatar,'🐳')
+  await ops.handle('avatar.follow',{enabled:false})
+  assert.equal(ledger.state.settings.stewardAvatar,'🐳')
+  bot.refreshAvatar = async()=>{throw new Error('offline')}
+  assert.equal((await ops.handle('avatar.follow',{enabled:true})).ok,false)
+  assert.equal(ledger.state.settings.followBotAvatar,false)
+})
+
+test('飞书头像默认显示，已设自定义时需主动启用', () => {
+  const app = openDetail()
+  const url = 'https://example.org/steward.png'
+  const settings = {feishu:{avatarUrl:url}}
+  const displayed = extra => {
+    app.set(0,{...SNAPSHOT,settings:{...settings,...extra}})
+    return byClass(app.render(),c=>c.includes('stw-msg-avatar')).some(n=>byType(n,'img').some(img=>img.props.src===url))
+  }
+  assert.equal(displayed({}),true)
+  assert.equal(displayed({stewardAvatar:'🐳'}),false)
+  assert.equal(displayed({stewardAvatar:'🐳',followBotAvatar:true}),true)
+  assert.equal(displayed({followBotAvatar:false}),false)
+})
 
 test('0.3.3 后端：头像保存 http 图片地址并进快照 settings', async () => {
   const { ledger, ops } = makeOps({ watch: {}, settings: { stewardId: STEWARD } })

@@ -7,7 +7,7 @@ import { clip, readModelCatalog, NO_ABORT_SIGNAL } from './observe.js'
 
 const OUTLINE_TIMEOUT_MS = 60_000
 const OUTLINE_SYSTEM_PROMPT = [
-  '你是会话总结助手。根据给出的会话原文与待处理迹象，写一份简短的进度提纲。',
+  '你是会话总结助手。根据给出的会话原文与待处理迹象，写一份可以交接的进度提纲。目标写交付物和验收条件。已完成写变更位置、产物和实际验证结果，区分已验证和待验证。正在做写当前步骤及下一步。阻碍写具体依赖、影响和需要谁做何种决定。只写有依据的信息，后续更正优先。',
   '固定按四节输出，每节单独一行开头，标签必须原样写成「目标：」「已完成：」「正在做：」「阻碍：」，顺序不变；',
   '每节下面按实际项目分点：每个项目单独一行，以「- 【项目名】」开头，一行只写一个项目；没有内容的一节写「无」。',
   '不同项目绝对不能合并到同一行或同一句里（哪怕都完成了、都在等确认）；只有确属同一个项目下的子任务、或同一件事的子集，才可以合并成一条。',
@@ -171,7 +171,7 @@ export async function summarizeOutlineWithModel(ctx, sessionId, input = {}) {
       model,
       system: OUTLINE_SYSTEM_PROMPT,
       messages: [{ role: 'user', content: [{ type: 'text', text: material }] }],
-      maxTokens: 600,
+      maxTokens: 1200,
       signal: controller.signal,
     }
     for await (const chunk of llm.stream(options)) {

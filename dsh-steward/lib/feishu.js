@@ -19,7 +19,17 @@ import { randomBytes } from 'node:crypto'
 import { stateDir } from './ledger.js'
 import { qrSvg } from './qr.js'
 
+function botAvatar(info) {
+  const value = String(info?.bot?.avatar_url ?? '').trim()
+  if (!value || value.length > 2048) return ''
+  try {
+    const url = new URL(value)
+    return url.protocol === 'https:' && !url.username && !url.password ? url.href : ''
+  } catch { return '' }
+}
+
 export const DEFAULT_FEISHU_SETTINGS = {
+  avatarUrl: '',
   appId: '',
   // 'feishu' = 中国版飞书（open.feishu.cn）；'lark' = 国际版 Lark（open.larksuite.com）
   domain: 'feishu',
@@ -210,8 +220,8 @@ export function buildCards({ title, subtitle, template, parts, buttons, maxBytes
 
   const makeActionRows = (list) => {
     const rows = []
-    for (let i = 0; i < list.length; i += 4) {
-      const chunk = list.slice(i, i + 4)
+    for (let i = 0; i < list.length; i += 2) {
+      const chunk = list.slice(i, i + 2)
       rows.push({
         tag: 'action',
         actions: chunk.map((button) => ({
@@ -420,6 +430,8 @@ const STATUS_LABEL = {
 }
 
 const FEISHU_HELP = [
+  '待办 / 待验收 · 查看清单；待办 内容 / 待验收 内容 · 新增',
+  '排班 · 时间线 · 排班 YYYY-MM-DD HH:mm 指令（宿主当地时间）',
   '可用指令（只响应绑定的飞书用户）：',
   '· 直接发自然语言 — 自动转给总管家对话（总管家正忙时会提示已排队）',
   '· 插队 <内容> — 打断总管家当前回合，立刻发送这条内容',
@@ -445,6 +457,9 @@ export function parseCommand(rawText) {
   const firstMatch = text.match(/^(\S+)(?:\s+([\s\S]*))?$/)
   const head = firstMatch ? firstMatch[1] : text
   const restText = firstMatch && firstMatch[2] ? firstMatch[2].trim() : ''
+  if (['待办','待验收','备忘录'].includes(head)) return {cmd:'memo',args:[head==='待验收'?'review':'todo',restText]}
+  if (head === '思维导图' || head === '总揽图') return {cmd:'overview',args:[]}
+  if (head === '排班' || head === '时间线') return { cmd: 'agenda', args: [restText, head] }
   const splitRest = (count) => {
     const tokens = restText.split(/\s+/).filter((item) => item !== '')
     if (count === Infinity) return tokens
@@ -560,6 +575,139 @@ function formatTime(value) {
   if (Number.isNaN(date.getTime())) return ''
   const pad = (n) => String(n).padStart(2, '0')
   return `${date.getMonth() + 1}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+// ───────────── 0.4.5 回复排版：GFM 表格转可读分条、本地文件链接转普通文本 ─────────────
+
+function splitTableRow(line) {
+  const raw = String(line ?? '').trim()
+  if (!raw.includes('|')) return null
+  let value = raw
+  if (value.startsWith('|')) value = value.slice(1)
+  if (value.endsWith('|') && !value.endsWith('\\|')) value = value.slice(0, -1)
+  const cells = []
+  let current = ''
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]
+    if (ch === '\\' && value[i + 1] === '|') {
+      current += '|'
+      i++
+      continue
+    }
+    if (ch === '|') {
+      cells.push(current.trim())
+      current = ''
+      continue
+    }
+    current += ch
+  }
+  cells.push(current.trim())
+  return cells
+}
+
+function isTableDelimiterRow(cells) {
+  if (!Array.isArray(cells) || cells.length === 0) return false
+  return cells.every((cell) => /^:?-{1,}:?$/.test(String(cell).trim()))
+}
+
+function renderTableBlock(headers, rows) {
+  if (rows.length === 0) return headers.filter((cell) => cell !== '').join(' / ')
+  if (headers.length <= 1) {
+    return rows
+      .map((cells, index) => `· ${String(cells[0] ?? '').trim() || `第 ${index + 1} 项`}`)
+      .join('\n')
+  }
+  const blocks = []
+  rows.forEach((cells, index) => {
+    const at = (col) => String(cells[col] ?? '').trim()
+    const first = at(0)
+    const title = first !== '' ? first : `${headers[0] || '项目'} ${index + 1}`
+    const lines = [title]
+    const width = Math.max(headers.length, cells.length)
+    for (let col = 1; col < width; col++) {
+      const label = String(headers[col] ?? '').trim()
+      const value = at(col)
+      if (value === '') continue
+      lines.push(label !== '' ? `· ${label}：${value}` : `· ${value}`)
+    }
+    blocks.push(lines.join('\n'))
+  })
+  return blocks.join('\n\n')
+}
+
+/** 把回复里的 GFM 管道表格改成按行分条的文本（飞书卡片/纯文本都不渲染管道表格）。 */
+export function convertMarkdownTables(input) {
+  const lines = String(input ?? '').replace(/\r\n?/g, '\n').split('\n')
+  const out = []
+  let i = 0
+  while (i < lines.length) {
+    const head = splitTableRow(lines[i])
+    const delim = i + 1 < lines.length ? splitTableRow(lines[i + 1]) : null
+    if (head && delim && isTableDelimiterRow(delim) && head.length === delim.length) {
+      const rows = []
+      let j = i + 2
+      while (j < lines.length) {
+        const rawLine = lines[j]
+        if (String(rawLine).trim() === '') break
+        const cells = splitTableRow(rawLine)
+        if (!cells) break
+        // 行内列数与表头不一致时也接收：后续按表头补空，避免整个表被当成正文
+        rows.push(cells)
+        j++
+      }
+      out.push(renderTableBlock(head, rows))
+      i = j
+      // 吃掉紧跟表后的一个空行，避免多出空白
+      if (i < lines.length && String(lines[i]).trim() === '') i++
+      continue
+    }
+    out.push(lines[i])
+    i++
+  }
+  return out.join('\n')
+}
+
+/** 把指向本机文件（D:\... / file://...）的 Markdown 链接改成「文字（路径）」，其余链接保持不变。 */
+export function sanitizeLocalLinks(input) {
+  return String(input ?? '').replace(/\[([^\]\n]+)\]\(\s*<?([^)\n]+?)>?\s*\)/g, (whole, label, target) => {
+    const raw = String(target ?? '').trim()
+    if (raw === '' || raw.startsWith('#')) return whole
+    const isFileUrl = /^file:\/\//i.test(raw)
+    const isWindowsPath = /^[A-Za-z]:[\\/]/.test(raw)
+    const isUncPath = raw.startsWith('\\\\')
+    if (!isFileUrl && !isWindowsPath && !isUncPath) return whole
+    const pathText = isFileUrl ? raw.replace(/^file:\/\/\/?/i, '') : raw
+    const shown = decodeURIComponent(pathText)
+    const text = String(label).trim()
+    if (text === '' || text === shown) return shown
+    return `${text}（${shown}）`
+  })
+}
+
+/** 自然语言回复回传飞书前的排版：本地链接可读化 + 管道表格分条化。 */
+export function formatReplyText(input) {
+  const normalized = String(input ?? '').replace(/\r\n?/g, '\n')
+  return convertMarkdownTables(sanitizeLocalLinks(normalized)).trim()
+}
+
+/** 判断一段文本是否含飞书卡片 markdown 能渲染的富文本（用于决定回复走卡片还是纯文本）。 */
+export function looksLikeMarkdown(input) {
+  const text = String(input ?? '')
+  if (text === '') return false
+  if (
+    /(^|\n)\s{0,3}(#{1,6}\s|[-*+]\s|\d+[.)]\s|>\s)/.test(text) ||
+    /\*\*[^*\n]+\*\*/.test(text) ||
+    /`[^`\n]+`/.test(text) ||
+    /\[[^\]\n]+\]\(https?:\/\//.test(text)
+  ) return true
+  // 管道表格也算富文本（转换后会变成分条结构，用卡片排版更整齐）
+  const lines = text.split('\n')
+  for (let i = 0; i + 1 < lines.length; i++) {
+    const head = splitTableRow(lines[i])
+    const delim = splitTableRow(lines[i + 1])
+    if (head && delim && isTableDelimiterRow(delim) && head.length === delim.length) return true
+  }
+  return false
 }
 
 function pendingText(row) {
@@ -756,11 +904,19 @@ export function buildDetailButtons({ sessionId, attention }) {
 export function buildPanelButtons(sessionIds, stewardId) {
   const buttons = [
     { label: '刷新', style: 'primary', value: { a: 'panel' } },
+    { label:'派单',style:'primary',value:{a:'compose',kind:'chat'} },
+    { label:'总览图',value:{a:'overview'} },
+    { label:'待办',value:{a:'memo',kind:'todo'} },
+    { label:'待验收',value:{a:'memo',kind:'review'} },
+    { label: '排班表', value: { a: 'agenda' } },
+    { label: '时间线', value: { a: 'history' } },
+    { label: '提纲', value: { a: 'outline' } },
     { label: '常用列表', value: { a: 'list' } },
     { label: '汇总', value: { a: 'summary' } },
   ]
-  if (stewardId) buttons.push({ label: '看总管家', value: { a: 'view', s: stewardId } })
+  if (stewardId) buttons.splice(1, 0, { label: '看总管家', value: { a: 'view', s: stewardId } })
   for (const id of (Array.isArray(sessionIds) ? sessionIds : []).slice(0, 6)) {
+    if (id === stewardId) continue
     buttons.push({ label: `看 ${id.slice(0, 12)}`, value: { a: 'view', s: String(id) } })
   }
   return buttons
@@ -1058,7 +1214,7 @@ export function createFeishuGateway(deps) {
       enabled: cfg.enabled === true,
       sdkAvailable,
       hasSecret: hasSecret === true,
-      bot: runtime?.bot ? { openId: runtime.bot.openId, name: runtime.bot.name || '' } : null,
+      bot: runtime?.bot ? { openId: runtime.bot.openId, name: runtime.bot.name || '', avatarUrl: cfg.avatarUrl || '' } : null,
       bound: cfg.boundOpenId
         ? { openId: cfg.boundOpenId, chatId: cfg.boundChatId ?? '', name: cfg.boundName ?? '', at: cfg.boundAt ?? null }
         : null,
@@ -1071,11 +1227,25 @@ export function createFeishuGateway(deps) {
     }
   }
 
+  async function refreshAvatar() {
+    const rt = runtime
+    if (!rt || disposed) throw new Error('请先连接飞书机器人')
+    const info = await rt.client.request({ url: '/open-apis/bot/v3/info', method: 'GET' })
+    const url = botAvatar(info)
+    if (rt !== runtime || disposed || rt.appId !== settingsOf().appId || info?.bot?.open_id !== rt.bot.openId) {
+      throw new Error('机器人连接已变化，请重试')
+    }
+    if (!url) throw new Error('飞书未返回可用头像，请检查应用头像是否已发布')
+    if (settingsOf().avatarUrl !== url) await writeSettings({ avatarUrl: url })
+    return url
+  }
+
   async function stopInternal() {
     generation += 1
     const rt = runtime
     runtime = null
     if (rt) {
+      clearInterval(rt.avatarTimer)
       try { rt.ws?.close?.({ force: true }) } catch { /* 关闭失败忽略 */ }
     }
   }
@@ -1120,7 +1290,7 @@ export function createFeishuGateway(deps) {
       const info = await client.request({ url: '/open-apis/bot/v3/info', method: 'GET' })
       const botOpenId = String(info?.bot?.open_id ?? '').trim()
       if (botOpenId === '') throw new Error('拿不到机器人 open_id（请确认应用已启用「机器人」能力）')
-      bot = { openId: botOpenId, name: String(info?.bot?.app_name ?? '').trim() }
+      bot = { openId: botOpenId, avatarUrl: botAvatar(info), name: String(info?.bot?.app_name ?? '').trim() }
     } catch (err) {
       const message = `连接飞书失败：${cleanError(err)}`
       lastError = message
@@ -1136,6 +1306,9 @@ export function createFeishuGateway(deps) {
             logger?.warn?.(`[dsh-steward] 处理飞书消息失败：${cleanError(err)}`)
           })
           return undefined
+        },
+        'application.bot.menu_v6': data => {
+          void handleMenu(data,gen).catch(err=>logger?.warn?.('飞书菜单操作失败 '+cleanError(err)))
         },
         'card.action.trigger': (data) => {
           void handleCardAction(data, gen).catch((err) => {
@@ -1172,8 +1345,14 @@ export function createFeishuGateway(deps) {
     if (!autoStart && settingsOf().enabled !== true) {
       try { await writeSettings({ enabled: true }) } catch { /* 状态落库失败不影响本次连接 */ }
     }
-    if (autoStart) {
-      // 自动重连时不改 settings
+    if (runtime?.generation === gen && !disposed) {
+      runtime.avatarTimer = setInterval(() => {
+        if (runtime?.generation === gen) void refreshAvatar().catch(() => {})
+      }, 30 * 60 * 1000)
+      runtime.avatarTimer.unref?.()
+      if (bot.avatarUrl && cfg.avatarUrl !== bot.avatarUrl && settingsOf().appId === cfg.appId) {
+        try { await writeSettings({ avatarUrl: bot.avatarUrl }) } catch { /* 头像失败不阻断长连接 */ }
+      }
     }
     if (gen !== generation) {
       // 启动过程中被 stop() 顶掉了
@@ -1225,7 +1404,9 @@ export function createFeishuGateway(deps) {
       hasSecret = false
     }
     try {
-      await writeSettings({ appId: nextAppId, domain: nextDomain })
+      await writeSettings({ appId: nextAppId, domain: nextDomain,
+        ...(nextAppId !== cfg.appId || nextDomain !== cfg.domain ? { avatarUrl: '' } : {}),
+      })
     } catch (err) {
       return { ok: false, code: 'steward/feishu-save-failed', message: `保存配置失败：${cleanError(err)}` }
     }
@@ -1514,8 +1695,7 @@ export function createFeishuGateway(deps) {
       ? event.data.reason
       : (typeof event.data?.reason?.kind === 'string' ? event.data.reason.kind : '')
     const body = text !== '' ? text : (reason !== '' && reason !== 'completed' ? `（总管家这一轮结束了，原因：${reason}）` : '')
-    if (body === '') return
-    void sendText(entry.chatId, body).catch((err) => {
+    void sendReply(entry.chatId, body || '本轮已结束，管家没有返回文字，请查看会话详情。').catch((err) => {
       logger?.warn?.(`[dsh-steward] 飞书回传总管家回复失败：${cleanError(err)}`)
     })
   }
@@ -1570,6 +1750,26 @@ export function createFeishuGateway(deps) {
     return last
   }
 
+  /**
+   * 0.4.5：回传总管家自然语言回复。先把 GFM 管道表格改成按行分条、本地文件链接改成
+   * 可读文本，再按内容决定走互动卡片（有标题/列表/粗体等富文本）还是纯文本。
+   * 卡片被拒时 sendCards 自带纯文本回退；回复过长时直接走纯文本，避免卡片分卡截断。
+   */
+  async function sendReply(chatId, rawText) {
+    const raw = String(rawText ?? '')
+    const rich = looksLikeMarkdown(raw)
+    const body = formatReplyText(raw)
+    if (body === '') return
+    const client = await withClient()
+    if (!client) throw new Error('飞书未连接，无法发送消息')
+    if (!rich || body.length > 20000) {
+      await sendText(chatId, body)
+      return
+    }
+    const cards = buildCards({ title: '总管家回复', template: 'blue', parts: [body] })
+    await sendCards(client, chatId, cards)
+  }
+
   async function sendCards(client, chatId, cards) {
     let count = 0
     try {
@@ -1605,6 +1805,85 @@ export function createFeishuGateway(deps) {
     return res.value
   }
 
+  async function agendaCards(history, offset = 0) {
+    const { jobs = [] } = await callOp('snapshot', {})
+    const list = jobs.filter(j => (j.status !== 'planned') === history)
+    if (history) list.sort((a,b) => (b.end || b.sent || b.at) - (a.end || a.sent || a.at))
+    const start = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0
+    const page = list.slice(start, start + 4)
+    const parts = ['宿主时区 · ' + Intl.DateTimeFormat().resolvedOptions().timeZone]
+    const buttons = []
+    page.forEach((j, i) => {
+      parts.push('**' + (i+1) + ' · ' + formatTime(j.start || j.at) + '  ' + j.label + '**\n' +
+        formatReplyText(j.text) + (j.note ? '\n' + formatReplyText(j.note) : ''))
+      if (!history) {
+        buttons.push({ label: '执行 ' + (i+1), value: { a: 'run', id: j.id } },
+          { label: '取消 ' + (i+1), value: { a: 'cancel', id: j.id } })
+      }
+    })
+    if (!page.length) parts.push('暂无记录')
+    parts.push('发「排班 YYYY-MM-DD HH:mm 指令」预约，或直接发消息给总管家。')
+    const a = history ? 'history' : 'agenda'
+    if (start) buttons.push({ label: '上一页', value: { a, offset: start-4 } })
+    if (start+4 < list.length) buttons.push({ label: '下一页', value: { a, offset: start+4 } })
+    buttons.push({ label: '刷新', value: { a } }, { label: '返回面板', value: { a: 'panel' } })
+    return buildCards({ title: history ? '工作时间线' : '排班表', parts, buttons, template: 'blue' })
+  }
+
+  async function memoCards(kind, offset = 0, closed = false) {
+    const review = kind === 'review'
+    const title = review ? (closed?'已验收':'待验收') : (closed?'已完成':'待办')
+    const snap = await callOp('snapshot',{})
+    const items = (snap.memos || []).filter(m=>m.kind===kind && Boolean(m.doneAt)===closed)
+    const start = Number.isSafeInteger(offset) && offset>0 && offset<items.length ? offset : 0
+    const parts = []
+    const buttons = []
+    items.slice(start,start+5).forEach((m,i)=>{
+      const number = start+i+1
+      parts.push('**'+number+' · '+(m.project || m.source)+'**　'+formatTime(m.doneAt || m.createdAt)+'\n'+formatReplyText(m.text))
+      buttons.push({label:(closed?'恢复':review?'✓ 验收':'✓ 完成')+' '+number,value:{a:'check',kind,id:m.id,done:!closed}})
+    })
+    if (!parts.length) parts.push('暂无记录')
+    parts.push('发送「'+(review?'待验收':'待办')+' 内容」添加事项。')
+    if (start) buttons.push({label:'上一页',value:{a:'memo',kind,offset:start-5,closed}})
+    if (start+5<items.length) buttons.push({label:'下一页',value:{a:'memo',kind,offset:start+5,closed}})
+    buttons.push({label:closed?'回到清单':review?'已验收':'已完成',value:{a:'memo',kind,closed:!closed}},
+      {label:'添加事项',value:{a:'compose',kind}},{label:'返回面板',value:{a:'panel'}})
+    return buildCards({title:title+' · '+items.length,template:review?'orange':'green',parts,buttons})
+  }
+
+  async function compose(chatId,kind) {
+    const label = kind==='review'?'待验收':kind==='todo'?'待办':'管家指令'
+    const tip = kind==='chat'?'填写指令，或输入「排班 YYYY-MM-DD HH:mm 指令」预约。':'每次填写一个事项。'
+    const button = { tag:'button',name:'submit',type:'primary',form_action_type:'submit',
+      text:{tag:'plain_text',content:kind==='chat'?'交给管家':'添加'+label},
+      behaviors:[{type:'callback',value:{a:'submit',kind,nonce:randomBytes(12).toString('hex')}}] }
+    const card = {schema:'2.0',header:{title:{tag:'plain_text',content:label},template:'blue'},
+      body:{elements:[{tag:'markdown',content:tip},{tag:'form',name:'steward',elements:[
+        {tag:'input',name:'instruction',required:true,placeholder:{tag:'plain_text',content:'填写'+label}},button,
+      ]}]}}
+    try { await sendRaw(await withClient(),chatId,'interactive',JSON.stringify(card)) }
+    catch { await sendText(chatId,kind==='chat'?'请直接发消息给管家，或发送「排班 YYYY-MM-DD HH:mm 指令」。':'请发送「'+label+' 内容」添加事项。') }
+  }
+
+  async function handleMenu(data,gen) {
+    const cfg = settingsOf()
+    if (!isCurrent(gen) || !cfg.boundOpenId || data?.operator?.operator_id?.open_id !== cfg.boundOpenId || !cfg.boundChatId) return
+    const menus = new Map([
+      ['steward_panel',{a:'panel'}],['steward_todo',{a:'memo',kind:'todo'}],
+      ['steward_review',{a:'memo',kind:'review'}],['steward_overview',{a:'overview'}],
+      ['steward_timeline',{a:'history'}],['steward_agenda',{a:'agenda'}],
+    ])
+    const value = menus.get(data.event_key)
+    if (value) await processAction(value,{chatId:cfg.boundChatId,openId:cfg.boundOpenId})
+  }
+
+  async function pushOverview() {
+    const cfg = settingsOf()
+    if (!cfg.boundOpenId || !cfg.boundChatId) throw new Error('请先与飞书机器人私聊并绑定')
+    return sendOverview(cfg.boundChatId)
+  }
+
   async function renderPanelCards() {
     const snap = await callOp('snapshot', {})
     const rows = Array.isArray(snap.rows) ? snap.rows : []
@@ -1618,6 +1897,13 @@ export function createFeishuGateway(deps) {
     ]
     if (stewardRow?.display || stewardRow?.title) partsLines.push(`总管家会话：${stewardRow.display || stewardRow.title}（${stewardRow.sessionId}）`)
     parts.push(partsLines.join('\n'))
+    for (const kind of ['todo','review']) {
+      const open = (snap.memos || []).filter(m=>m.kind===kind && !m.doneAt)
+      parts.push('**'+(kind==='todo'?'待办':'待验收')+' · '+open.length+'**\n'+
+        (open.slice(0,3).map(m=>'□ '+formatReplyText(m.text.slice(0,100))).join('\n') || '暂无'))
+    }
+    const next = snap.jobs?.find(j => j.status === 'planned')
+    if (next) parts.push('**下一项 · ' + formatTime(next.at) + '**\n' + formatReplyText(next.text.slice(0, 140)))
     const outline = outlineBlock(snap.stewardOutline)
     if (outline) parts.push(outline)
     const sum = summaryBlock(snap.summary)
@@ -1638,7 +1924,14 @@ export function createFeishuGateway(deps) {
     parts.push(pending.length > 0 ? `**待你拍板**\n${pending.join('\n')}` : '**待你拍板**\n暂无')
     parts.push('发送「帮助」查看全部指令；点按钮可直接操作。')
     const buttons = buildPanelButtons(rows.map((row) => row.sessionId), stewardId)
-    return buildCards({ title: '总管家面板', subtitle: null, template: 'blue', parts, buttons })
+    const cards = buildCards({ title: '总管家面板', subtitle: null, template: 'blue', parts, buttons })
+    const last = cards.at(-1)
+    const actions = last.elements.filter(e=>e.tag==='action').flatMap(e=>e.actions)
+    if (actions.length < buttons.length) {
+      last.elements = last.elements.filter(e=>e.tag!=='action')
+      cards.push(...buildCards({title:'管家操作',parts:['选择下方操作'],buttons}))
+    }
+    return cards
   }
 
   async function renderListCards() {
@@ -1687,6 +1980,7 @@ export function createFeishuGateway(deps) {
     return sendCards(client, chatId, cards)
   }
 
+  const received = new Map()
   async function handleInbound(data, gen) {
     if (!isCurrent(gen)) return
     const openId = String(data?.sender?.sender_id?.open_id ?? '').trim()
@@ -1731,11 +2025,17 @@ export function createFeishuGateway(deps) {
     }
     // 已绑定：只认绑定的 open_id
     if (openId !== cfg.boundOpenId) return
+    if (message.message_id) {
+      const now = Date.now()
+      for (const [id, expiry] of received) if (expiry < now) received.delete(id)
+      if (received.has(message.message_id)) return
+      received.set(message.message_id, now + 600000)
+    }
     // 私聊里顺手同步 chatId（用户可能换了会话窗口）；群聊不覆盖，避免面板内容被推到群里
     if (chatType !== 'group' && chatId && chatId !== cfg.boundChatId) {
       try { await writeSettings({ boundChatId: chatId }) } catch { /* 忽略 */ }
     }
-    await runCommand(parsed, { openId, chatId })
+    await runCommand(parsed, { openId, chatId, messageId: message.message_id })
   }
 
   async function runCommand(parsed, ctx) {
@@ -1767,7 +2067,19 @@ export function createFeishuGateway(deps) {
         await reply(`发送失败：${cleanError(err)}`)
         return
       }
-      // 0.4.4：转发成功不再回执；只有总管家正忙、走排队时才提示一句，并告知插队方式。
+      // 仅在宿主接受后回应，旧 SDK 或未授权时回退到文字。
+      let reacted = false
+      try {
+        const api = currentClient()?.im?.messageReaction
+        if (api?.create && ctx.messageId) {
+          const result = await api.create({
+            path: { message_id: ctx.messageId },
+            data: { reaction_type: { emoji_type: 'OK' } },
+          })
+          reacted = result?.code === 0 || Boolean(result?.data?.reaction_id)
+        }
+      } catch { /* 文字兜底 */ }
+      if (!reacted && !(mode === 'queue' && busy)) await reply('👌 总管家已接收，正在处理。')
       if (mode === 'queue' && busy) {
         await reply('总管家正在忙，消息已排队；要插队请发送：插队 <内容>')
       }
@@ -1781,6 +2093,27 @@ export function createFeishuGateway(deps) {
           const value = String(parsed.args[0] ?? '').trim()
           if (value === '') { await reply('格式：插队 <内容>'); return }
           await forwardToSteward(value, { mode: 'steer' })
+          return
+        }
+        case 'memo': {
+          const [kind,text] = parsed.args
+          if (text) await callOp('memo',{action:'add',kind,text})
+          await deliverCards(chatId,await memoCards(kind))
+          return
+        }
+        case 'agenda': {
+          const [arg, head] = parsed.args
+          if (arg) {
+            const m = arg.match(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d)\s+([\s\S]+)$/)
+            const at = m && new Date(m[1] + 'T' + m[2])
+            if (head !== '排班' || !m || !Number.isFinite(+at) || formatTime(+at) !== (Number(m[1].slice(5,7)) + '-' + m[1].slice(-2) + ' ' + m[2])) {
+              await reply('格式：排班 YYYY-MM-DD HH:mm 指令（宿主当地时间）')
+              return
+            }
+            await callOp('plan', { action: 'add', text: m[3], at: +at })
+            await reply('已排班 · ' + formatTime(+at))
+          }
+          await deliverCards(chatId, await agendaCards(head === '时间线'))
           return
         }
         case 'help':
@@ -1914,26 +2247,22 @@ export function createFeishuGateway(deps) {
 
   async function sendOverview(chatId) {
     const client = await withClient()
-    if (!client) { await sendText(chatId, '飞书未连接，无法发送总览图'); return }
+    if (!client) throw new Error('飞书未连接，无法发送总览图')
     await sendText(chatId, '正在生成总览图…')
-    const result = await callOp('image.render', { format: 'png' })
+    const result = await callOp('image.render', { format: 'png' }).catch(()=>null)
     if (result?.format === 'png' && typeof result.path === 'string' && fs.existsSync(result.path)) {
-      const size = fs.statSync(result.path).size
-      if (size > MAX_IMAGE_BYTES) {
-        await replyWithPath(chatId, result.path)
-        return
-      }
+      try {
+        if (fs.statSync(result.path).size > MAX_IMAGE_BYTES) throw new Error('图片过大')
       const uploaded = await client.im.image.create({ data: { image_type: 'message', image: fs.readFileSync(result.path) } })
       const imageKey = uploaded?.image_key ?? uploaded?.data?.image_key
       if (!imageKey) throw new Error('总览图上传失败（没有拿到 image_key）')
       await sendRaw(client, chatId, 'image', JSON.stringify({ image_key: imageKey }))
-      return
+      return {format:'png'}
+      } catch { /* 飞书未授权图片上传时退回原生卡片 */ }
     }
-    await replyWithPath(chatId, result?.path ?? '')
-  }
-
-  async function replyWithPath(chatId, filePath) {
-    await sendText(chatId, `总览图生成好了，但这台机器没能发送 PNG（可能没有渲染服务或图片过大）。\n文件路径：${filePath}`)
+    await sendText(chatId,'图片暂不可用，已改用互动面板。')
+    await deliverCards(chatId,await renderPanelCards())
+    return {format:'card'}
   }
 
   async function handleCardAction(data, gen) {
@@ -1948,6 +2277,14 @@ export function createFeishuGateway(deps) {
     if (!value || typeof value !== 'object') return {}
     const chatId = String(data?.context?.open_chat_id ?? data?.context?.openChatId ?? cfg.boundChatId ?? '').trim()
     const ctxName = String(data?.operator?.name ?? '').trim()
+    if (value.a === 'submit') {
+      const text = String(data?.action?.form_value?.instruction || '').trim()
+      if (!text || !value.nonce) return {}
+      const key = 'submit:'+value.nonce
+      if (received.get(key)>Date.now()) return {}
+      received.set(key,Date.now()+600000)
+      value = {...value,text}
+    }
     void processAction(value, { chatId, openId, ctxName }).catch((err) => {
       logger?.warn?.(`[dsh-steward] 飞书按钮操作失败：${cleanError(err)}`)
     })
@@ -1960,6 +2297,42 @@ export function createFeishuGateway(deps) {
     if (chatId === '') return
     try {
       switch (value.a) {
+        case 'overview':
+          await sendOverview(chatId)
+          return
+        case 'compose':
+          await compose(chatId,value.kind)
+          return
+        case 'submit':
+          if (value.kind === 'chat') {
+            const parsed = parseCommand(value.text)
+            await runCommand(parsed.cmd==='agenda'?parsed:{cmd:'chat',args:[value.text]},{...ctx,chatId})
+          } else {
+            await callOp('memo',{action:'add',kind:value.kind,text:value.text})
+            await deliverCards(chatId,await memoCards(value.kind))
+          }
+          return
+        case 'memo':
+          await deliverCards(chatId,await memoCards(value.kind,value.offset,value.closed))
+          return
+        case 'check':
+          await callOp('memo',{action:'check',id:value.id,done:value.done})
+          await sendText(chatId,!value.done?'已恢复':value.kind==='review'?'✓ 已验收':'✓ 已完成')
+          await deliverCards(chatId,await memoCards(value.kind))
+          return
+        case 'outline':
+          await deliverCards(chatId, await renderOutlineCards())
+          return
+        case 'run':
+        case 'cancel':
+          await callOp('plan', { action: value.a, id: value.id })
+          await sendText(chatId, value.a === 'run' ? '👌 已提交给总管家' : '已取消排班')
+          await deliverCards(chatId, await agendaCards(false))
+          return
+        case 'agenda':
+        case 'history':
+          await deliverCards(chatId, await agendaCards(value.a === 'history', value.offset))
+          return
         case 'panel':
           await deliverCards(chatId, await renderPanelCards())
           return
@@ -1995,7 +2368,26 @@ export function createFeishuGateway(deps) {
     }
   }
 
-  /** 把当前面板推送到绑定的聊天（面板按钮 / 手动触发）。 */
+  /** 只转发用户选定的有效分享。 */
+  async function pushLink(link, mode) {
+    // 分享链接可能有写权限，始终按绑定的 open_id 私发，不用群聊 chat_id。
+    const owner = settingsOf().boundOpenId
+    if (!owner) throw new Error('请先绑定飞书用户')
+    const client = await withClient()
+    if (!client || owner !== settingsOf().boundOpenId) throw new Error('连接或绑定已变化，请重试')
+    const label = mode === 'write' ? '可操作' : '只读'
+    const card = {
+      header: { template: 'blue', title: { tag: 'plain_text', content: '总管家 · ' + label } },
+      elements: [
+        { tag: 'markdown', content: '此链接沿用原分享有效期。请勿转发。' },
+        { tag: 'action', actions: [{ tag: 'button', type: 'primary', url: link,
+          text: { tag: 'plain_text', content: '打开完整面板' } }] },
+      ],
+    }
+    await sendRaw(client, owner, 'interactive', JSON.stringify(card), { receiveIdType: 'open_id' })
+    return { sent: 1 }
+  }
+
   async function push(input = {}) {
     const cfg = settingsOf()
     if (cfg.boundOpenId === null) return { ok: false, code: 'steward/feishu-unbound', message: '还没有绑定飞书用户：先生成绑定码并在飞书里发送「绑定 <绑定码>」' }
@@ -2018,6 +2410,9 @@ export function createFeishuGateway(deps) {
     connect,
     disconnect,
     push,
+    pushOverview,
+    pushLink,
+    refreshAvatar,
     issueBindCode,
     unbind,
     reset,

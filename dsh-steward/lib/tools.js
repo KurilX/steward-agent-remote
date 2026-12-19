@@ -5,7 +5,9 @@
 // - 读工具直接执行；写工具里 ask/answer/decide 属于「一次执行类」直接执行；
 //   model/share/adopt 属于「二次确认类」，不带 confirmToken 时只回计划 + 口令。
 
-import { clip, buildRows, buildDetail, detectAttention, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
+import { editMemo } from './memo.js'
+import { collectBoard } from './board.js'
+import { attachDescendants, clip, buildRows, buildDetail, detectAttention, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
 import { buildOutlineMaterial, draftOutline, outlineKey, generateOutline } from './outline.js'
 import { generateSessionSummaries } from './summary.js'
 import { answerQuestion, decideCard } from './act.js'
@@ -111,6 +113,25 @@ export function createTools(deps) {
     if (typeof sessionId !== 'string' || sessionId === '' || ids.has(sessionId)) return ''
     return `${toolName}：会话 ${sessionId} 不在常用会话范围内（总管家只能查看/操作常用名单及其子会话）。如认为值得盯，先用 steward_watch 的 suggest 动作记一条建议，等用户在面板批准。`
   }
+
+  register({
+    name: 'steward_memo',
+    description: '列出备忘或添加待办、待验收。完成与验收由用户亲自勾选。每条记录一个具体事项。',
+    parameters: {
+      action: { type:'string', enum:['list','add'], required:true },
+      kind: { type:'string', enum:['todo','review'], description:'todo 待办，review 待验收' },
+      text: { type:'string', description:'项目、工作内容或交付物与验收方式' },
+    },
+    output: { ...ok({message:{type:'string',required:true}}), render:(_args,value)=>textBlocks(value.message) },
+    timeoutMs: READ_TIMEOUT, isConcurrencySafe:()=>false,
+    async execute(args) {
+      if (!getStewardId()) return {message:'请先指定总管家'}
+      if (!['list','add'].includes(args.action)) return {message:'仅允许列出或添加事项'}
+      const result = await editMemo(ledger,args,'管家')
+      return {message:JSON.stringify(result)}
+    },
+    presentCall:()=>({card:'generic',title:'管家备忘录'}),
+  })
 
   // ─────────────────────────── steward_overview ───────────────────────────
   register({
@@ -1110,7 +1131,9 @@ export function createTools(deps) {
     isConcurrencySafe: () => false,
     async execute(args) {
       const rows = await rowsFor(args.only === 'attention' ? 'attention' : 'all')
-      return renderOverview(rows, { format: args.format === 'html' ? 'html' : 'png' })
+      await attachDescendants(getCtx(),rows)
+      const board = await collectBoard(getCtx(),ledger.snapshot(),rows)
+      return renderOverview(rows, { ...board, format: args.format === 'html' ? 'html' : 'png' })
     },
     presentCall: () => ({ card: 'generic', title: '生成总览图', kind: 'other' }),
   })

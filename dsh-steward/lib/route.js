@@ -4,6 +4,9 @@
 // 所以面板拿到的请求已经是「已认证的 owner」请求。
 
 import { buildRows, buildDetail, detectAttention, attachDescendants, readEvents, readTitle, collectInteractions, readQuestionState, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
+import { editMemo, memos } from './memo.js'
+import { collectBoard } from './board.js'
+import { agenda } from './planner.js'
 import { generateOutline } from './outline.js'
 import { generateSessionSummaries } from './summary.js'
 import { answerQuestion, decideCard } from './act.js'
@@ -249,6 +252,8 @@ export function createOps(deps) {
       sharesError,
       shareCapability,
       // 0.3.13：常用会话汇总落库（自动生成与手动生成共用），刷新页面/重连后仍能看到最近一次结果。
+      memos: memos(state),
+      jobs: agenda(state),
       summary: state.digest?.summary ?? null,
       outlineAuto: state.settings.outlineAuto,
       confirmStoreSize: confirms.size(),
@@ -279,6 +284,8 @@ export function createOps(deps) {
       sharesError: value.sharesError,
     }))
     map.set('so', JSON.stringify(value.stewardOutline ?? null))
+    map.set('memos', JSON.stringify(value.memos))
+    map.set('jobs', JSON.stringify(value.jobs))
     map.set('sm', JSON.stringify(value.summary ?? null))
     map.set('fs', JSON.stringify(value.feishu ?? null))
     return map
@@ -398,6 +405,8 @@ export function createOps(deps) {
       removed,
       ...(metaChanged ? { stewardId: value.stewardId, settings: value.settings, outlineAuto: value.outlineAuto } : {}),
       ...(outlineChanged ? { stewardOutline: value.stewardOutline } : {}),
+      ...(base.fingerprints.get('memos') !== next.get('memos') ? { memos: value.memos } : {}),
+      ...(base.fingerprints.get('jobs') !== next.get('jobs') ? { jobs: value.jobs } : {}),
       ...(summaryChanged ? { summary: value.summary } : {}),
       ...(feishuChanged ? { feishu: value.feishu } : {}),
       ...(suggestionsChanged ? { suggestions: value.suggestions } : {}),
@@ -414,6 +423,14 @@ export function createOps(deps) {
     switch (op) {
       case 'snapshot':
         return pass(await snapshotWithCursor(input.since))
+
+      case 'memo':
+        try { return pass(await editMemo(ledger,input)) }
+        catch (err) { return fail(err.message,'steward/memo') }
+
+      case 'plan':
+        try { return pass(await deps.planner.command(input)) }
+        catch (err) { return fail(err.message, 'steward/plan') }
 
       case 'watch.add': {
         const sessionId = String(body.sessionId ?? '').trim()
@@ -745,6 +762,17 @@ export function createOps(deps) {
         return pass(result)
       }
 
+      case 'avatar.follow': {
+        if (typeof input.enabled !== 'boolean') return fail('请选择头像来源')
+        if (input.enabled) {
+          if (!feishu?.refreshAvatar) return fail('请先连接飞书机器人')
+          try { await feishu.refreshAvatar() }
+          catch { return fail('同步失败，请确认飞书机器人已连接并已发布头像。原头像已保留。') }
+        }
+        await ledger.mutate(s => { s.settings.followBotAvatar = input.enabled })
+        return pass(await snapshot())
+      }
+
       case 'avatar.set': {
         // 0.3.3：配置总管家头像。存成一行字符串：data:image base64 / http(s) 图片地址 / 短文字或 emoji。
         // 不接受 svg（防脚本）、file:// 或超长 data URL。
@@ -752,6 +780,7 @@ export function createOps(deps) {
         const value = raw === null || raw === undefined ? '' : String(raw).trim()
         if (value === '') {
           await ledger.mutate((s) => {
+            s.settings.followBotAvatar = false
             s.settings.stewardAvatar = null
           })
           await ledger.audit({ action: 'avatar', target: 'steward', after: { cleared: true }, confirmation: 'n/a' })
@@ -767,6 +796,7 @@ export function createOps(deps) {
       return fail('头像只支持 http(s) 图片地址、data:image base64，或不超过 8 个字符的文字')
         }
         await ledger.mutate((s) => {
+          s.settings.followBotAvatar = false
           s.settings.stewardAvatar = value
         })
         await ledger.audit({ action: 'avatar', target: 'steward', after: { size: value.length }, confirmation: 'n/a' })
@@ -1008,6 +1038,26 @@ export function createOps(deps) {
         return pass({ ...result, snapshot: await snapshot() })
       }
 
+      case 'feishu.overview':
+        if (!feishu?.pushOverview) return fail('请先连接飞书机器人')
+        try { return pass(await feishu.pushOverview()) }
+        catch { return fail('发送失败，请检查绑定、连接和发送权限') }
+
+      case 'feishu.link': {
+        if (!feishu?.pushLink) return fail('飞书未连接')
+        try {
+          const id = String(input.shareId || '')
+          const shares = await ctx.get('liveshareShares')?.list()
+          const share = shares?.shares?.find(item => id && item.shareId === id && item.sessionId === getStewardId())
+          if (!share || !/^https:\/\//i.test(share.link) || !['view','write'].includes(share.sessionMode)) {
+            return fail('未找到当前管家的有效 HTTPS 分享，请重新创建分享')
+          }
+          const result = await feishu.pushLink(share.link, share.sessionMode)
+          await ledger.audit({action:'feishu-link', target:id, after:{mode:share.sessionMode}, confirmation:'once'})
+          return pass(result)
+        } catch { return fail('发送失败，请检查分享是否有效、飞书连接和私聊权限') }
+      }
+
       case 'feishu.push': {
         if (!feishu) return fail('飞书通道未初始化', 'steward/feishu-unavailable')
         const result = await feishu.push({ sessionId: input.sessionId })
@@ -1031,7 +1081,9 @@ export function createOps(deps) {
             ? String(stored.outline).split('\n').find((line) => line.trim() !== '')?.trim().slice(0, 40) ?? null
             : null
         }
+        const board = await collectBoard(ctx,state,rows)
         const html = buildOverviewHtml(rows, {
+          ...board,
           title: '总管家总览',
           viewer: input.viewer === true,
           readOnly: input.readOnly === true,
@@ -1041,9 +1093,10 @@ export function createOps(deps) {
       }
 
       case 'image.render': {
-        const rows = await buildRows(ctx, await entries())
+        const rows = await withChildren(ctx,await buildRows(ctx,await entries()))
+        const board = await collectBoard(ctx,ledger.snapshot(),rows)
         const render = typeof deps.renderOverview === 'function' ? deps.renderOverview : defaultRenderOverview
-        const result = await render(rows, { format: input.format === 'html' ? 'html' : 'png', ctx })
+        const result = await render(rows, { ...board, format: input.format === 'html' ? 'html' : 'png', ctx })
         await rememberOverview(ledger, result)
         return pass(result)
       }
