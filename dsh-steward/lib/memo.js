@@ -6,7 +6,7 @@ const key = text => clean(text).replace(/[。.!！\s]+$/g, '')
 export function memos(state) {
   const owner = state.settings.stewardId
   return (state.memos || []).filter(m => owner && m.owner === owner &&
-    (!m.sessionId || m.sessionId === owner || Object.hasOwn(state.watch || {}, m.sessionId)))
+    (!m.sessionId || (m.sessionId !== owner && Object.hasOwn(state.watch || {}, m.sessionId))))
 }
 
 function insert(state, kind, text, source, row) {
@@ -17,9 +17,9 @@ function insert(state, kind, text, source, row) {
   if (!['todo','review'].includes(kind)) throw new Error('请选择待办或待验收')
   state.memos ||= []
   const hit = state.memos.find(m => m.owner === owner && m.kind === kind &&
-    key(m.text) === key(title) && (row ? m.sessionId === row.sessionId : !m.doneAt))
+    key(m.text) === key(title) && ((m.sessionId || null) === (row?.sessionId || null) && (source === '汇总' || !m.doneAt)))
   if (hit) return hit
-  const id = row ? createHash('sha256').update(JSON.stringify([owner,row.sessionId,key(title)])).digest('hex').slice(0,32) : randomUUID()
+  const id = source === '汇总' ? createHash('sha256').update(JSON.stringify([owner,row.sessionId,kind,key(title)])).digest('hex').slice(0,32) : randomUUID()
   const item = { id, owner, kind, text:title, source, createdAt:Date.now(), doneAt:null,
     sessionId:row?.sessionId || null, project:row?.display || '' }
   state.memos.unshift(item)
@@ -43,7 +43,10 @@ export async function editMemo(ledger, input, source = '面板') {
   let result
   await ledger.mutate(s => {
     if (action === 'add') {
-      result = insert(s,kind,text,source)
+      const id = input.sessionId
+      if (id && (id === s.settings.stewardId || !Object.hasOwn(s.watch, id))) throw new Error('请选择常用会话')
+      const row = id ? { sessionId:id, display:s.watch[id].alias || input.project || '' } : null
+      result = insert(s,kind,text,source,row)
       return
     }
     if (source === '管家' || action !== 'check' || typeof done !== 'boolean') throw new Error('请由用户勾选事项')

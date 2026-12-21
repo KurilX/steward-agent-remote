@@ -236,7 +236,7 @@ window.__ModuleLoader__.load({
       activityLabel: '活动',
       manualAddTitle: '手动添加会话',
       manualPlaceholder: '粘贴会话 ID…',
-      rename: '改名',
+      rename: '设置别名',
       renameSave: '保存名字',
       aliasPlaceholder: '别名（留空 = 用原会话标题）',
       // 详情 / 轮次
@@ -644,7 +644,7 @@ window.__ModuleLoader__.load({
       activityLabel: 'Activity',
       manualAddTitle: 'Add a session manually',
       manualPlaceholder: 'Paste a session ID…',
-      rename: 'Rename',
+      rename: 'Set alias',
       renameSave: 'Save name',
       aliasPlaceholder: 'Alias (leave empty to use the session title)',
       turnTitle: 'Turn {n}',
@@ -964,16 +964,22 @@ window.__ModuleLoader__.load({
       '.stw-block-warn{border-color:var(--dsw-alias-state-warn-primary)}',
       '.stw-block-error{border-color:var(--dsw-alias-state-error-primary)}',
       '.stw-pre{font-size:13px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;min-width:0;max-width:100%;padding:8px 10px;border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
-      '.stw-chat-area{display:flex;gap:8px;min-width:0;align-items:flex-start}',
-      '.stw-chat-list{display:flex;flex-direction:column;gap:16px;min-width:0;flex:1 1 auto}',
-      '.stw-turn-rail{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;gap:5px;padding:4px 0;min-width:22px}',
-      '.stw-turn-dot{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;margin:0;padding:0;border-radius:6px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;line-height:1;cursor:pointer}',
-      '.stw-turn-dot:hover{background:var(--stw-hover)}',
-      '.stw-turn-dot:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}',
-      '.stw-turn-dot-user{border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-state-error-primary);background:rgba(220,60,60,0.12)}',
-      '.stw-turn-dot-active{box-shadow:0 0 0 2px var(--stw-active);border-color:var(--dsw-alias-brand-primary)}',
-      '.stw-turn-dot-user.stw-turn-dot-active{box-shadow:0 0 0 2px rgba(220,60,60,0.25)}',
-      '.stw-turn{display:flex;flex-direction:column;gap:10px;min-width:0}',
+      // 两列共享同一组网格行，每个编号跟随对应轮次滚动。
+      '.stw-chat-area{display:grid;grid-template-columns:30px minmax(0,1fr);gap:24px 12px;min-width:0;align-items:start;width:100%;max-width:900px;margin:0 auto;padding:6px 0 16px}',
+      '.stw-chat-list,.stw-turn-rail{display:contents}',
+      '.stw-turn-dot{grid-column:1;justify-self:center;align-self:start;width:28px;height:28px;margin-top:4px;appearance:none;padding:0;border-radius:50%;border:1px solid var(--stw-border-soft);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font:600 11px/1 system-ui;font-variant-numeric:tabular-nums;cursor:pointer;transition:background .15s,box-shadow .15s}',
+      '.stw-turn-dot-user{background:var(--stw-wash);color:var(--stw-ink)}',
+      '.stw-turn-dot:hover,.stw-turn-dot:focus-visible{outline:2px solid var(--stw-ink);outline-offset:2px}',
+      '.stw-turn-dot-active{background:var(--stw-ink);color:white;border-color:transparent;box-shadow:0 0 0 4px var(--stw-wash)}',
+      '.stw-turn{grid-column:2;display:flex;flex-direction:column;gap:14px;min-width:0;scroll-margin-top:12px}',
+      '.stw-chat-area>.stw-msg-row,.stw-chat-area>.stw-optimistic{grid-column:2}',
+      '.stw-side-entry{display:flex;align-items:center;min-width:0;gap:2px}',
+      '.stw-edit-title{background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;border:0;padding:4px;font:18px/1 system-ui;border-radius:8px;min-width:28px;min-height:32px}',
+      '.stw-edit-title:hover,.stw-edit-title:focus-visible{background:var(--stw-wash);color:var(--stw-ink)}',
+      '.stw-memo-group{border-top:1px solid var(--stw-border-soft);padding:6px 0}',
+      '.stw-memo-group summary{cursor:pointer;font-size:13px;color:var(--stw-ink);font-weight:600;padding:6px;overflow-wrap:anywhere}',
+      '.stw-memo-editor select.stw-input{flex:0 1 32%;max-width:140px}',
+      '@media(max-width:720px){.stw-side-entry{flex:none}.stw-chat-area{grid-template-columns:24px minmax(0,1fr);gap:20px 7px}.stw-turn-dot{width:23px;height:23px;font-size:10px}}',
       // 0.3.5：原生对话风——无边框轻气泡：管家靠左纯文本带头像，用户靠右浅色气泡
       '.stw-msg-row{display:flex;align-items:flex-start;gap:8px;min-width:0}',
       '.stw-msg-row-user{justify-content:flex-end}',
@@ -1215,7 +1221,13 @@ window.__ModuleLoader__.load({
       ".stw-page .stw-card,.stw-page .stw-side-item-active{border-color:var(--stw-border-soft);box-shadow:var(--stw-elevation);border-radius:14px}",
       ".stw-page .stw-side-item-active{box-shadow:inset 3px 0 var(--stw-ink);background:var(--stw-wash)}",
       ".stw-page .stw-msg-user{background:linear-gradient(135deg,var(--stw-active),var(--stw-wash));border-radius:18px 18px 5px 18px;padding:10px 15px}",
-      ".stw-page .stw-msg-assistant{line-height:1.75}",
+      ".stw-page .stw-msg-assistant{line-height:1.78;border:1px solid var(--stw-border-soft);border-radius:5px 18px 18px 18px;background:var(--dsw-alias-bg-layer-1);padding:12px 16px;box-shadow:var(--stw-elevation);max-width:100%}",
+      ".stw-page .stw-msg-body{font-size:14px;line-height:1.78;letter-spacing:.01em}",
+      ".stw-page .stw-msg-body>:first-child{margin-top:0}.stw-page .stw-msg-body>:last-child{margin-bottom:0}",
+      ".stw-page .stw-detail-body{background:linear-gradient(180deg,var(--stw-wash),transparent 180px);scrollbar-gutter:stable}",
+      ".stw-page .stw-composer textarea{border-radius:14px;border:1px solid var(--stw-border-soft);padding:12px 14px;line-height:1.6}",
+      ".stw-page .stw-composer textarea:focus{outline:2px solid var(--stw-ink);outline-offset:1px}",
+      "@media(max-width:600px){.stw-page .stw-msg-assistant{padding:9px 11px}.stw-page .stw-msg-row-user .stw-msg{max-width:94%}}",
       ".stw-meter{font-size:12px;line-height:1.65;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}",
       ".stw-meter summary{cursor:pointer;color:var(--stw-ink);width:fit-content}",
       ".stw-meter-line{display:grid;gap:6px;padding:12px;border-radius:12px;background:var(--stw-wash);margin-top:6px}",
@@ -4285,6 +4297,33 @@ window.__ModuleLoader__.load({
             return n;
           };
 
+          const renameButton = (row, compact = false) => {
+            if (access.readOnly || !row) return null;
+            const name = row.title || row.alias || row.display || row.label || '';
+            return h('button', {
+              type:'button', className:compact?'stw-edit-title':'stw-btn', disabled:busy,
+              title:'重命名会话', 'aria-label':'重命名会话 · ' + name,
+              onClick:()=>setEditTitle({sessionId:row.sessionId,title:name === row.sessionId ? '' : name}),
+            },compact?'✎':'重命名');
+          };
+          const titleDialog = () => !editTitle ? null : h('div',{className:'stw-overlay'},
+            h('form',{className:'stw-dialog', role:'dialog', 'aria-modal':true,'aria-label':'重命名会话',
+              onKeyDown:e=>{ if (!busy && e.key==='Escape') setEditTitle(null); },
+              onSubmit:async e=>{
+                e.preventDefault();
+                if (access.readOnly || !editTitle.title.trim()) return;
+                const result = await run(()=>call('session.rename',{sessionId:editTitle.sessionId,title:editTitle.title.trim()}),t('renamed'));
+                if (result.ok) { applySnapshot(result.value); setEditTitle(null); }
+                else setEditTitle({...editTitle,error:errorMessage(result.error)});
+              }},
+              h('strong',{className:'stw-dialog-title'},'重命名会话'),
+              h('input',{className:'stw-input',autoFocus:true,required:true,disabled:busy,'aria-label':'会话名称',
+                value:editTitle.title,onFocus:e=>e.target.select(),onChange:e=>setEditTitle({...editTitle,title:e.target.value,error:null})}),
+              h('small',{className:'stw-hint'},'同步修改 DSH 会话标题，并清除本地别名。'),
+              editTitle.error ? h('div',{role:'alert'},editTitle.error) : null,
+              h('div',{className:'stw-row'},
+                h('button',{type:'button',className:'stw-btn',disabled:busy,onClick:()=>setEditTitle(null)},t('cancel')),
+                h('button',{type:'submit',className:'stw-btn stw-btn-primary',disabled:busy||!editTitle.title.trim()},t('renameSave')))));
           const renderChildTree = (forest, topId) => {
             const flat = flattenTree(forest, collapsed);
             if (flat.length === 0) return null;
@@ -4323,7 +4362,7 @@ window.__ModuleLoader__.load({
                 modelLabelOf(child) ? h('div', { className: 'stw-chip' }, t('model') + ': ' + modelLabelOf(child)) : null,
                 pend.length > 0 ? h('div', { className: 'stw-pending' }, pend.join(' · ')) : null,
                 lines.map((line, i) => h('div', { key: 'pl-' + i, className: 'stw-chip' }, line)),
-                child.outlineFirstLine ? h('div', { className: 'stw-chip' }, String(child.outlineFirstLine)) : null)
+                child.outlineFirstLine ? h('div', { className: 'stw-chip' }, String(child.outlineFirstLine)) : null), renameButton(child)
               ));
             }));
           };
@@ -4358,6 +4397,7 @@ window.__ModuleLoader__.load({
                 pend.length > 0 ? h('div', { className: 'stw-pending' }, pend.join(' · ')) : null,
                 lines.map((line, i) => h('div', { key: 'pl-' + i, className: 'stw-chip' }, line)),
                 row.outlineFirstLine ? h('div', { className: 'stw-chip' }, t('colOutline') + ': ' + String(row.outlineFirstLine)) : null),
+              renameButton(row),
               totalKids > 0 ? h('button', {
                 type: 'button', className: 'stw-btn', 'aria-expanded': isOpen ? 'true' : 'false',
                 onClick: () => setCollapsed((prev) => ({ ...prev, [row.sessionId]: isOpen })),
@@ -4643,14 +4683,14 @@ window.__ModuleLoader__.load({
                 const isUser = userTurnKeys.has(tid);
                 const active = effectiveActive === key;
                 return h('button', {
-                  key: 'dot-' + key,
+                  key: 'dot-' + key, style: {gridRow: ti+1},
                   type: 'button',
                   className: 'stw-turn-dot' + (isUser ? ' stw-turn-dot-user' : '') + (active ? ' stw-turn-dot-active' : ''),
                   'aria-label': t('turnJump') + (isUser ? ' · ' + t('turnUserMark') : ''),
                   'aria-pressed': active ? 'true' : 'false',
-                  title: t('turnJump'),
+                  title: (turn.blocks.find(b=>b.kind==='user')?.text || t('turnJump')).slice(0,90),
                   onClick: () => jumpToTurn(key),
-                }, h('span', { className: 'stw-turn-dot-inner', 'aria-hidden': true }, String(ti + 1)));
+                }, h('span', { className: 'stw-turn-dot-inner', 'aria-hidden': true }, String(turn.turn ?? ti + 1)));
               }),
             );
           };
@@ -4668,7 +4708,7 @@ window.__ModuleLoader__.load({
             const blockKey = (bi) => base + '-b' + bi;
             const lastAssistantIndex = turn.blocks.reduce((last, block, bi) => (block && block.kind === 'assistant' ? bi : last), -1);
             // 0.3.4：不再显示「第 N 轮 / 纯文本」标题；轮次只体现在侧边小方块上。
-            return h('div', { key: 'turn-' + base, className: 'stw-turn', 'data-turn-key': base },
+            return h('div', { key: 'turn-' + base, className: 'stw-turn', style: {gridRow:ti+1}, 'data-turn-key': base },
               turn.blocks.map((block, bi) => {
                 if (block.kind === 'user' || block.kind === 'assistant') {
                   // 0.3.8：对话气泡不再折叠，始终渲染完整文本（全文留在 DOM 里，不截断、不丢字）
@@ -4866,6 +4906,7 @@ window.__ModuleLoader__.load({
                 onClick: () => { if (!canOpen) { setNotice({ tone: 'warn', text: t('openUnavailable') }); return; } if (!openSession(selected)) setNotice({ tone: 'warn', text: t('openUnavailable') }); },
               }, t('open')),
               selectedIsTop ? h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { void togglePin(row); } }, row.pinned ? t('unpin') : t('pin')) : null,
+              renameButton(row),
               selectedIsTop && !renaming ? h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { setRenameDraft(row.alias || ''); setRenaming(true); } }, t('rename')) : null,
               selectedIsTop ? h('button', { type: 'button', className: 'stw-btn stw-btn-danger', disabled: busy, onClick: () => setPendingAction({ kind: 'unwatch', sessionId: row.sessionId, display: String(display) }) }, t('unwatch')) : null,
               h('button', {
@@ -5228,6 +5269,8 @@ window.__ModuleLoader__.load({
             void refresh();
           };
           const [memoDraft, setMemoDraft] = React.useState({todo:'',review:''});
+          const [memoTargets, setMemoTargets] = React.useState({});
+          const [editTitle, setEditTitle] = React.useState(null);
           const [rates, setRates] = React.useState(() => {
             try { return JSON.parse(globalThis.localStorage.getItem('stw.rates') || '{}') || {}; }
             catch { return {}; }
@@ -5247,7 +5290,7 @@ window.__ModuleLoader__.load({
             return h('details',{className:'stw-meter'},
               h('summary',null,'用量 · ' + total.toLocaleString() + ' tokens · 约 ¥' + price.toFixed(4) +
                 (missing ? ' · ' + missing + ' 次未上报' : '')),
-              h('p',{className:'stw-hint'},'当前会话全部可读记录。未上报的调用不计费。单价为元 / 百万 tokens，按模型保存在本机。默认参考 DeepSeek Flash 或 Pro 高峰价，其他模型按 Flash 示例价估算。'),
+              h('p',{className:'stw-hint'},'当前会话全部可读记录。未上报的调用不计入估算。单价为元 / 百万 tokens，按模型保存在本机。默认参考 DeepSeek Flash 或 Pro 高峰价，其他模型按 Flash 示例价估算。'),
               data.map(({model,source,input,output,cache,cost,prices,calls}) =>
                 h('div',{key:model+source,className:'stw-meter-line'},
                   h('strong',null,source + ' · ' + model + ' · ' + calls + ' 次'),
@@ -5278,24 +5321,43 @@ window.__ModuleLoader__.load({
             const open = items.filter(m=>!m.doneAt);
             const closed = items.filter(m=>m.doneAt).sort((a,b)=>b.doneAt-a.doneAt);
             const disabled = busy || access.readOnly || !stewardId;
+            const projects = rows.filter(r=>r.sessionId!==stewardId);
+            const target = projects.find(r=>r.sessionId===memoTargets[kind]);
+            const groups = list => {
+              const bySession = new Map();
+              for (const m of list) {
+                const id = m.sessionId || '';
+                if (!bySession.has(id)) bySession.set(id,[]);
+                bySession.get(id).push(m);
+              }
+              return Array.from(bySession, ([id,group])=>{
+                const name = projects.find(r=>r.sessionId===id)?.display || group[0].project || '未分配会话';
+                return h('details',{key:id||'unassigned',className:'stw-memo-group',open:group.length <= 5},
+                  h('summary',null,name+' · '+group.length),group.map(line));
+              });
+            };
             const line = m => h('label',{key:m.id,className:'stw-memo-line'},
               h('input',{type:'checkbox',checked:Boolean(m.doneAt),disabled,
                 'aria-label':(m.doneAt?'恢复':review?'验收':'完成')+' '+m.text,
                 onChange:()=>updateMemo({action:'check',id:m.id,kind,done:!m.doneAt})}),
-              h('span',null,h('small',{className:'stw-hint'},[m.project,m.source,m.doneAt?new Date(m.doneAt).toLocaleString():null].filter(Boolean).join(' · ')),
+              h('span',null,h('small',{className:'stw-hint'},[m.source,m.doneAt?new Date(m.doneAt).toLocaleString():null].filter(Boolean).join(' · ')),
                 h(m.doneAt?'s':'div',null,m.text)));
             return h('section',{key:kind,className:'stw-memo-box','aria-label':title},
               h('div',{className:'stw-row'},h('strong',null,title),h('span',{className:'stw-chip'},String(open.length)),
                 h('span',{className:'stw-space'}),h('small',{className:'stw-hint'},review?'勾选即验收':'勾选即完成')),
               !access.readOnly ? h('form',{className:'stw-memo-editor',onSubmit:e=>{
                 e.preventDefault();
-                if (!disabled && memoDraft[kind].trim()) void updateMemo({action:'add',kind,text:memoDraft[kind]});
-              }}, h('input',{className:'stw-input',maxLength:1600,disabled,value:memoDraft[kind],
+                if (!disabled && memoDraft[kind].trim()) void updateMemo({action:'add',kind,text:memoDraft[kind],sessionId:target?.sessionId,project:target?.display});
+              }},
+                h('select',{className:'stw-input','aria-label':title+'所属会话',value:target?.sessionId || '',disabled,
+                  onChange:e=>setMemoTargets({...memoTargets,[kind]:e.target.value})},
+                  h('option',{value:''},'未分配会话'),projects.map(r=>h('option',{key:r.sessionId,value:r.sessionId},r.display || r.title || r.sessionId))),
+                h('input',{className:'stw-input',maxLength:1600,disabled,value:memoDraft[kind],
                 placeholder:review?'交付物和验收标准':'记录下一件要做的事','aria-label':'添加'+title,
                 onChange:e=>setMemoDraft({...memoDraft,[kind]:e.target.value})}),
                 h('button',{type:'submit',className:'stw-btn',disabled:disabled||!memoDraft[kind].trim()},'添加')) : null,
-              h('div',{className:'stw-memo-list'},open.length?open.map(line):h('div',{className:'stw-hint'},'暂无'+title+'事项')),
-              closed.length ? h('details',null,h('summary',null,(review?'已验收':'已完成')+' · '+closed.length),h('div',{className:'stw-memo-list'},closed.map(line))) : null);
+              h('div',{className:'stw-memo-list'},open.length?groups(open):h('div',{className:'stw-hint'},'暂无'+title+'事项')),
+              closed.length ? h('details',null,h('summary',null,(review?'已验收':'已完成')+' · '+closed.length),h('div',{className:'stw-memo-list'},groups(closed))) : null);
           }));
           const renderPlan = () => {
             const jobs = snapshot && Array.isArray(snapshot.jobs) ? snapshot.jobs : [];
@@ -5494,8 +5556,9 @@ window.__ModuleLoader__.load({
                         : (row.outlineFirstLine ? String(row.outlineFirstLine) : (modelLabelOf(row) || String(row.sessionId)));
                       const isStewardRow = Boolean(stewardId && row.sessionId === stewardId);
                       const showUnread = isStewardRow && unreadSteward;
-                      return h('button', {
-                        key: 'side-' + row.sessionId, type: 'button',
+                      return h('div',{className:'stw-side-entry',key:'side-'+row.sessionId},
+                        h('button', {
+                        type: 'button',
                         className: 'stw-side-item' + (isActive ? ' stw-side-item-active' : ''),
                         'aria-current': isActive ? 'true' : undefined,
                         title: String(display),
@@ -5513,7 +5576,7 @@ window.__ModuleLoader__.load({
                               : null,
                             row.pinned ? h('span', { className: 'stw-side-pin' }, t('pinnedTag')) : null,
                             h('span', { className: 'stw-dot', style: { background: (STATUS_META[row.status] || {}).color || 'var(--dsw-alias-label-tertiary)' }, 'aria-hidden': true })),
-                          h('span', { className: 'stw-side-item-sub' }, String(sub))));
+                          h('span', { className: 'stw-side-item-sub' }, String(sub)))), renameButton(row,true));
                     }))),
                 h('div', { className: 'stw-shell-main' },
                   h('div', { className: 'stw-work-head' },
@@ -5525,6 +5588,7 @@ window.__ModuleLoader__.load({
                       h('button', { type: 'button', className: 'stw-btn', disabled: refreshing, onClick: () => { void refresh({ force: true }); } }, refreshing ? t('refreshing') : t('refresh'))),
                     renderTabBar()),
                   overviewHtml !== null ? renderOverview() : renderTabPages())),
+              titleDialog(),
               renderPendingDialog(),
               renderShareOptionsDialog()));
         }

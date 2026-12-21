@@ -133,7 +133,7 @@ async function withChildren(ctx, rows) {
   const childEntries = []
   for (const row of rows) {
     for (const child of row.children || []) {
-      childEntries.push({ sessionId: child.sessionId, alias: child.label, order: child.depth })
+      childEntries.push({ sessionId: child.sessionId, alias: null, order: child.depth })
     }
   }
   if (childEntries.length === 0) return rows
@@ -142,6 +142,7 @@ async function withChildren(ctx, rows) {
   for (const row of rows) {
     row.children = (row.children || []).map((child) => ({
       ...(byId.get(child.sessionId) || {}),
+      display: byId.get(child.sessionId)?.title || child.label || child.sessionId,
       parentId: child.parentId,
       depth: child.depth,
       activity: child.activity,
@@ -260,7 +261,9 @@ export function createOps(deps) {
       sharesError,
       shareCapability,
       // 0.3.13：常用会话汇总落库（自动生成与手动生成共用），刷新页面/重连后仍能看到最近一次结果。
-      memos: memos(state),
+      memos: memos(state).map(item => ({
+        ...item, project: rows.find(row => row.sessionId === item.sessionId)?.display || item.project,
+      })),
       jobs: agenda(state),
       summary,
       outlineAuto: state.settings.outlineAuto,
@@ -481,6 +484,27 @@ export function createOps(deps) {
         })
         await ledger.audit({ action: 'suggest-dismiss', target: sessionId, confirmation: 'n/a' })
         return pass(await snapshot())
+      }
+
+      case 'session.rename': {
+        const sessionId = String(input.sessionId ?? '').trim()
+        const title = String(input.title ?? '').trim()
+        if (!sessionId || !title) return fail('请输入会话标题')
+        const watch = await entries()
+        if (!watch.some(e => e.sessionId === sessionId)) {
+          const roots = await attachDescendants(ctx, watch.map(e => ({ sessionId: e.sessionId })))
+          if (!roots.some(root => root.children.some(c => c.sessionId === sessionId))) return fail('会话不在常用范围内')
+        }
+        try {
+          await ctx.get('sessionController').rename({ sessionId, title }, NO_ABORT_SIGNAL)
+          await ledger.mutate(s => {
+            if (s.watch[sessionId]) s.watch[sessionId].alias = null
+            for (const memo of s.memos || []) if (memo.sessionId === sessionId) memo.project = title
+          })
+          return pass(await snapshot())
+        } catch (err) {
+          return fail('重命名失败：' + err.message, 'steward/rename')
+        }
       }
 
       case 'watch.rename': {

@@ -78,7 +78,7 @@ export function createTools(deps) {
 
   async function rowsFor(only) {
     const entries = await watchedEntries()
-    const rows = await buildRows(getCtx(), entries)
+    const rows = await buildRows(getCtx(), entries.filter(e => e.sessionId !== getStewardId()))
     if (only === 'attention') {
       return rows.filter((row) => row.status === 'needs-you' || row.pendingInput.length > 0)
     }
@@ -120,6 +120,7 @@ export function createTools(deps) {
     parameters: {
       action: { type:'string', enum:['list','add'], required:true },
       kind: { type:'string', enum:['todo','review'], description:'todo 待办，review 待验收' },
+      sessionId: { type:'string', description:'事项所属常用会话的 id，有明确归属时填写' },
       text: { type:'string', description:'项目、工作内容或交付物与验收方式' },
     },
     output: { ...ok({message:{type:'string',required:true}}), render:(_args,value)=>textBlocks(value.message) },

@@ -294,7 +294,7 @@ test('0.3.4 客户端：管家消息 Markdown 渲染（粗体/行内代码/列�
   assert.equal(app.internals.safeMarkdownHref('https://ok.example/x'), 'https://ok.example/x')
 })
 
-test('0.3.4 客户端：不显示「第 N 轮」，侧边轮次小方块记录轮次、用户轮次标红并可点击', () => {
+test('0.3.4 客户端：不显示「第 N 轮」，编号与消息共享网格行，用户轮次有标记并可点击', () => {
   const app = openStewardDetail()
   let tree = app.render()
   const all = texts(tree)
@@ -304,9 +304,12 @@ test('0.3.4 客户端：不显示「第 N 轮」，侧边轮次小方块记录�
   const rail = byClass(tree, (c) => c.includes('stw-turn-rail'))[0]
   assert.ok(rail, '应渲染轮次小方块栏')
   const dots = byClass(rail, (c) => c.includes('stw-turn-dot') && !c.includes('stw-turn-dot-inner'))
-  assert.equal(dots.length, 3, '三可见轮对应三个小方块')
+  assert.equal(dots.length, 3, '三可见轮对应三个编号')
+  const turns = byClass(tree,c=>c==='stw-turn')
+  assert.deepEqual(dots.map(d=>d.props.style.gridRow),[1,2,3])
+  assert.deepEqual(turns.map(d=>d.props.style.gridRow),[1,2,3])
   const redDots = dots.filter((node) => String(node.props.className).includes('stw-turn-dot-user'))
-  assert.equal(redDots.length, 2, '有用户发言的轮次（1、2）标红，纯管家轮（3）不标红')
+  assert.equal(redDots.length, 2, '仅用户发言的轮次带标记')
   assert.equal(byClass(rail, (c) => c.includes('stw-turn-dot-inner')).length, 3)
 
   // 点击第三个方块 → 高亮，并且不触发任何发送/网络
@@ -459,4 +462,17 @@ test('0.3.6 后端：collectInteractions 保留窗口内各轮往来的历史（
   const onlyTurn2 = await collectInteractions({ get: () => undefined }, oldShape, { resolveName: async () => '小Y', turns: [2] })
   assert.equal(onlyTurn2.length, 1)
   assert.deepEqual(onlyTurn2[0].sent.map((item) => item.text), ['新'])
+})
+
+test('侧栏独立重命名，按会话折叠事项，按用量和费率估算费用', () => {
+  const app = openStewardDetail()
+  app.set(0,{...SNAPSHOT,memos:['todo','review'].map(kind=>({id:kind,kind,sessionId:CHILD,text:'核对'}))})
+  app.set(6,{...DETAIL,usage:[{model:'p/a',source:'对话',input:1000000,output:0,cache:0,calls:1,missing:0}]})
+  const tree = app.render()
+  assert.ok(texts(tree).some(s=>s.includes('约 ¥2.0000')))
+  const groups=byClass(tree,c=>c==='stw-memo-group')
+  assert.ok(groups.length>=2 && groups.every(g=>texts(g).includes('小Y 下的常用会话 · 1')))
+  byClass(tree,c=>c==='stw-edit-title')[1].props.onClick()
+  const dialog=byClass(app.render(),c=>c==='stw-dialog')[0]
+  assert.equal(byType(dialog,'input')[0].props.value,'小Y 下的常用会话')
 })
