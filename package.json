@@ -1,0 +1,41 @@
+{
+  "name": "@local/dsh-steward",
+  "version": "0.5.1",
+  "description": "总管家：把常用会话收进一张总览表，看状态、看动向、看要你拍板的问题，并能给指定会话发消息、切换模型、记录提纲。",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
+  "exports": {
+    ".": "./dsh-steward/index.js",
+    "./client": "./dsh-steward/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./dsh-steward/icon.svg"
+  },
+  "files": [
+    "dsh-steward/index.js",
+    "dsh-steward/client.js",
+    "dsh-steward/cordis.patch.yml",
+    "dsh-steward/package.json",
+    "dsh-steward/lib",
+    "dsh-steward/locale/*.json",
+    "dsh-steward/docs",
+    "dsh-steward/icon.svg",
+    "dsh-steward/README.md",
+    "dsh-steward/CHANGELOG.md",
+    "locale/*.json"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./dsh-steward/cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}

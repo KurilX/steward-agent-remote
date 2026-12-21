@@ -1,5 +1,17 @@
 # 变更记录
 
+## 0.5.1 — 2026-12-21
+
+支持在 DSH「添加插件」中直接输入仓库根地址安装总管家。
+
+### 新增与调整
+
+- **仓库根目录 bundle 清单**（根 `package.json`、根 `locale/{zh,en}.json`）：`exports` 指向 `dsh-steward/` 内的 Host/Client/图标，`dsh.bundle.patch` 指向 `dsh-steward/cordis.patch.yml`，`engines.dsh`、`dsh.client`、`files` 与子包保持一致；根 locale 的 `meta.detail` 指向 `dsh-steward/docs/DETAIL.md`。无需 `#path:/dsh-steward` 参数即可从 `https://github.com/KurilX/steward-agent-remote`、`git+https://github.com/KurilX/steward-agent-remote.git` 或 `github:KurilX/steward-agent-remote` 安装。
+- **子包版本**同步升至 0.5.1；根清单的 `files` 保留 `dsh-steward/` 子包清单与实现，旧子目录安装方式继续可用。
+- **测试**：新增 `tests/root-package.test.mjs` 校验根清单、导出文件、patch、locale 详情路径与 client 模块 id；全量 260 条通过。
+- **安装实测**：在临时 Git 仓库用 `pnpm add git+file://...` 安装根包，并用当前 DSH 的 `readProfileManifest` / `bundlePatchPaths` / `loadOverlayPatches` / `readPluginMeta` 校验 patch 与元信息读取正常；`pnpm pack` 产物包含 `dsh-steward/` 实现与根 locale。
+- **文档**：仓库 README 与 `dsh-steward/README.md` 补充从仓库根地址安装的说明。
+
 ## 0.4.5 — 2026-12-18
 
 修复飞书里正常对话（不调面板）时回复排版乱掉的问题：模型回的 GFM 管道表格在飞书里不渲染，整张表挤成一堆 `|`。

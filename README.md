@@ -1,10 +1,22 @@
 # steward-agent-remote
 
-[![Version](https://img.shields.io/badge/version-0.5.0-blue.svg)](dsh-steward/CHANGELOG.md)
-[![DSH Engine](https://img.shields.io/badge/DSH-0.3.0--rc.2-4c1.svg)](dsh-steward/package.json)
-[![Tests](https://img.shields.io/badge/tests-259%20passed-brightgreen.svg)](#本地校验)
+[![Version](https://img.shields.io/badge/version-0.5.1-blue.svg)](dsh-steward/CHANGELOG.md)
+[![DSH Engine](https://img.shields.io/badge/DSH-0.3.0--rc.2-4c1.svg)](package.json)
+[![Tests](https://img.shields.io/badge/tests-260%20passed-brightgreen.svg)](#本地校验)
 
 DeepSeek Harness（DSH）插件 **总管家（`@local/dsh-steward`）** 的源码仓库，包含 Host/Client 实现、文档、静态与可交互设计预览，以及契约与 UI 测试套件。
+
+## 安装
+
+仓库根目录已提供 DSH bundle 清单，在 DSH「插件」页的**添加插件**里输入仓库地址即可安装（不需要子目录参数）。推荐使用带 `git+https://` 的地址（直接走 HTTPS，避免 pnpm 回退到本机未配置的 SSH）：
+
+```
+git+https://github.com/KurilX/steward-agent-remote.git
+```
+
+也可以使用简写 `github:KurilX/steward-agent-remote` 或 `https://github.com/KurilX/steward-agent-remote`；如果本机访问 GitHub HTTPS 失败，pnpm 可能回退到 SSH 从而报 Host key verification failed。
+
+如需固定版本，在末尾追加 `#<完整提交哈希>`。旧的子目录写法 `github:KurilX/steward-agent-remote#path:/dsh-steward` 仍可用。安装后需在插件页启用 `@local/dsh-steward`（或按 DSH 提示立即启用）。
 
 > **定位**：协调者（`dsh-orchestrator`）负责「拆解与派发任务」；总管家负责「**看住已经在跑的常用会话**」，提供跨会话状态总览、原文查看、消息干预、代答提问、执行行动卡、模型切换、排班备忘与远程操控（Liveshare 网页 / 飞书机器人）。
 
@@ -59,6 +71,7 @@ DeepSeek Harness（DSH）插件 **总管家（`@local/dsh-steward`）** 的源�
 
 | 路径 | 说明 |
 |---|---|
+| `package.json` / `locale/` | 仓库根目录的 DSH bundle 清单与展示元信息：可直接用仓库地址安装，入口与资源指向 `dsh-steward/` |
 | `dsh-steward/` | 插件主体：`index.js`（Host 入口）、`client.js`（Web Client）、`lib/`（业务模块）、`locale/`、`docs/DETAIL.md`、`cordis.patch.yml`、`icon.svg` |
 | `design/` | 静态设计预览（桌面、手机、PC viewer、总览页）及可交互原型 `prototype.html`（纯本地 HTML/CSS/JS） |
 | `tasks/` | PRD、TDD 与迭代设计计划（`prd-steward-0.3.md`、`tdd-steward-0.3.md` 等） |
@@ -121,7 +134,7 @@ DeepSeek Harness（DSH）插件 **总管家（`@local/dsh-steward`）** 的源�
 ## 本地校验
 
 ```bash
-# 运行全部契约与 UI 测试（当前 259 / 259 通过）
+# 运行全部契约与 UI 测试（当前 260 / 260 通过）
 node --test "tests/*.test.mjs"
 
 # 校验设计预览页结构、CSS 变量引用与内联脚本语法（预期 ALL OK）
@@ -136,6 +149,7 @@ node tests/validate-preview.mjs
 
 | 版本 | 核心变更 |
 |---|---|
+| **0.5.1** | 仓库根目录提供 DSH bundle 清单，可直接输入仓库根地址安装（无需 `#path:/dsh-steward`） |
 | **0.5.0** | 飞书原生工作台与自定义菜单、待办/待验收备忘录（`steward_memo`）、一次性排班与自动工作时间线、本机 Edge/Chrome 无头总览海报、飞书头像同步、Liveshare 链接私发飞书、自然语言转发 OK 表情回执 |
 | **0.4.5** | 飞书自然语言回复排版优化：GFM 管道表格转按行分条、本机文件链接转可读文本、富文本回复走互动卡片（被拒回退纯文本） |
 | **0.4.4** | 飞书静默转发与 `插队`（`steer`）、`ask_user_question` 主动推送与暂存自动作答、总管家常用会话范围限制与 `steward_watch add` 用户审批 |
