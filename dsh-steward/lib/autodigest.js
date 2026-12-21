@@ -94,7 +94,7 @@ export function createAutoDigest({ getCtx, ledger, logger, debounceMs = AUTO_DIG
     // 记下开始时的版本，写回前再确认一次，避免用后台结果盖掉更新的手动结果。
     const outlineRevBefore = stewardId ? (state.outline?.[stewardId]?.revision ?? 0) : null
     const summaryAtBefore = state.digest?.summary?.generatedAt ?? null
-    const stale = () => disposed || !enabled()
+    const stale = () => disposed || !enabled() || ledger.snapshot().settings.stewardId !== stewardId
 
     // 1) 总管家提纲：模型按常用会话摘录重新总结，直接落库（generatedBy: 'auto'）
     if (stewardId) {
@@ -147,7 +147,7 @@ export function createAutoDigest({ getCtx, ledger, logger, debounceMs = AUTO_DIG
           updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : null,
         }))
         const result = await generateSessionSummaries(ctx, targets, {
-          ledger, anchorSessionId: stewardId || targets[0].sessionId,
+          ledger, previous: state.digest?.summary, anchorSessionId: stewardId || targets[0].sessionId,
         })
         if (stale()) {
           outcome.errors.push('汇总：生成期间自动生成已关闭或插件已卸载，结果未写入')

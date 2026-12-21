@@ -321,7 +321,7 @@ export function compactCard(card) {
     clipped ||= content.length < el.content.length
     remaining -= content.length
     if (sections++) elements.push({ tag: 'hr' })
-    if (content.length > 360 || sections > 3) {
+    if (content.length > 360 || sections > 3 || el.fold) {
       const heading = content.split('\n')[0].replace(/[*#]/g, '').trim().slice(0, 42)
       elements.push(panel(heading || '查看详情', [{ tag: 'markdown', content }]))
     } else elements.push(el)
@@ -329,7 +329,11 @@ export function compactCard(card) {
   if (clipped) elements.push({ tag: 'markdown', content: '… 内容过长，完整记录请在插件中查看' })
   elements.push(...actions.slice(0, 2))
   if (actions.length > 2) elements.push(panel('更多操作与会话', actions.slice(2)))
-  return { ...card, elements }
+  const compact = { ...card, elements }
+  if (Buffer.byteLength(JSON.stringify(compact)) > MAX_CARD_BYTES) {
+    compact.elements = [{tag:'markdown',content:'内容较长，请打开插件查看完整记录。'}, ...actions.slice(0, 3)]
+  }
+  return compact
 }
 
 /** 从卡片里抽出纯文本（卡片被拒时的纯文本回退用）。 */
@@ -653,7 +657,7 @@ function renderTableBlock(headers, rows) {
     const at = (col) => String(cells[col] ?? '').trim()
     const first = at(0)
     const title = first !== '' ? first : `${headers[0] || '项目'} ${index + 1}`
-    const lines = [title]
+    const lines = ['**' + title + '**']
     const width = Math.max(headers.length, cells.length)
     for (let col = 1; col < width; col++) {
       const label = String(headers[col] ?? '').trim()
@@ -804,7 +808,7 @@ function summaryBlock(summary, stewardId) {
 function outlineBlock(outline) {
   const text = String(outline ?? '').trim()
   if (text === '') return ''
-  return `**总管家提纲**\n${text}`
+  return `**项目提纲**\n${text}`
 }
 
 function questionBodyLines(hit) {
@@ -1788,7 +1792,7 @@ export function createFeishuGateway(deps) {
    */
   async function sendReply(chatId, rawText) {
     const raw = cleanVisibleText(rawText)
-    const rich = looksLikeMarkdown(raw)
+    const rich = looksLikeMarkdown(raw) || /\n\s*\n/.test(raw)
     const body = formatReplyText(raw)
     if (body === '') return
     const client = await withClient()
@@ -1797,30 +1801,26 @@ export function createFeishuGateway(deps) {
       await sendText(chatId, body)
       return
     }
-    const cards = buildCards({ title: '总管家回复', template: 'blue', parts: body.split(/\n(?=\*\*[^\n]+\*\*|#{1,4} )/) })
+    const cards = buildCards({ title: '总管家回复', template: 'blue', parts: body.split(/\n(?:[ \t]*\n|(?=\*\*[^\n]+\*\*|#{1,4} |【[^】]+】))/) })
     await sendCards(client, chatId, cards)
   }
 
-  async function sendCards(client, chatId, cards) {
+  async function sendCards(client, chatId, cards, options) {
     if (cards.length > 1) {
       const actions = cards.at(-1).elements.filter(e => e.tag === 'action')
-      cards = [{ ...cards[0], elements: [...cards[0].elements.filter(e => e.tag !== 'action'),
+      const header = structuredClone(cards[0].header)
+      header.title.content = header.title.content.replace(/（1\/\d+）$/, '')
+      cards = [{ ...cards[0], header, elements: [...cards[0].elements.filter(e => e.tag !== 'action'),
         { tag: 'markdown', content: '… 其余内容请在插件中查看' }, ...actions] }]
     }
-    let count = 0
     try {
-      for (const card of cards) {
-        const payload = compactCard(card)
-        delete payload._truncated
-        await sendRaw(client, chatId, 'interactive', JSON.stringify(payload))
-        count += 1
-      }
-      return { count, fallback: false }
+      const payload = compactCard(cards[0])
+      delete payload._truncated
+      await sendRaw(client, chatId, 'interactive', JSON.stringify(payload), options)
+      return { count: 1, fallback: false }
     } catch (err) {
-      if (count > 0) throw err
-      // 第一张卡片就被拒：退化为有长度限制的纯文本摘要
       const plain = cardsPlainText(cards)
-      await sendRaw(client, chatId, 'text', JSON.stringify({ text: clipText(plain, 1200).text }))
+      await sendRaw(client, chatId, 'text', JSON.stringify({ text: clipText(plain, 1200).text }), options)
       return { count: 1, fallback: true, error: cleanError(err) }
     }
   }
@@ -1869,21 +1869,28 @@ export function createFeishuGateway(deps) {
     const title = review ? (closed?'已验收':'待验收') : (closed?'已完成':'待办')
     const snap = await callOp('snapshot',{})
     const items = (snap.memos || []).filter(m=>m.kind===kind && Boolean(m.doneAt)===closed)
+      .sort((a,b)=>String(a.sessionId || '').localeCompare(String(b.sessionId || '')))
     const start = Number.isSafeInteger(offset) && offset>0 && offset<items.length ? offset : 0
     const parts = []
     const buttons = []
+    const groups = new Map()
     items.slice(start,start+5).forEach((m,i)=>{
       const number = start+i+1
-      parts.push('**'+number+' · '+(m.project || m.source)+'**　'+formatTime(m.doneAt || m.createdAt)+'\n'+formatReplyText(m.text))
+      const id = m.sessionId || ''
+      if (!groups.has(id)) groups.set(id, ['**' + (m.project || '未分配会话') + '**'])
+      groups.get(id).push(number + '. ' + clipText(formatReplyText(m.text),700).text + ' · ' + formatTime(m.doneAt || m.createdAt))
       buttons.push({label:(closed?'恢复':review?'✓ 验收':'✓ 完成')+' '+number,value:{a:'check',kind,id:m.id,done:!closed}})
     })
+    for (const group of groups.values()) parts.push(group.join('\n'))
     if (!parts.length) parts.push('暂无记录')
     parts.push('发送「'+(review?'待验收':'待办')+' 内容」添加事项。')
     if (start) buttons.push({label:'上一页',value:{a:'memo',kind,offset:start-5,closed}})
     if (start+5<items.length) buttons.push({label:'下一页',value:{a:'memo',kind,offset:start+5,closed}})
     buttons.push({label:closed?'回到清单':review?'已验收':'已完成',value:{a:'memo',kind,closed:!closed}},
       {label:'添加事项',value:{a:'compose',kind}},{label:'返回面板',value:{a:'panel'}})
-    return buildCards({title:title+' · '+items.length,template:review?'orange':'green',parts,buttons})
+    const cards = buildCards({title:title+' · '+items.length,template:review?'orange':'green',parts,buttons})
+    for (const element of cards[0].elements.slice(0,groups.size)) element.fold = true
+    return cards
   }
 
   async function compose(chatId,kind) {
@@ -1932,7 +1939,7 @@ export function createFeishuGateway(deps) {
     const next = snap.jobs?.find(j => j.status === 'planned')
     if (next) parts.push('**下一项 · ' + formatTime(next.at) + '**\n' + formatReplyText(next.text.slice(0, 140)))
     const outline = outlineBlock(snap.stewardOutline)
-    if (outline) parts.push(outline)
+    if (outline) parts.push(clipText(outline, 720).text)
     const sum = summaryBlock(snap.summary, snap.stewardId)
     if (sum) parts.push(clipText(sum, 900).text)
     const listLines = ['**常用会话**']
@@ -1948,7 +1955,7 @@ export function createFeishuGateway(deps) {
         else if (item.kind === 'action-card') pending.push(`· ${name}：行动卡 ${item.title || item.text || ''}（callId ${item.callId}）`)
       }
     }
-    parts.splice(1, 0, pending.length > 0 ? `**待你拍板**\n${pending.join('\n')}` : '**待你拍板**\n暂无')
+    parts.splice(1, 0, pending.length > 0 ? `**待你拍板**\n${clipText(pending.join('\n'), 900).text}` : '**待你拍板**\n暂无')
     parts.push('发送「帮助」查看全部指令；点按钮可直接操作。')
     const buttons = buildPanelButtons(rows, null)
     const cards = buildCards({ title: '总管家面板', subtitle: null, template: 'blue', parts, buttons })
@@ -1961,27 +1968,37 @@ export function createFeishuGateway(deps) {
     return cards
   }
 
-  async function renderListCards() {
-    const snap = await callOp('snapshot', {})
-    const rows = workRows(snap)
-    const lines = ['**常用会话**']
-    rows.forEach((row, index) => lines.push(rowLine(row, index + 1)))
-    if (rows.length === 0) lines.push('常用名单还是空的。')
-    lines.push('发送「看 <序号或名称>」查看详情。')
-    return buildCards({ title: '常用会话', template: 'blue', parts: [lines.join('\n')], buttons: [{ label: '刷新面板', style: 'primary', value: { a: 'panel' } }, { label: '汇总', value: { a: 'summary' } }] })
+  function pageOf(rows, offset, a) {
+    const start = Number.isSafeInteger(offset) && offset > 0 && offset < rows.length ? offset : 0
+    const buttons = []
+    if (start) buttons.push({ label:'上一页', value:{ a, offset:Math.max(0,start-6) } })
+    if (start+6 < rows.length) buttons.push({ label:'下一页', value:{ a, offset:start+6 } })
+    return { start, page: rows.slice(start,start+6), buttons }
   }
 
-  async function renderSummaryCards() {
+  async function renderListCards(offset) {
     const snap = await callOp('snapshot', {})
-    const sum = summaryBlock(snap.summary, snap.stewardId)
+    const rows = workRows(snap)
+    const { start, page, buttons } = pageOf(rows, offset, 'list')
+    const lines = ['**常用会话 · ' + rows.length + '**']
+    page.forEach((row, index) => lines.push(clipText(rowLine(row, start+index+1), 600).text))
+    if (rows.length === 0) lines.push('常用名单还是空的。')
+    lines.push('发送「看 <序号或名称>」查看详情。')
+    return buildCards({ title: '常用会话', template: 'blue', parts: lines, buttons: [...buttons, { label: '刷新面板', style: 'primary', value: { a: 'panel' } }, { label: '汇总', value: { a: 'summary' } }] })
+  }
+
+  async function renderSummaryCards(offset) {
+    const snap = await callOp('snapshot', {})
+    const { page, buttons } = pageOf((snap.summary?.rows || []).filter(r=>r.sessionId !== snap.stewardId),offset,'summary')
+    const sum = summaryBlock({...snap.summary, rows:page}, snap.stewardId)
     const parts = sum !== '' ? sum.split(/\n(?=\*\*)/) : ['还没有生成过汇总。发送「生成汇总」让模型生成一次。']
-    return buildCards({ title: '常用会话汇总', template: 'blue', parts, buttons: [{ label: '刷新面板', value: { a: 'panel' } }, { label: '常用列表', value: { a: 'list' } }] })
+    return buildCards({ title: '常用会话汇总', template: 'blue', parts, buttons: [...buttons, { label: '刷新面板', value: { a: 'panel' } }, { label: '常用列表', value: { a: 'list' } }] })
   }
 
   async function renderOutlineCards() {
     const snap = await callOp('snapshot', {})
     const outline = outlineBlock(snap.stewardOutline)
-    return buildCards({ title: '总管家提纲', template: 'blue', parts: [outline !== '' ? outline : '总管家还没有提纲。'], buttons: [{ label: '刷新面板', value: { a: 'panel' } }] })
+    return buildCards({ title: '项目提纲', template: 'blue', parts: [outline !== '' ? outline : '还没有生成项目提纲。'], buttons: [{ label: '刷新面板', value: { a: 'panel' } }] })
   }
 
   async function renderDetailCards(sessionId, { includeTools = false, turns = 20 } = {}) {
@@ -1989,7 +2006,7 @@ export function createFeishuGateway(deps) {
     const rows = Array.isArray(snap.rows) ? snap.rows : []
     const row = flattenRows(rows).find((item) => item.sessionId === sessionId)
     const detail = await callOp('detail', { sessionId, turns: Math.max(1, Math.min(40, turns)), includeTools: includeTools === true })
-    const name = row ? (row.display || row.alias || row.title || row.sessionId) : sessionId
+    const name = [row?.alias,row?.title,row?.display,row?.label].find(v=>v && v!==sessionId) || '未命名会话'
     const parts = renderDetailParts(detail, { name, outline: detail.outline })
     const buttons = buildDetailButtons({ sessionId, attention: detail.attention })
     return buildCards({ title: `会话：${name}`.slice(0, 60), template: 'blue', parts, buttons })
@@ -2364,10 +2381,10 @@ export function createFeishuGateway(deps) {
           await deliverCards(chatId, await renderPanelCards())
           return
         case 'list':
-          await deliverCards(chatId, await renderListCards())
+          await deliverCards(chatId, await renderListCards(value.offset))
           return
         case 'summary':
-          await deliverCards(chatId, await renderSummaryCards())
+          await deliverCards(chatId, await renderSummaryCards(value.offset))
           return
         case 'view':
           if (typeof value.s !== 'string' || value.s === '') return
@@ -2417,9 +2434,9 @@ export function createFeishuGateway(deps) {
 
   async function pushCompletions(items) {
     const cfg = settingsOf()
-    if (disposed || !cfg.enabled || !cfg.boundOpenId || !cfg.boundChatId || !items.length) return
+    if (disposed || !cfg.enabled || !cfg.boundOpenId || !items.length) return
     const client = await withClient()
-    if (!client || disposed || settingsOf().boundChatId !== cfg.boundChatId) return
+    if (!client || disposed || settingsOf().boundOpenId !== cfg.boundOpenId) return
     const buttons = []
     const parts = items.map(({ sessionId, label, reply, reason }, i) => {
       const name = label && label !== sessionId ? label : '子会话 ' + (i + 1)
@@ -2427,9 +2444,10 @@ export function createFeishuGateway(deps) {
       const status = ['completed', 'success', 'stop'].includes(reason) ? '已完成' : '结束 · ' + reason
       return '**' + name + '** · ' + status + '\n' + clipText(formatReplyText(cleanVisibleText(reply)), 220).text
     })
-    await sendCards(client, cfg.boundChatId, buildCards({
+    // 扫码完成但未主动私聊时也可以通过 open_id 直接通知本人。
+    await sendCards(client, cfg.boundOpenId, buildCards({
       title: items.length + ' 个会话结束本轮', template: 'green', parts, buttons,
-    }))
+    }), { receiveIdType: 'open_id' })
   }
 
   async function push(input = {}) {
@@ -2442,7 +2460,7 @@ export function createFeishuGateway(deps) {
     const cards = sessionId !== '' ? await renderDetailCards(sessionId) : await renderPanelCards()
     try {
       const result = await sendCards(client, cfg.boundChatId, cards)
-      return { ok: true, sent: result.count, fallback: result.fallback === true, to: cfg.boundChatId, cards: cards.length }
+      return { ok: true, sent: result.count, fallback: result.fallback === true, to: cfg.boundChatId, cards: result.count }
     } catch (err) {
       return { ok: false, code: 'steward/feishu-send-failed', message: `推送失败：${cleanError(err)}` }
     }

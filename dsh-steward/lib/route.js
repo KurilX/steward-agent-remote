@@ -583,7 +583,7 @@ export function createOps(deps) {
           includeTools: body.includeTools === true,
           events,
         })
-        const attention = await detectAttention(ctx, sessionId)
+        const attention = await detectAttention(ctx, sessionId, events)
         const stored = ledger.snapshot().outline[sessionId] ?? null
         // 0.3.2：总管家对子会话做过什么（发了什么、子会话回了什么）按目标会话分组返回，
         // 面板在总管家自己的回复下面列成可展开的卡片，不再混进总管家对话里。

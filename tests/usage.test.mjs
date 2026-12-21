@@ -12,9 +12,11 @@ test('每个模型按最终用量计数，单列插件调用和缺失记录', as
   const llm = { async *stream() { yield {type:'usage',usage}; yield {type:'finish'} } }
   for await (const chunk of meteredStream(llm,route,ledger,'s','提纲')) assert.ok(chunk)
   const event = {type:'assistant/message',data:{usage,message:{source:route}}}
+  const stream = [{type:'chunk',chunk:{type:'usage',usage:{...usage,totalTokens:240}}}]
+  assert.equal(sessionUsage([{type:'assistant/message',data:{stream}}])[0].input,220)
   const rows = sessionUsage([event,event,{type:'assistant/message',data:{message:{source:{model:'b'}}}}],ledger.state.digest.usage['session:s'])
   assert.deepEqual(rows.map(r=>[r.source,r.model,r.input,r.output,r.cache,r.missing]),[
-    ['对话','p/a',200,40,160,0],['对话','b',0,0,0,1],['提纲','p/a',100,20,80,0],
+    ['对话','p/a',360,40,160,0],['对话','b',0,0,0,1],['提纲','p/a',180,20,80,0],
   ])
 })
 

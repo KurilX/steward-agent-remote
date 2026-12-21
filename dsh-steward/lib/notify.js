@@ -103,6 +103,8 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
 
   async function watchedTargets(ctx) {
     const ids = new Set(Object.keys(ledger.snapshot().watch ?? {}))
+    const phoneOnly = new Set()
+    const names = new Map()
     const subagents = getService(ctx, 'subagents')
     if (subagents?.listDescendants) {
       for (const id of [...ids]) {
@@ -110,14 +112,17 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
           const entries = await subagents.listDescendants(id, NO_ABORT_SIGNAL)
           for (const entry of Array.isArray(entries) ? entries : []) {
             const childId = entry?.sessionId ?? entry?.id
-            if (typeof childId === 'string' && childId !== '') ids.add(childId)
+            if (typeof childId !== 'string' || !childId) continue
+            ids.add(childId)
+            names.set(childId, entry.name || entry.label)
+            if (entry.parentId === ledger.snapshot().settings.stewardId) phoneOnly.add(childId)
           }
         } catch {
           /* 目录读不到就只按常用名单算 */
         }
       }
     }
-    return ids
+    return { ids, names, phoneOnly }
   }
 
   function recordAssistant(sessionId, text) {
@@ -138,7 +143,7 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
       }
       const controller = getService(ctx, 'sessionController')
 
-      const allowed = await watchedTargets(ctx)
+      const { ids: allowed, names, phoneOnly } = await watchedTargets(ctx)
       if (stewardId) allowed.add(stewardId)
       const now = Date.now()
       const items = []
@@ -149,18 +154,18 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
         if (!allowed.has(sessionId) && !(info.parent && allowed.has(info.parent))) continue
         const previous = lastNotified.get(sessionId)
         if (previous && previous.turn === info.turn && now - previous.at < NOTIFY_COOLDOWN_MS) continue
-        if (previous && info.turn === null && now - previous.at < NOTIFY_COOLDOWN_MS) continue
+        if (previous && (previous.turn === null || info.turn === null) && now - previous.at < NOTIFY_COOLDOWN_MS) continue
         // 通知正文不再塞「最后回复」全文（会很长、还带 Markdown 链接，灌进总管家会话里很吵）。
         // 这里不再为回复额外读一份事件流；总管家收到通知后自己用 steward_detail 看细节。
         const reply = info.reply ?? ''
         const alias = ledger.snapshot().watch?.[sessionId]?.alias
         let label = typeof alias === 'string' && alias.trim() !== '' ? alias.trim() : null
         if (!label) {
-          const title = await readTitle(ctx, sessionId, null)
+          const title = await readTitle(ctx, sessionId, names.get(sessionId))
           label = typeof title === 'string' && title.trim() !== '' ? title.trim() : sessionId
         }
         lastNotified.set(sessionId, { turn: info.turn, at: now })
-        items.push({ sessionId, label, reason: info.reason, reply, phoneOnly: info.parent === stewardId })
+        items.push({ sessionId, label, reason: info.reason, reply, phoneOnly: phoneOnly.has(sessionId) || Boolean(stewardId && info.parent === stewardId) })
       }
       if (items.length === 0) return
       if (pushCompletions && !disposed) {

@@ -77,7 +77,7 @@
 
 **从仓库安装**：仓库根目录已有 DSH bundle 清单，在 DSH 插件页「添加插件」输入 `github:KurilX/steward-agent-remote` 即可，不需要再写 `#path:/dsh-steward`。也可以使用 `git+https://github.com/KurilX/steward-agent-remote.git` 或 `https://github.com/KurilX/steward-agent-remote`。旧的子目录写法 `github:KurilX/steward-agent-remote#path:/dsh-steward` 仍可用。
 
-当前版本 **0.5.1**，适配 **DSH 0.3.0-rc.2**（`package.json` 的 `engines.dsh` 为 `^0.3.0-rc.2`；另外导出 `./client`、`./locale/*.json`、`./icon`）。
+当前版本 **0.6.0**，适配 **DSH 0.3.0-rc.2**（`package.json` 的 `engines.dsh` 为 `^0.3.0-rc.2`；另外导出 `./client`、`./locale/*.json`、`./icon`）。
 
 > **0.3.5 更新**：面板改成五个并行标签页——左侧「摘要 / 列表 / 对话」，右侧「更多 / 设置」；顶栏的「更多」折叠区移除，改为固定的「更多」页（导出总览图 / 现有分享链接 / 建议 / 手动添加会话）。对话页只留聊天与发送框：会话操作、元信息、头像、提纲、模型切换都搬到「设置」页；待答区只在真有提问 / 行动卡时出现。标签改为细下划线样式，气泡去边框（用户浅色靠右、管家透明纯文本靠左带头像）。子会话往来不再单独成块，追加到触发它的那一轮管家气泡里（仍只显示最新一轮的触发）。子会话完成后自动通知总管家（`turn/end` + `subagent/end`，合并窗口 / 冷却 / 去重 / 防循环，可用 `settings.autoNotify.enabled=false` 关闭）。提纲生成改为真实模型调用（`ctx.llm.stream`；优先会话当前模型，其次默认模型，失败给出可读原因）。
 

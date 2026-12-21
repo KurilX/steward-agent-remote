@@ -342,9 +342,10 @@ test('完成通知只发给已绑定的私聊，长回复折叠，按钮保留�
   await gateway.pushCompletions(items)
   assert.equal(fake.created.sent.length, 0)
   await seedBinding(gateway, ledger)
+  ledger.state.settings.feishu.boundChatId = null
   await gateway.pushCompletions(items)
   const message = fake.created.sent.at(-1)
-  assert.equal(message.receive_id, 'oc_chat_1')
+  assert.equal(message.receive_id, 'ou_owner')
   assert.match(message.content, /看 小程序/)
   assert.doesNotMatch(message.content, /看 s-2|object Object/)
   assert.match(message.content, /结果/)
@@ -1073,3 +1074,28 @@ async function run(fake, gateway, text) {
   })
   await wait(40)
 }
+
+test('长回复只投递一张折叠卡片，拒卡时只退回一条短文本',async()=>{
+  for (const rejectCards of [false,true]) {
+    const {gateway,ledger,fake,ops}=makeGateway({rejectCards})
+    await gateway.configure({appId:CRED,appSecret:'secret'})
+    await seedBinding(gateway,ledger)
+    await run(fake,gateway,'请检查进度')
+    const rpcId=ops.find(x=>x.op==='ask').body.requestId
+    const emit=(type,data)=>gateway.onSessionEvent({id:'s-1'},{type,data})
+    emit('user/message',{source:{rpcId}})
+    emit('assistant/message',{content:'**发布**\n准备中\n\n**测试**\n'+'内容'.repeat(15000)})
+    const before=fake.created.sent.length
+    emit('turn/end',{})
+    await wait(50)
+    const sent=fake.created.sent.slice(before).filter(m=>m.msg_type===(rejectCards?'text':'interactive'))
+    assert.equal(sent.length,1)
+    if (rejectCards) assert.ok(JSON.parse(sent[0].content).text.length<=1200)
+    else {
+      assert.match(sent[0].content,/collapsible_panel/)
+      assert.match(sent[0].content,/"tag":"hr"/)
+      assert.ok(Buffer.byteLength(sent[0].content)<=24000)
+    }
+    gateway.dispose()
+  }
+})

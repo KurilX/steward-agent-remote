@@ -4,7 +4,8 @@
 // 只有表格排版（把结构化行拼成 Markdown 表格）是确定性的。
 
 import { meteredStream } from './usage.js'
-import { buildDetail, detectAttention, NO_ABORT_SIGNAL } from './observe.js'
+import { createHash } from 'node:crypto'
+import { buildDetail, detectAttention, readEvents } from './observe.js'
 import { resolveOutlineModel, resolveLlmService } from './outline.js'
 
 const SUMMARY_TIMEOUT_MS = 90_000
@@ -203,35 +204,46 @@ export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, le
 export async function generateSessionSummaries(ctx, targets, options = {}) {
   const list = Array.isArray(targets) ? targets.filter((item) => item && typeof item.sessionId === 'string' && item.sessionId !== '') : []
   if (list.length === 0) throw new Error('常用名单还是空的，没有可汇总的会话')
+  const previous = new Map((options.previous?.rows || []).map(row => [row.sessionId, row]))
+  const completed = new Map()
+  const keys = new Map()
   const materialItems = []
   for (const target of list) {
+    const events = await readEvents(ctx, target.sessionId)
     let detail = null
     let attention = []
     try {
-      detail = await buildDetail(ctx, target.sessionId, { turns: SUMMARY_DETAIL_TURNS, includeTools: false })
+      detail = await buildDetail(ctx, target.sessionId, { turns: SUMMARY_DETAIL_TURNS, includeTools: false, events })
     } catch {
       detail = null
     }
     try {
-      attention = await detectAttention(ctx, target.sessionId)
+      attention = await detectAttention(ctx, target.sessionId, events)
     } catch {
       attention = []
     }
-    materialItems.push({
+    const item = {
       ...target,
       materialText: detail && typeof detail.text === 'string' ? detail.text : '',
       attention: Array.isArray(attention) ? attention : [],
-    })
+    }
+    // 自动更新只重算素材发生变化的行，手动生成总是重新调用模型。
+    const key = createHash('sha256').update(buildSummaryMaterial([item])).digest('hex')
+    const cached = previous.get(item.sessionId)
+    if (item.materialText && cached?.materialKey === key) completed.set(item.sessionId, cached)
+    else materialItems.push(item)
+    keys.set(item.sessionId, key)
   }
   const anchorSessionId = options.anchorSessionId || list[0].sessionId
   // 分批限制输入，任何一批失败都不覆盖上一次完整结果。
-  const result = { rows: [] }
+  const result = { provider: options.previous?.provider, model: options.previous?.model }
   for (let i = 0; i < materialItems.length; i += 6) {
     const batch = await summarizeSessionsWithModel(ctx, anchorSessionId, materialItems.slice(i, i + 6), options.ledger)
-    result.rows.push(...batch.rows)
+    for (const row of batch.rows) completed.set(row.sessionId, { ...row, materialKey: keys.get(row.sessionId) })
     result.provider = batch.provider
     result.model = batch.model
   }
+  result.rows = list.map(item => completed.get(item.sessionId))
   result.markdown = summaryTableMarkdown(result.rows)
   return {
     ...result,

@@ -11,9 +11,14 @@ function add(rows, source, route, usage) {
     row.missing++
     return
   }
-  row.input += usage.inputTokens
+  // DSH 将普通输入、缓存读取与写入分开统计。若提供总量，优先使用总量。
+  const read = Math.max(0, Number.isSafeInteger(usage.cacheReadTokens) ? usage.cacheReadTokens : 0)
+  const write = Math.max(0, Number.isSafeInteger(usage.cacheWriteTokens) ? usage.cacheWriteTokens : 0)
+  const prompt = Number.isSafeInteger(usage.totalTokens) && usage.totalTokens >= usage.inputTokens + usage.outputTokens
+    ? usage.totalTokens - usage.outputTokens : usage.inputTokens + read + write
+  row.input += prompt
   row.output += usage.outputTokens
-  row.cache += Number.isSafeInteger(usage.cacheReadTokens) ? usage.cacheReadTokens : 0
+  row.cache += Math.min(read, prompt)
 }
 
 export function sessionUsage(events, stored = []) {
@@ -21,8 +26,12 @@ export function sessionUsage(events, stored = []) {
   for (const event of events) {
     if (event?.type !== 'assistant/message') continue
     const { message, usage, stream } = event.data || {}
-    add(rows, '对话', message?.source || message, usage ?? message?.usage ??
-      (Array.isArray(stream) ? stream.findLast(c => c.type === 'usage')?.usage : null))
+    let sample = usage ?? message?.usage
+    if (!sample && Array.isArray(stream)) {
+      const record = stream.findLast(c => (c?.chunk ?? c)?.type === 'usage')
+      sample = (record?.chunk ?? record)?.usage
+    }
+    add(rows, '对话', message?.source || message, sample)
   }
   return rows.concat(stored)
 }

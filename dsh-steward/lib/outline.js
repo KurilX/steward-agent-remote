@@ -201,10 +201,7 @@ export async function summarizeOutlineWithModel(ctx, sessionId, input = {}) {
   return { outline, provider, model, material }
 }
 
-/**
- * 面板/工具共用入口：读取会话并生成真实模型提纲。
- * @returns {{ outline: string, provider: string, model: string, turnsCovered: number }}
- */
+// 总管家只提供模型选择，按会话分配统一的项目摘录预算。
 export async function outlineInput(ctx, sessionId, state) {
   if (sessionId !== state.settings.stewardId) {
     return { detail: await buildDetail(ctx, sessionId, { turns: 8 }), attention: await detectAttention(ctx, sessionId) }
@@ -223,7 +220,7 @@ export async function outlineInput(ctx, sessionId, state) {
 }
 
 export async function generateOutline(ctx, sessionId, input = {}) {
-  if (input.ledger && !input.detail) Object.assign(input, await outlineInput(ctx, sessionId, input.ledger.snapshot()))
+  if (input.ledger && !input.detail) input = { ...input, ...await outlineInput(ctx, sessionId, input.ledger.snapshot()) }
   const detail = input.detail ?? await buildDetail(ctx, sessionId, { turns: 8, includeTools: false })
   const attention = input.attention ?? await detectAttention(ctx, sessionId)
   const result = await summarizeOutlineWithModel(ctx, sessionId, { detail, attention, signal: input.signal, ledger: input.ledger })

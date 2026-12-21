@@ -863,9 +863,9 @@ export async function collectInteractions(ctx, events, { resolveName, maxTargets
 }
 
 /** 从事件里捞「要人拍板」的迹象：提问、失败、子代理 blocked */
-export async function detectAttention(ctx, sessionId) {
+export async function detectAttention(ctx, sessionId, preloaded) {
   const decisions = await readDecisionProjections(ctx, sessionId)
-  const events = await readEvents(ctx, sessionId)
+  const events = preloaded ?? await readEvents(ctx, sessionId)
   const hits = []
   for (const event of events) {
     const type = event?.type
@@ -877,7 +877,7 @@ export async function detectAttention(ctx, sessionId) {
       })
     }
     if (type === 'assistant/message') {
-      const body = textOf(event.data?.message?.content)
+      const body = cleanVisibleText(textOf(event.data?.message?.content))
       if (body.includes('task_report') && /blocked|needs_auth/.test(body)) {
         hits.push({ kind: 'subagent-blocked', at: event.time ?? null, text: clip(body, 200) })
       }
