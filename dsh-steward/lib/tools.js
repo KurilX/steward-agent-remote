@@ -191,6 +191,7 @@ export function createTools(deps) {
     description:
       '汇总常用会话的执行情况：让模型逐个读常用会话最近几轮对话，输出一张 Markdown 表格，每个常用会话一行，列为「大致情况 / 待拍板 / 待验收」。用户问各会话在干啥、什么情况、要汇总时用这个工具，直接把返回的表格贴给用户，不要自己写脚本拼内容。结果会自动保存到台账，面板摘要页刷新后仍能看到同一份汇总。',
     parameters: {
+      force: {type:'boolean',description:'强制汇总进行中的最新输出及工具状态，用户询问卡点或实时进度时使用'},
       session: { type: 'string', description: '可选：用哪个会话的模型来生成（默认用总管家或第一个常用会话的模型）。' },
     },
     output: {
@@ -228,7 +229,7 @@ export function createTools(deps) {
         const denied = `steward_summary：会话 ${anchor} 不在常用会话范围内，不能读取也不能用它生成汇总。`
         return { count: 0, markdown: denied, rows: [], provider: '', model: '', generatedAt: '', generatedBy: '' }
       }
-      const result = await generateSessionSummaries(getCtx(), targets, { ledger, anchorSessionId: anchor })
+      const result = await generateSessionSummaries(getCtx(), targets, { ledger, liveText:deps.liveText, force:args.force===true, anchorSessionId: anchor })
       // 0.4.1：工具生成的结果与面板手动生成走同一个落库位置，刷新 / 重开面板后仍能看到；
       // 之前这里只返回结果不写台账，总管家“汇总”完面板摘要页还是空的，用户只能再点一次按钮。
       const stored = { ...result, generatedBy: 'manual' }
@@ -383,6 +384,7 @@ export function createTools(deps) {
         const existing = s.watch[sessionId]
         s.watch[sessionId] = {
           sessionId,
+          tag:existing?.tag || '',
           alias: alias === '' ? (existing?.alias ?? null) : alias,
           note: existing?.note ?? null,
           addedAt: existing?.addedAt ?? new Date().toISOString(),
@@ -644,7 +646,8 @@ export function createTools(deps) {
       const verb = String(args.verb ?? '').trim()
       const payload = args.payload && typeof args.payload === 'object' ? args.payload : undefined
       const controller = getCtx().get('sessionController')
-      const resolved = await controller.resolveAgent(sessionId)
+      const target = await controller.resolveAgent(sessionId)
+      const resolved = target?.agent || target?.error ? target : {agent:target}
       if (!resolved?.agent) {
         return { status: 'refused', message: `拿不到 ${sessionId} 的活会话：${resolved?.error?.code ?? '未知'}` }
       }
@@ -699,8 +702,11 @@ export function createTools(deps) {
         selected: Array.isArray(item?.selected) ? item.selected.map(String) : [],
         ...(typeof item?.custom === 'string' && item.custom !== '' ? { custom: item.custom } : {}),
       }))
+      const queued=deps.inbox?.find(sessionId,callId)
+      if(queued) return deps.inbox.submit(queued,answers)
       const controller = getCtx().get('sessionController')
-      const resolved = await controller.resolveAgent(sessionId)
+      const target = await controller.resolveAgent(sessionId)
+      const resolved = target?.agent || target?.error ? target : {agent:target}
       const result = await answerQuestion(getCtx(), resolved, callId, answers)
       await ledger.audit({
         action: 'answer',
@@ -723,6 +729,7 @@ export function createTools(deps) {
       session: { type: 'string', description: 'get/set 时的会话 id。' },
       provider: { type: 'string', description: 'set 时的 provider。' },
       model: { type: 'string', description: 'set 时的模型 id。' },
+      interrupt: {type:'boolean',description:'默认等本轮结束再切换，用户明确要求打断时才为 true'},
       reasoningEffort: { type: 'string', description: '可选，推理强度。' },
       confirmToken: { type: 'string', description: '二次确认口令；不带就先返回计划。' },
     },
@@ -788,12 +795,12 @@ export function createTools(deps) {
       const plan = `${sessionId} 的模型切换到 ${provider} / ${model}${args.reasoningEffort ? `（effort=${args.reasoningEffort}）` : ''}`
       const check = confirms.consume(args.confirmToken, 'model')
       if (!check.ok) {
-        const token = confirms.issue('model', { sessionId, provider, model })
+        const token = confirms.issue('model', { sessionId, provider, model, interrupt:args.interrupt===true })
         return {
           action,
           done: false,
           message: [
-            `要执行：${plan}`,
+            `要执行：${plan}，${args.interrupt?'打断后切换':'等待本轮结束'}`,
             '影响：只改这一个会话的模型选择；但宿主同时会把全局默认模型也存一次，新会话会跟着变。',
             `请向用户确认。同意后带 confirmToken:"${token}" 重新调用。`,
           ].join('\n'),
@@ -801,13 +808,16 @@ export function createTools(deps) {
         }
       }
       try {
-        const result = await setSessionModel(getCtx(), sessionId, {
+        if (check.payload?.sessionId && (check.payload.sessionId!==sessionId || check.payload.provider!==provider || check.payload.model!==model || Boolean(check.payload.interrupt)!==(args.interrupt===true))) {
+          return {action,done:false,message:'确认内容已变化，请重新确认。',catalog:{}}
+        }
+        const result = await (deps.switches?.request ?? setSessionModel)(getCtx(), sessionId, {
           provider,
           model,
           ...(typeof args.reasoningEffort === 'string' && args.reasoningEffort !== ''
             ? { reasoningEffort: args.reasoningEffort }
             : {}),
-        })
+        }, args.interrupt===true)
         if (!result.ok) {
           return { action, done: false, message: `${result.message}（${result.code}）`, catalog: {} }
         }
@@ -821,7 +831,7 @@ export function createTools(deps) {
         return {
           action,
           done: true,
-          message: `已执行：${plan}。${result.note}`,
+          message: `${result.queued?'已排队':'已执行'}：${plan}。${result.note}`,
           catalog: {},
         }
       } catch (err) {

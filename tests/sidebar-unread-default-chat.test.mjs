@@ -1,7 +1,7 @@
 // 0.3.10 客户端 / 后端：
 // 1) 宿主左侧插件栏红点改用官方 sidebar.panellist.trailing 槽位，未读轮询模块级、不依赖面板挂载；
 // 2) 打开面板默认是总管家对话页，snapshot 后自动选中总管家；
-// 3) 默认显示最近 20 轮，顶部可加载更早上下文，不再有 20 轮硬上限；
+// 3) 默认显示最近 30 轮，顶部可加载更早上下文，不再有 20 轮硬上限；
 // 4) 轮次定位索引随滚动更新高亮。
 
 import test from 'node:test'
@@ -244,11 +244,11 @@ test('0.3.10 客户端：refreshSidebarUnread 不依赖面板挂载——首次�
 
 // ───────────────────────── 2. 默认对话页 ─────────────────────────
 
-test('0.3.10 客户端：默认标签为对话，初始加载最近 20 轮', () => {
+test('0.3.10 客户端：默认标签为对话，初始加载最近 30 轮', () => {
   const app = loadClient()
   app.render()
   assert.equal(app.store()[34], 'chat', '默认 tab 应为 chat')
-  assert.equal(app.store()[9], 20, 'detailTurns 初始应为 20')
+  assert.equal(app.store()[9], 30, 'detailTurns 初始应为 30')
   const tree = app.render()
   const panels = byClass(tree, (c) => c.includes('stw-tabpanel'))
   const panelOf = (id) => panels.find((node) => node.props['data-tab'] === id)
@@ -266,9 +266,9 @@ test('0.3.10 客户端：autoStewardSelection 纯函数——只在首次、对�
   assert.equal(autoStewardSelection({ rows: [], stewardId: 'x' }, null, 'chat', false), '', '总管家不在 rows 里不选')
 })
 
-// ───────────────────────── 3. 最近 20 轮 + 顶部加载更早 ─────────────────────────
+// ───────────────────────── 3. 最近 30 轮 + 顶部加载更早 ─────────────────────────
 
-test('0.3.10 客户端：默认显示最近 20 轮，顶部有「加载更多之前的上下文」按钮，点击请求 40 轮', async () => {
+test('0.3.10 客户端：默认显示最近 30 轮，顶部有「加载更多之前的上下文」按钮，点击请求 60 轮', async () => {
   const app = loadClient()
   app.render()
   app.set(0, SNAPSHOT)
@@ -276,7 +276,7 @@ test('0.3.10 客户端：默认显示最近 20 轮，顶部有「加载更多之
   // 点侧栏管家条目让 selectedRef 指向总管家（直接注入槽位不会更新 ref）
   const side = byClass(tree, (c) => c === 'stw-side')[0]
   byClass(side, (c) => c.split(/\s+/).includes('stw-side-item'))[0].props.onClick()
-  app.set(6, detailOf(20, 35))
+  app.set(6, detailOf(30, 65))
   tree = app.render()
   const chat = byClass(tree, (c) => c.includes('stw-tabpanel')).find((node) => node.props['data-tab'] === 'chat')
   const older = byClass(chat, (c) => c.includes('stw-chat-older'))[0]
@@ -284,7 +284,7 @@ test('0.3.10 客户端：默认显示最近 20 轮，顶部有「加载更多之
   const btn = byType(older, 'button')[0]
   assert.ok(btn, '应有加载更多按钮')
   assert.equal(texts(btn).join(''), '加载更多之前的上下文')
-  assert.ok(texts(older).some((line) => line.includes('20') && line.includes('35')), '应显示已显示/共多少轮')
+  assert.ok(texts(older).some((line) => line.includes('30') && line.includes('65')), '应显示已显示/共多少轮')
   // 按钮必须位于对话列表之前（顶部），而不是底部
   const chatList = byClass(chat, (c) => c === 'stw-chat-list')[0]
   const order = []
@@ -303,7 +303,7 @@ test('0.3.10 客户端：默认显示最近 20 轮，顶部有「加载更多之
   globalThis.fetch = async (_url, options) => {
     const payload = JSON.parse(String(options && options.body))
     calls.push(payload)
-    return { ok: true, json: async () => ({ ok: true, value: detailOf(40, 35) }) }
+    return { ok: true, json: async () => ({ ok: true, value: detailOf(60, 65) }) }
   }
   try {
     const el = { scrollHeight: 3000, scrollTop: 200, clientHeight: 500 }
@@ -312,8 +312,8 @@ test('0.3.10 客户端：默认显示最近 20 轮，顶部有「加载更多之
     await new Promise((resolve) => setTimeout(resolve, 10))
     const detailCall = calls.find((item) => item.op === 'detail')
     assert.ok(detailCall, '点击应请求 detail')
-    assert.equal(detailCall.body.turns, 40, '20 轮基础上再加 20 轮')
-    assert.equal(app.store()[9], 40, 'detailTurns 应更新为 40')
+    assert.equal(detailCall.body.turns, 60, '30 轮基础上再加 30 轮')
+    assert.equal(app.store()[9], 60, 'detailTurns 应更新为 60')
     assert.equal(app.refs.chatStick().current, false, '加载更早时不要自动滚到底部')
     assert.equal(app.refs.chatForce().current, false)
   } finally {
@@ -333,7 +333,7 @@ test('0.3.10 客户端：全部轮次都加载后不再显示加载更多，且�
   tree = app.render()
   const chat = byClass(tree, (c) => c.includes('stw-tabpanel')).find((node) => node.props['data-tab'] === 'chat')
   assert.equal(byClass(chat, (c) => c.includes('stw-chat-older')).length, 0, '没有更早轮次时不显示加载按钮')
-  assert.equal(app.store()[9], 20, 'detailTurns 仍是 20，但已全部返回')
+  assert.equal(app.store()[9], 30, 'detailTurns 仍是 30，但已全部返回')
 })
 
 test('0.3.10 后端：buildDetail 不再把 turns 锁死在 20，可返回 40 轮', async () => {
@@ -422,11 +422,12 @@ test('0.3.10 客户端：滚动对话时轮次索引高亮随滚动更新，点�
   assert.equal(String(dots[1].props.className).includes('stw-turn-dot-active'), false)
 })
 
-test('0.3.10 客户端：滚动容器样式里没有 sticky/fixed，轮次索引随内容滚动', () => {
+test('0.3.10 客户端：索引在对话容器中跟随滚动并有独立滚动区域', () => {
   const { CSS } = loadClient().internals
   const css = String(CSS)
   const rail = /\.stw-turn-rail\{([^}]*)\}/.exec(css)
   assert.ok(rail, '应有 .stw-turn-rail 样式')
-  assert.equal(/position\s*:\s*(sticky|fixed)/.test(rail[1]), false, '轮次索引不能 sticky/fixed 固定住')
+  assert.match(rail[1], /position:sticky/)
+  assert.match(rail[1], /overflow-y:auto/)
   assert.equal(/position\s*:\s*(sticky|fixed)/.test((/\.stw-detail-body\{([^}]*)\}/.exec(css) || ['', ''])[1]), false, '滚动容器也不能变成 sticky/fixed')
 })

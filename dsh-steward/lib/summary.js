@@ -4,8 +4,9 @@
 // 只有表格排版（把结构化行拼成 Markdown 表格）是确定性的。
 
 import { meteredStream } from './usage.js'
+import { byTag, tagged } from './groups.js'
 import { createHash } from 'node:crypto'
-import { buildDetail, detectAttention, readEvents } from './observe.js'
+import { buildDetail, detectAttention, readEvents, cleanVisibleText, attachDescendants, mapLimited } from './observe.js'
 import { resolveOutlineModel, resolveLlmService } from './outline.js'
 
 const SUMMARY_TIMEOUT_MS = 90_000
@@ -63,7 +64,7 @@ export function buildSummaryMaterial(items) {
     lines.push('')
     lines.push(`## 会话 ${index + 1}`)
     lines.push(`sessionId: ${item.sessionId}`)
-    lines.push(`名称: ${(item.display || item.sessionId).slice(0, 100)}`)
+    lines.push(`名称: ${tagged(item.tag,item.display || item.sessionId).slice(0, 100)}`)
     if (item.status) lines.push(`状态: ${item.status}`)
     if (item.updatedAt !== undefined && item.updatedAt !== null) lines.push(`最近活跃: ${formatActiveAt(item.updatedAt)}`)
     if (item.modelLabel) lines.push(`模型: ${item.modelLabel.slice(0, 100)}`)
@@ -125,7 +126,7 @@ export function summaryTableMarkdown(rows) {
     '| --- | --- | --- | --- | --- | --- |',
   ]
   for (const row of list) {
-    lines.push(`| ${esc(row.display || row.sessionId)} | ${esc(summaryStatusLabel(row.status))} | ${esc(formatActiveAt(row.updatedAt))} | ${esc(row.situation)} | ${esc(row.decisions)} | ${esc(row.acceptance)} |`)
+    lines.push(`| ${esc(tagged(row.tag,row.display || row.sessionId))} | ${esc(summaryStatusLabel(row.status))} | ${esc(formatActiveAt(row.updatedAt))} | ${esc(row.situation)} | ${esc(row.decisions)} | ${esc(row.acceptance)} |`)
   }
   return lines.join('\n')
 }
@@ -157,7 +158,7 @@ export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, le
     const options = {
       provider,
       model,
-      system: SUMMARY_SYSTEM_PROMPT,
+      system: SUMMARY_SYSTEM_PROMPT + (list.some(item=>item.materialText?.includes('【强制汇总】')) ? '\n当前为强制汇总。优先说明实时进度、最后活动、正在等待的操作、可能卡点和下一步，不把未结束的任务视为完成。' : ''),
       messages: [{ role: 'user', content: [{ type: 'text', text: material }] }],
       maxTokens: Math.min(8000, 300 + list.length * 420),
       signal: controller.signal,
@@ -186,6 +187,7 @@ export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, le
     const hit = byId.get(item.sessionId) ?? {}
     return {
       sessionId: item.sessionId,
+      tag: item.tag || '',
       display: item.display || item.sessionId,
       status: item.status || '',
       updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : null,
@@ -201,6 +203,24 @@ export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, le
  * 读取每个常用会话的最近对话与待处理迹象，再交给模型汇总。
  * @param {object[]} targets [{ sessionId, display, status, modelLabel, pendingQuestions, pendingCards, queueCount }]
  */
+export function liveExcerpt(events, streaming) {
+  const lines=[]
+  let partial=''
+  for(const e of events) {
+    const d=e?.data || {}
+    if(e.type==='turn/start') { lines.length=0; partial='' }
+    if(e.type==='assistant/chunk' && d.chunk?.type==='text-delta') partial=(partial+d.chunk.text).slice(-500)
+    if(e.type==='assistant/message') partial=''
+    if(e.type==='tool/call') lines.push('调用 '+String(d.name).slice(0,80))
+    if(e.type==='tool/result') lines.push(d.error || d.message?.isError ? '工具失败 '+String(d.error?.reason||'').slice(0,90) : '工具返回')
+    if(e.type==='turn/end') lines.push('本轮已结束')
+    if(lines.length>6) lines.shift()
+  }
+  const at=events.at(-1)?.time
+  return '【强制汇总】标清当前步骤、最后活动、疑似阻塞和下一步，未完成不可称已完成。'+
+    (Number.isFinite(at)?new Date(at).toISOString():'')+' '+lines.join(' → ')+' '+cleanVisibleText(streaming || partial)
+}
+
 export async function generateSessionSummaries(ctx, targets, options = {}) {
   const list = Array.isArray(targets) ? targets.filter((item) => item && typeof item.sessionId === 'string' && item.sessionId !== '') : []
   if (list.length === 0) throw new Error('常用名单还是空的，没有可汇总的会话')
@@ -209,11 +229,13 @@ export async function generateSessionSummaries(ctx, targets, options = {}) {
   const selection = await resolveOutlineModel(ctx, anchorSessionId, options.ledger, 'summary')
   const cachedSummary = options.previous
   const sameModel = cachedSummary?.provider === selection.provider && cachedSummary?.model === selection.model
-  const previous = new Map((sameModel ? cachedSummary.rows || [] : []).map(row => [row.sessionId, row]))
+  const previous = new Map((!options.force && sameModel ? cachedSummary.rows || [] : []).map(row => [row.sessionId, row]))
   const completed = new Map()
   const keys = new Map()
   const materialItems = []
-  for (const target of list) {
+  const sources=list.map(row=>({...row}))
+  if(options.force) await attachDescendants(ctx,sources)
+  const materials=await mapLimited(sources,async target=>{
     const events = await readEvents(ctx, target.sessionId)
     let detail = null
     let attention = []
@@ -229,9 +251,19 @@ export async function generateSessionSummaries(ctx, targets, options = {}) {
     }
     const item = {
       ...target,
+      tag:options.ledger?.snapshot().watch?.[target.sessionId]?.tag || target.tag || '',
       materialText: detail && typeof detail.text === 'string' ? detail.text : '',
       attention: Array.isArray(attention) ? attention : [],
     }
+    if (options.force) {
+      const children=target.children.filter(c=>options.liveText?.has(c.sessionId) || !['inactive','idle','ended'].includes(c.activity))
+      const current=await mapLimited(children.slice(-4),async c=>
+        (c.label||c.sessionId)+' '+liveExcerpt(await readEvents(ctx,c.sessionId),options.liveText?.get(c.sessionId)).slice(-140))
+      item.materialText += '\n'+liveExcerpt(events,options.liveText?.get(target.sessionId))+'\n'+current.join('\n')
+    }
+    return item
+  },4)
+  for(const item of materials) {
     // 自动更新只重算素材发生变化的行，手动生成总是重新调用模型。
     const key = createHash('sha256').update(buildSummaryMaterial([item])).digest('hex')
     const cached = previous.get(item.sessionId)
@@ -245,7 +277,8 @@ export async function generateSessionSummaries(ctx, targets, options = {}) {
     const batch = await summarizeSessionsWithModel(ctx, anchorSessionId, materialItems.slice(i, i + 6), options.ledger, selection)
     for (const row of batch.rows) completed.set(row.sessionId, { ...row, materialKey: keys.get(row.sessionId) })
   }
-  result.rows = list.map(item => completed.get(item.sessionId))
+  result.rows = list.map(item => completed.get(item.sessionId)).sort(byTag)
+  if (options.force) result.forced = true
   result.markdown = summaryTableMarkdown(result.rows)
   return {
     ...result,

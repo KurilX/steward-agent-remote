@@ -164,7 +164,8 @@ export async function readEvents(ctx, sessionId) {
   if (!query) return []
   try {
     const obs = await query.observeSession(sessionId, { projectionMode: 'none' })
-    const events = Array.isArray(obs?.events) ? obs.events.slice() : []
+    const source = obs?.events
+    const events = Array.isArray(source) ? source.slice() : []
     disposeObservation(obs)
     return events
   } catch {
@@ -284,7 +285,9 @@ export async function readDecisionProjections(ctx, sessionId) {
     }
   }
 
-  return { questions, cards, settled: Array.isArray(uq?.settled) ? uq.settled.map((item) => item?.callId).filter((id) => typeof id === 'string') : [] }
+  const p = values.contextPressure
+  const pressure = p ? {pressureTokens:p.pressureTokens ?? null, contextWindow:p.contextWindow ?? null} : null
+  return { questions, cards, pressure, available:Boolean(uq), settled: Array.isArray(uq?.settled) ? uq.settled.map((item) => item?.callId).filter((id) => typeof id === 'string') : [] }
 }
 
 /**
@@ -350,32 +353,46 @@ export function statusOf(summary, state) {
 /**
  * 总览行。sources = [{ sessionId, alias, addedBy, order, pinned, suggestReason }]
  */
-export async function buildRows(ctx, entries) {
+export async function mapLimited(list, fn, limit = 6) {
+  const result = []
+  let next = 0
+  await Promise.all(Array.from({length:Math.min(limit,list.length)},async()=>{
+    while (next < list.length) {
+      const index = next++
+      result[index] = await fn(list[index])
+    }
+  }))
+  return result
+}
+
+export async function buildRows(ctx, entries, directory = new Map()) {
   const controller = getService(ctx, 'sessionController')
-  let byId = new Map()
-  if (controller) {
+  if (!directory.has('items') && controller) {
     try {
       const value = await controller.list({}, NO_ABORT_SIGNAL)
       const items = Array.isArray(value?.items) ? value.items : []
-      byId = new Map(items.map((item) => [item.sessionId, item]))
+      directory.set('items', items)
     } catch {
       /* 列表读不到就退化成只有台账信息 */
     }
   }
 
-  const rows = []
-  for (const entry of entries) {
+  const byId = new Map((directory.get('items') || []).map(item=>[item.sessionId,item]))
+  const rows = await mapLimited(entries, async entry => {
     const summary = byId.get(entry.sessionId) ?? null
-    const state = await readState(ctx, entry.sessionId)
-    const title = await readTitle(ctx, entry.sessionId, summary?.projections?.values?.title)
-    const pressure = await readPressure(ctx, entry.sessionId)
-    const decisions = await readDecisionProjections(ctx, entry.sessionId)
+    const [state,title,decisions] = await Promise.all([
+      readState(ctx, entry.sessionId),
+      readTitle(ctx, entry.sessionId, summary?.projections?.values?.title),
+      readDecisionProjections(ctx, entry.sessionId),
+    ])
+    const pressure = decisions.pressure ?? null
     const pendingQuestions = decisions.questions.length
     const pendingCards = decisions.cards.length
     let status = statusOf(summary, state)
     if (pendingQuestions > 0 || pendingCards > 0) status = 'needs-you'
-    rows.push({
+    return {
       sessionId: entry.sessionId,
+      tag: entry.tag || '',
       alias: entry.alias ?? null,
       title: title ?? null,
       display: entry.alias ?? title ?? entry.sessionId,
@@ -415,8 +432,8 @@ export async function buildRows(ctx, entries) {
       pinned: entry.pinned === true,
       order: typeof entry.order === 'number' ? entry.order : 0,
       suggestReason: entry.suggestReason ?? null,
-    })
-  }
+    }
+  })
 
   rows.sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
@@ -433,9 +450,9 @@ export async function buildRows(ctx, entries) {
  */
 export async function attachDescendants(ctx, rows) {
   const subagents = getService(ctx, 'subagents')
-  for (const row of rows) {
+  await mapLimited(rows, async row => {
     row.children = []
-    if (!subagents?.listDescendants) continue
+    if (!subagents?.listDescendants) return
     let entries = []
     try {
       entries = await subagents.listDescendants(row.sessionId, NO_ABORT_SIGNAL)
@@ -453,7 +470,7 @@ export async function attachDescendants(ctx, rows) {
         hasChildren: entry.hasChildren === true,
       })
     }
-  }
+  })
   return rows
 }
 
@@ -488,6 +505,7 @@ export async function buildDetail(ctx, sessionId, { turns = 6, includeTools = fa
     } else {
       turn = currentTurn
     }
+    if (type === 'assistant/chunk' || (!includeTools && (type === 'tool/call' || type === 'tool/result'))) continue
     if (!byTurn.has(turn)) byTurn.set(turn, [])
     byTurn.get(turn).push(event)
   }
@@ -500,10 +518,11 @@ export async function buildDetail(ctx, sessionId, { turns = 6, includeTools = fa
 
   const lineCountOf = (text) => Math.max(1, String(text ?? '').split('\n').length)
   const shouldCollapse = (text) => text.length > COLLAPSE_CHARS || lineCountOf(text) > COLLAPSE_LINES
+  let eventTime
   const block = (kind, text) => {
     const value = String(text ?? '')
     const lines = lineCountOf(value)
-    const item = { kind, text: value, lineCount: lines }
+    const item = { kind, text: value, lineCount: lines, ...(eventTime ? { at:eventTime } : {}) }
     if (kind === 'system-injection' || kind === 'auto-notify') item.collapsed = true
     else if ((kind === 'user' || kind === 'assistant') && shouldCollapse(value)) item.collapsed = true
     return item
@@ -557,6 +576,7 @@ export async function buildDetail(ctx, sessionId, { turns = 6, includeTools = fa
     const legacy = []
     push(`\n— 第 ${turn} 轮 —`)
     for (const event of byTurn.get(turn)) {
+      eventTime = event?.time
       const type = event?.type
       if (type === 'user/message') {
         // 兼容旧客户端：user/message 里若还有未识别到的注入片段，仍在这里拆开；注入不进 text。
@@ -678,7 +698,8 @@ function interactionTextOf(name, args) {
  * 结果按目标会话分组（一次操作可能发给很多个会话 → 一组一张卡片），最近有往来的排前面。
  */
 export async function collectInteractions(ctx, events, { resolveName, maxTargets = 24, cache, turns, latestOnly = false } = {}) {
-  const list = Array.isArray(events) ? events : []
+  const list = Array.isArray(events) ? events.filter(e=>e?.type !== 'assistant/chunk') : []
+  if (!list.some(e=>e?.type === 'tool/call' && INTERACTION_TOOLS.has(e.data?.name))) return []
   const turnFilter = Array.isArray(turns) ? new Set(turns) : null
   // 0.3.4：真实 DSH 的 tool/call 往往不带 data.turn，必须跟 turn/start 走才能知道它属于哪一轮。
   // 0.3.6：往来是「历史记录」，不是「当前状态」。默认返回查看窗口内所有轮次的触发，
@@ -771,7 +792,7 @@ export async function collectInteractions(ctx, events, { resolveName, maxTargets
     if (!bySession.has(group.sessionId)) bySession.set(group.sessionId, [])
     bySession.get(group.sessionId).push(group)
   }
-  for (const [sessionId, sessionGroups] of bySession) {
+  await mapLimited([...bySession], async ([sessionId, sessionGroups]) => {
     const allSendsAt = []
     for (const group of sessionGroups) {
       for (const item of group.sent) if (typeof item.at === 'number') allSendsAt.push(item.at)
@@ -850,7 +871,7 @@ export async function collectInteractions(ctx, events, { resolveName, maxTargets
         reply,
       })
     }
-  }
+  })
   out.sort((a, b) => {
     const last = (item) => Math.max(
       typeof item.reply?.at === 'number' ? item.reply.at : 0,
@@ -867,7 +888,8 @@ export async function detectAttention(ctx, sessionId, preloaded) {
   const decisions = await readDecisionProjections(ctx, sessionId)
   const events = preloaded ?? await readEvents(ctx, sessionId)
   const hits = []
-  for (const event of events) {
+  for (let i=events.length-1; i>=0 && hits.length<8; i--) {
+    const event = events[i]
     const type = event?.type
     if (type === 'tool/result' && event.data?.error) {
       hits.push({
@@ -884,5 +906,5 @@ export async function detectAttention(ctx, sessionId, preloaded) {
     }
   }
   // 挂起的问题和行动卡排在前面：它们才是「现在真的等你」的东西，而且能直接点。
-  return [...decisions.questions, ...decisions.cards, ...hits.slice(-8)]
+  return [...decisions.questions, ...decisions.cards, ...hits.reverse()]
 }

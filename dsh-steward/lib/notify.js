@@ -8,7 +8,7 @@
 //   - 通知通过 sessionController.prompt 以 queue 模式发给总管家会话，由总管家决定是否调工具去看、去总结。
 // 默认开启；台账 settings.autoNotify.enabled === false 时关闭。
 
-import { readTitle, NO_ABORT_SIGNAL } from './observe.js'
+import { cleanVisibleText, readTitle, NO_ABORT_SIGNAL } from './observe.js'
 
 // 合并窗口：等一小会儿把同时完成的会话合并成一条，减少对总管家的打扰
 export const NOTIFY_BATCH_MS = 1200
@@ -105,6 +105,7 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
     const ids = new Set(Object.keys(ledger.snapshot().watch ?? {}))
     const phoneOnly = new Set()
     const names = new Map()
+    const roots = new Map()
     const subagents = getService(ctx, 'subagents')
     if (subagents?.listDescendants) {
       for (const id of [...ids]) {
@@ -114,6 +115,7 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
             const childId = entry?.sessionId ?? entry?.id
             if (typeof childId !== 'string' || !childId) continue
             ids.add(childId)
+            roots.set(childId,id)
             names.set(childId, entry.name || entry.label)
             if (entry.parentId === ledger.snapshot().settings.stewardId) phoneOnly.add(childId)
           }
@@ -122,11 +124,11 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
         }
       }
     }
-    return { ids, names, phoneOnly }
+    return { ids, names, roots, phoneOnly }
   }
 
   function recordAssistant(sessionId, text) {
-    if (typeof text === 'string' && text.trim() !== '') lastAssistant.set(sessionId, text.slice(0, 500))
+    if (typeof text === 'string' && text.trim() !== '') lastAssistant.set(sessionId, text)
   }
 
   async function flush() {
@@ -143,7 +145,7 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
       }
       const controller = getService(ctx, 'sessionController')
 
-      const { ids: allowed, names, phoneOnly } = await watchedTargets(ctx)
+      const { ids: allowed, names, roots, phoneOnly } = await watchedTargets(ctx)
       if (stewardId) allowed.add(stewardId)
       const now = Date.now()
       const items = []
@@ -164,13 +166,28 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
           const title = await readTitle(ctx, sessionId, names.get(sessionId))
           label = typeof title === 'string' && title.trim() !== '' ? title.trim() : sessionId
         }
+        const target=roots.get(sessionId) || info.parent || sessionId
+        const tag = ledger.snapshot().watch?.[sessionId]?.tag || ledger.snapshot().watch?.[target]?.tag
+        const title=label
+        if (tag) label = '【' + tag + '】' + label
         lastNotified.set(sessionId, { turn: info.turn, at: now })
-        items.push({ sessionId, label, reason: info.reason, reply, phoneOnly: phoneOnly.has(sessionId) || Boolean(stewardId && info.parent === stewardId) })
+        items.push({ sessionId, label, target, title, tag, reason: info.reason, reply, phoneOnly: phoneOnly.has(sessionId) || Boolean(stewardId && info.parent === stewardId) })
       }
       if (items.length === 0) return
       if (pushCompletions && !disposed) {
         Promise.resolve().then(() => pushCompletions(items)).catch(err =>
           logger?.warn?.('steward: 飞书完成通知失败 ' + err.message))
+      }
+      if (stewardId) {
+        await ledger.mutate(s=>{
+          s.completions||=[]
+          for(const item of items) s.completions.push({
+            id:'completion-'+now+'-'+item.sessionId,sessionId:stewardId,targets:[item.target],at:now,end:now,
+            text:item.title, note:cleanVisibleText(item.reply).slice(-600) || item.reason,
+            status:['completed','success','stop'].includes(item.reason)?'done':'failed',
+          })
+          s.completions=s.completions.slice(-100)
+        }).catch(err=>logger?.warn?.(err.message))
       }
       if (!stewardId || !controller?.prompt) return
       const text = formatCompletionNotice(items.filter(item => !item.phoneOnly))

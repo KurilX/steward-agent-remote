@@ -209,17 +209,18 @@ export async function outlineInput(ctx, sessionId, state) {
   if (sessionId !== state.settings.stewardId) {
     return { detail: await buildDetail(ctx, sessionId, { turns: 8 }), attention: await detectAttention(ctx, sessionId) }
   }
-  const entries = Object.values(state.watch || {}).filter(e => e.sessionId !== sessionId)
+  const entries = Object.values(state.watch || {}).filter(e => e.sessionId !== sessionId).sort((a,b)=>(a.tag||'').localeCompare(b.tag||''))
   if (!entries.length) throw new Error('请先添加需要整理提纲的常用会话')
   const budget = Math.floor(6000 / entries.length)
   const parts = []
   for (const entry of entries) {
     const name = entry.alias || await readTitle(ctx, entry.sessionId, entry.sessionId)
     const detail = await buildDetail(ctx, entry.sessionId, { turns: 4 })
-    const prefix = '【' + name.slice(0, Math.min(60, Math.floor(budget / 3))) + '】'
+    const prefix = '【' + (entry.tag ? entry.tag+' / ' : '') + name.slice(0, Math.min(60, Math.floor(budget / 3))) + '】'
     parts.push(prefix + detail.text.slice(-Math.max(1, budget - prefix.length - 1)))
   }
-  return { detail: { text: parts.join('\n'), turns: [] }, attention: [] }
+  const hint = entries.some(e=>e.tag) ? '各节内按标签归类，保留【标签 / 项目名】并将同标签项目相邻排列。\n' : ''
+  return { detail: { text: hint+parts.join('\n').slice(0,6000-hint.length), turns: [] }, attention: [] }
 }
 
 export async function generateOutline(ctx, sessionId, input = {}) {

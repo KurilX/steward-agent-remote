@@ -773,7 +773,7 @@ test('0.4.4 飞书：范围内会话出现提问时主动推送到绑定聊天�
   assert.ok(text.includes('选一个'))
   assert.ok(text.includes('答 A'))
   assert.ok(text.includes('答 B'))
-  assert.ok(text.includes('答 <会话>'))
+  assert.ok(text.includes('答 s-1 call-1'))
   assert.equal(text.includes('最近 0'), false)
   // 按钮带 ans 值
   const card = JSON.parse(pushed[0].content)
@@ -1098,4 +1098,54 @@ test('长回复只投递一张折叠卡片，拒卡时只退回一条短文本',
     }
     gateway.dispose()
   }
+})
+
+test('自动通知触发的管家总结在回合结束主动私发，长卡片逐页可读到末尾',async t=>{
+  const {gateway,ledger,fake}=makeGateway()
+  t.after(()=>gateway.dispose())
+  await gateway.configure({appId:CRED,appSecret:'secret'})
+  await seedBinding(gateway,ledger)
+  ledger.state.settings.stewardId='chief'
+  const emit=(type,data)=>gateway.onSessionEvent({id:'chief'},{type,data})
+  emit('user/message',{source:{rpcId:'ordinary'}})
+  emit('assistant/message',{content:'不应推送的私聊'})
+  emit('turn/end',{})
+  assert.equal(fake.created.sent.length,0)
+  emit('user/message',{source:{rpcId:'steward-auto-123'},content:'[自动通知]\n- 【研发】小程序（s-2）'})
+  emit('assistant/message',{message:{content:'管家总结开头'+'中文'.repeat(8000)+'最后验证完成'}})
+  emit('turn/end',{})
+  emit('turn/end',{})
+  await wait(30)
+  assert.equal(fake.created.sent.length,1)
+  let message=fake.created.sent.at(-1)
+  assert.equal(message.receive_id,'ou_owner')
+  assert.match(message.content,/管家总结开头/)
+  assert.doesNotMatch(message.content,/私聊|省略|其余内容/)
+  for(let i=0;i<10;i++){
+    const payload=JSON.parse(message.content)
+    const next=payload.elements.flatMap(e=>e.actions||[]).find(a=>a.text.content==='下一页正文')
+    if(!next) break
+    await gateway._internal.processAction(next.value,{openId:'ou_owner',chatId:'oc_chat_1'})
+    message=fake.created.sent.at(-1)
+    assert.ok(Buffer.byteLength(message.content)<24000)
+  }
+  assert.match(message.content,/最后验证完成/)
+})
+
+test('按关键词搜索模型，按钮保留会话和切换时机',async t=>{
+  const calls=[]
+  const {gateway,ledger,fake}=makeGateway({handle:async(op,body)=>{
+    calls.push({op,body})
+    const value=op==='snapshot'?SNAP:op==='model.catalog'?{groups:[{id:'p',models:[{id:'flash'},{id:'other'}]}]}:{queued:true,note:'等待'}
+    return {ok:true,value}
+  }})
+  t.after(()=>gateway.dispose())
+  await gateway.configure({appId:CRED,appSecret:'secret'})
+  await seedBinding(gateway,ledger)
+  await run(fake,gateway,'模型 小程序 fla')
+  const card=JSON.parse(fake.created.sent.at(-1).content)
+  const buttons=card.elements.flatMap(e=>e.actions||[])
+  assert.deepEqual(buttons.map(b=>b.value.interrupt),[false,true])
+  await gateway._internal.processAction(buttons[1].value,{openId:'ou_owner'})
+  assert.deepEqual(calls.at(-1).body,{sessionId:'s-2',provider:'p',model:'flash',interrupt:true})
 })

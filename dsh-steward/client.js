@@ -28,7 +28,7 @@ window.__ModuleLoader__.load({
     const STREAM_RETRY_MS = 3000;
     // 0.3.10：默认最近 20 轮，顶部可继续加载更早上下文；上限只做保护，不再锁死在 20。
     const MAX_TURNS = 500;
-    const TURN_STEP = 20;
+    const TURN_STEP = 30;
     const MAX_TTL = 10080;
     const TTL_PRESETS = [30, 120, 720, 1440, 10080];
     // 与 buildDetail 同一口径（FR-5）：长消息默认折叠阈值；服务端已标 collapsed，这里只做兜底。
@@ -964,22 +964,22 @@ window.__ModuleLoader__.load({
       '.stw-block-warn{border-color:var(--dsw-alias-state-warn-primary)}',
       '.stw-block-error{border-color:var(--dsw-alias-state-error-primary)}',
       '.stw-pre{font-size:13px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;min-width:0;max-width:100%;padding:8px 10px;border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
-      // 两列共享同一组网格行，每个编号跟随对应轮次滚动。
-      '.stw-chat-area{display:grid;grid-template-columns:30px minmax(0,1fr);gap:24px 12px;min-width:0;align-items:start;width:100%;max-width:900px;margin:0 auto;padding:6px 0 16px}',
-      '.stw-chat-list,.stw-turn-rail{display:contents}',
-      '.stw-turn-dot{grid-column:1;justify-self:center;align-self:start;width:28px;height:28px;margin-top:4px;appearance:none;padding:0;border-radius:50%;border:1px solid var(--stw-border-soft);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font:600 11px/1 system-ui;font-variant-numeric:tabular-nums;cursor:pointer;transition:background .15s,box-shadow .15s}',
+      '.stw-chat-area{display:flex;gap:12px;align-items:flex-start;width:100%;max-width:920px;margin:auto}',
+      '.stw-chat-list{display:grid;gap:24px;min-width:0;flex:1}',
+      '.stw-turn-rail{position:sticky;top:12px;flex:none;display:flex;flex-direction:column;gap:4px;max-height:min(52vh,340px);overflow-y:auto;scrollbar-width:thin;padding:4px;border-radius:10px;background:var(--stw-wash)}',
+      '.stw-turn-dot{flex:none;min-width:24px;height:20px;padding:0 3px;appearance:none;border-radius:5px;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:600 10px/1 system-ui;cursor:pointer}',
       '.stw-turn-dot-user{background:var(--stw-wash);color:var(--stw-ink)}',
       '.stw-turn-dot:hover,.stw-turn-dot:focus-visible{outline:2px solid var(--stw-ink);outline-offset:2px}',
       '.stw-turn-dot-active{background:var(--stw-ink);color:white;border-color:transparent;box-shadow:0 0 0 4px var(--stw-wash)}',
-      '.stw-turn{grid-column:2;display:flex;flex-direction:column;gap:14px;min-width:0;scroll-margin-top:12px}',
-      '.stw-chat-area>.stw-msg-row,.stw-chat-area>.stw-optimistic{grid-column:2}',
+      '.stw-turn{display:flex;flex-direction:column;gap:14px;min-width:0;scroll-margin-top:12px}',
+      '.stw-tag-section{display:grid;min-width:0;gap:8px;border:1px solid var(--stw-border-soft);border-radius:12px;padding:10px}.stw-tag-section>summary{cursor:pointer;font-weight:600;color:var(--stw-ink)}.stw-tag-section:has(:focus-visible){border-color:var(--stw-ink)}.stw-chat-block{flex-shrink:0}',
       '.stw-side-entry{display:flex;align-items:center;min-width:0;gap:2px}',
       '.stw-edit-title{background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;border:0;padding:4px;font:18px/1 system-ui;border-radius:8px;min-width:28px;min-height:32px}',
       '.stw-edit-title:hover,.stw-edit-title:focus-visible{background:var(--stw-wash);color:var(--stw-ink)}',
       '.stw-memo-group{border-top:1px solid var(--stw-border-soft);padding:6px 0}',
       '.stw-memo-group summary{cursor:pointer;font-size:13px;color:var(--stw-ink);font-weight:600;padding:6px;overflow-wrap:anywhere}',
       '.stw-memo-editor select.stw-input{flex:0 1 32%;max-width:140px}',
-      '@media(max-width:720px){.stw-side-entry{flex:none}.stw-chat-area{grid-template-columns:24px minmax(0,1fr);gap:20px 7px}.stw-turn-dot{width:23px;height:23px;font-size:10px}}',
+      '@media(max-width:720px){.stw-side-entry{flex:none}.stw-side-list>.stw-tag-section{flex:none;max-height:24vh;overflow:auto;max-width:76vw}.stw-chat-area{gap:7px}.stw-turn-dot{width:23px;height:23px;font-size:10px}}',
       // 0.3.5：原生对话风——无边框轻气泡：管家靠左纯文本带头像，用户靠右浅色气泡
       '.stw-msg-row{display:flex;align-items:flex-start;gap:8px;min-width:0}',
       '.stw-msg-row-user{justify-content:flex-end}',
@@ -1487,6 +1487,7 @@ window.__ModuleLoader__.load({
             return {
               kind: typeof block?.kind === 'string' ? block.kind : 'text',
               text,
+              at:block?.at,
               lineCount,
               collapsed: block?.kind === 'system-injection' ? true : (typeof block?.collapsed === 'boolean' ? block.collapsed : (long && (block?.kind === 'user' || block?.kind === 'assistant'))),
             };
@@ -2265,7 +2266,7 @@ window.__ModuleLoader__.load({
       }
       sidebarCheck.checking = true;
       try {
-        const snap = await call('snapshot');
+        const snap = await call('snapshot',{sidebarOnly:true});
         const sid = snap && snap.stewardId ? String(snap.stewardId) : '';
         if (!sid) {
           setIconUnread(false);
@@ -2277,7 +2278,7 @@ window.__ModuleLoader__.load({
           : '';
         // updatedAt 没变且上次已经查过：不必再读详情；读不到 updatedAt 时每次都查
         if (sidebarCheck.checked && sidebarCheck.sid === sid && updated !== '' && sidebarCheck.updated === updated) return;
-        const value = await call('detail', { sessionId: sid, turns: 1, includeTools: false });
+        const value = await call('detail', { sessionId: sid, turns: 1, includeTools: false, sidebarOnly:true });
         // 等待期间用户切到了管家对话：按已读处理，不亮红点
         if (sidebarView.viewing && sidebarView.sid === sid) {
           const liveSig = lastAssistantSignature(value);
@@ -2396,7 +2397,7 @@ window.__ModuleLoader__.load({
           const [detailError, setDetailError] = React.useState(null);
           const [detailLoading, setDetailLoading] = React.useState(false);
           // 0.3.10：默认显示最近 20 轮，顶部可继续加载更早上下文
-          const [detailTurns, setDetailTurns] = React.useState(20);
+          const [detailTurns, setDetailTurns] = React.useState(30);
           // 0.3.2：默认不展开工具调用。真实总管家一轮会调十几次 steward_*，全部列出来会把
           // 总管家自己的答复挤到屏幕外，看起来像「总管家返回的内容丢了」。需要时勾选「显示工具调用」。
           const [showTools, setShowTools] = React.useState(false);
@@ -2460,13 +2461,13 @@ window.__ModuleLoader__.load({
           const dirtyVersionRef = React.useRef(0);
           const refreshBusyRef = React.useRef(false);
           const busyRef = React.useRef(false);
-          const detailQueryRef = React.useRef({ turns: 20, includeTools: false });
+          const detailQueryRef = React.useRef({ turns: 30, includeTools: false });
           const cursorRef = React.useRef('');
           const snapshotRef = React.useRef(null);
           const connRef = React.useRef('polling');
           const accessRef = React.useRef(access);
           const selectedRowRef = React.useRef(null);
-          const detailTurnsRef = React.useRef(20);
+          const detailTurnsRef = React.useRef(30);
           const showToolsRef = React.useRef(false);
           // 0.3.8：对话滚动定位 + 侧栏未读
           const chatBodyRef = React.useRef(null);
@@ -2621,12 +2622,16 @@ window.__ModuleLoader__.load({
             const opts = options || {};
             const turns = typeof opts.turns === 'number' ? opts.turns : detailQueryRef.current.turns;
             const includeTools = typeof opts.includeTools === 'boolean' ? opts.includeTools : detailQueryRef.current.includeTools;
+            const previous = detailQueryRef.current;
+            const revision = opts.silent && previous.sessionId===sessionId && previous.turns===turns && previous.includeTools===includeTools ? previous.revision : null;
             const seq = ++detailSeqRef.current;
-            detailQueryRef.current = { sessionId, turns, includeTools };
+            detailQueryRef.current = { sessionId, turns, includeTools, revision };
             if (!opts.silent && aliveRef.current) setDetailLoading(true);
             try {
-              const value = await call('detail', { sessionId, turns, includeTools });
+              const value = await call('detail', { sessionId, turns, includeTools, ...(revision?{revision}:{}) });
               if (!aliveRef.current || seq !== detailSeqRef.current || selectedRef.current !== sessionId) return;
+              if(value?.unchanged) return;
+              detailQueryRef.current.revision=value?.revision;
               setDetail(value && typeof value === 'object' ? value : null);
               setDetailError(null);
               noteQuestionsGone(sessionId, value);
@@ -2639,6 +2644,7 @@ window.__ModuleLoader__.load({
               }
             } catch (err) {
               if (!aliveRef.current || seq !== detailSeqRef.current || selectedRef.current !== sessionId) return;
+              chatOlderRef.current=null;
               setDetailError(errorMessage(err));
               setDetail((prev) => (prev && prev.sessionId === sessionId ? prev : null));
             } finally {
@@ -2669,6 +2675,7 @@ window.__ModuleLoader__.load({
             // 用户自己滚动时更新「是否在底部」；管家新回复只在 stick=true 时跟随下滚
             chatStickRef.current = isChatAtBottom(el, CHAT_BOTTOM_THRESHOLD);
             // 0.3.10：轮次定位索引随滚动高亮当前轮，不再固定在点击时选中的那一轮
+            if(el.scrollTop<=2 && el.scrollHeight>el.clientHeight && !detailLoading && hasMoreTurns && !chatOlderRef.current && !chatForceRef.current) loadMoreTurns();
             const activeKey = activeTurnFromScroll(el, 24);
             if (activeKey && activeKey !== activeTurnRef.current) {
               activeTurnRef.current = activeKey;
@@ -2977,6 +2984,7 @@ window.__ModuleLoader__.load({
               if (snap && snap.stewardId === sessionId) markStewardSeen();
               return;
             }
+            setInterrupt(false); setSearchModel('');
             selectedRef.current = sessionId;
             setSelected(sessionId);
             const snapNow = snapshotRef.current || snapshot;
@@ -2984,18 +2992,18 @@ window.__ModuleLoader__.load({
             activeTurnRef.current = '';
             setActiveTurn('');
             detailSeqRef.current += 1;
-            detailQueryRef.current = { turns: 20, includeTools: false };
+            detailQueryRef.current = { turns: 30, includeTools: false };
             setDetail(null);
             setDetailError(null);
             setDetailLoading(true);
-            setDetailTurns(20);
+            setDetailTurns(30);
             setShowTools(false);
             resetOutlineEditing();
             setRenaming(false);
             setRenameDraft('');
             setAnswerDraft({});
             setNotice(null);
-            void loadDetail(sessionId, { turns: 20, includeTools: false });
+            void loadDetail(sessionId, { turns: 30, includeTools: false });
           };
 
           const backToList = () => {
@@ -3030,12 +3038,12 @@ window.__ModuleLoader__.load({
 
           // 0.3.7：常用会话汇总——调用 summary op，由模型生成每个会话的
           // 「大致情况 / 待拍板 / 待验收」三列，不用脚本模板拼内容。
-          const generateSummary = async () => {
+          const generateSummary = async (force=false) => {
             if (summaryBusy) return;
             setSummaryBusy(true);
             setSummaryError(null);
             try {
-              const value = await call('summary', {});
+              const value = await call('summary', force?{force:true}:{});
               if (!aliveRef.current) return;
               const nextSummary = value || null;
               setSummary(nextSummary);
@@ -3432,15 +3440,15 @@ window.__ModuleLoader__.load({
             const childSessionId = hit.sessionId && hit.sessionId !== sessionId ? String(hit.sessionId) : null;
             const targetSessionId = childSessionId || sessionId;
             const callId = hit.callId;
-            if (sessionId === null || callId === undefined || callId === null) return;
-            if (answerBusy[callId]) return;
+            if (targetSessionId === null || callId === undefined || callId === null) return;
+            if (answerBusy[callId+'::'+targetSessionId]) return;
             // FR-25：只读 share 不能代答
             if (accessRef.current && accessRef.current.readOnly) {
               setNotice({ tone: 'warn', text: t('answerReadOnly') });
               return;
             }
             // FR-21：open 不可提交（卡片上也会禁用，这里再挡一次）
-            if (hit.state === 'open') {
+            if (hit.state === 'open' && !hit.token) {
               setNotice({ tone: 'warn', text: t('answerNotReady') });
               return;
             }
@@ -3462,14 +3470,15 @@ window.__ModuleLoader__.load({
               if (custom !== '') item.custom = custom;
               return item;
             });
-            setAnswerBusy((prev) => ({ ...prev, [callId]: true }));
+            setAnswerBusy((prev) => ({ ...prev, [draftKey]: true }));
             setNotice(null);
             try {
               const result = await call('answer', { sessionId: targetSessionId, callId, answers });
               if (!aliveRef.current) return;
               const status = result && typeof result === 'object' ? result.status : undefined;
               const message = result && typeof result === 'object' && result.message ? String(result.message) : '';
-              if (status === 'answered') {
+              if (status === 'answered' || status === 'pending') {
+                void refresh({force:true,silent:true});
                 setNotice({ tone: 'success', text: message || t('answered') });
                 dropAnswerDraft(draftKey);
                 void refresh();
@@ -3503,7 +3512,7 @@ window.__ModuleLoader__.load({
               if (aliveRef.current) {
                 setAnswerBusy((prev) => {
                   const next = { ...prev };
-                  delete next[callId];
+                  delete next[draftKey];
                   return next;
                 });
               }
@@ -3543,7 +3552,7 @@ window.__ModuleLoader__.load({
 
           const applyModel = async (action) => {
             const res = await run(async () => {
-              return await call('model.set', { sessionId: action.sessionId, provider: action.provider, model: action.model });
+              return await call('model.set', { sessionId: action.sessionId, provider: action.provider, model: action.model,...(action.interrupt?{interrupt:true}:{}) });
             }, (value) => {
               const selectedModel = value && value.selected
                 ? [value.selected.provider, value.selected.model].filter((part) => part !== undefined && part !== null && part !== '').join('/')
@@ -3554,7 +3563,7 @@ window.__ModuleLoader__.load({
               return { tone: value && value.note ? 'warn' : 'success', text: parts.join('\n') || t('modelSwitched') };
             }, t('modelFail'));
             if (res.ok) {
-              setTargetModel('');
+              setTargetModel(''); setInterrupt(false); setSearchModel('');
               void loadCatalog();
               void refresh();
               if (selectedRef.current !== null) reloadDetail(true);
@@ -3927,9 +3936,9 @@ window.__ModuleLoader__.load({
           // 待拍板、轮次数）会先于新详情画出来，看起来像「总管家详情显示的是 smallY 的内容」。
           const activeDetail = detail && detail.sessionId === selected ? detail : null;
           const attention = activeDetail && Array.isArray(activeDetail.attention) ? activeDetail.attention : [];
-          const parsedTurns = turnsOfDetail(activeDetail);
+          const parsedTurns = React.useMemo(()=>turnsOfDetail(activeDetail),[activeDetail]);
           // 0.3.3：默认简洁模式，只画用户与管家/子会话回复；详细模式才带系统注入与工具块
-          const visibleTurns = showTools ? parsedTurns : simpleTurns(parsedTurns);
+          const visibleTurns = React.useMemo(()=>showTools ? parsedTurns : simpleTurns(parsedTurns),[parsedTurns,showTools]);
           const shownTurns = activeDetail && Array.isArray(activeDetail.turns) ? activeDetail.turns.length : 0;
           const totalTurns = activeDetail && typeof activeDetail.totalTurns === 'number' ? activeDetail.totalTurns : null;
           // 0.3.10：不再有「最多 20 轮」上限；只要还有更早的轮次就允许继续加载
@@ -3958,6 +3967,12 @@ window.__ModuleLoader__.load({
             el.scrollTop = Math.max(0, el.scrollHeight - pending.height + pending.top);
           }, [activeDetail]);
 
+          React.useEffect(()=>{
+            const rail=chatBodyRef.current?.querySelector?.('.stw-turn-rail');
+            const dot=rail?.querySelector?.('[aria-pressed=true]');
+            if(dot && (dot.offsetTop<rail.scrollTop || dot.offsetTop+dot.offsetHeight>rail.scrollTop+rail.clientHeight))
+              rail.scrollTop=Math.max(0,dot.offsetTop-rail.clientHeight/2);
+          },[activeTurn,visibleTurns.length]);
           // ───────────── 渲染：小组件（普通函数，不是新组件类型，不会丢状态） ─────────────
 
           const statusBadge = (status) => {
@@ -4017,13 +4032,16 @@ window.__ModuleLoader__.load({
             const stored = snapshot && snapshot.summary && typeof snapshot.summary === 'object' ? snapshot.summary : null;
             const local = summary && typeof summary === 'object' ? summary : null;
             const value = local && stored
-              ? (String(local.generatedAt || '') >= String(stored.generatedAt || '') ? local : stored)
+              ? (String(local.generatedAt || '') > String(stored.generatedAt || '') ? local : stored)
               : (local || stored);
             const list = value && Array.isArray(value.rows) ? value.rows : [];
             const cellText = (text) => String(text ?? '').trim() === '' ? '—' : String(text);
             return h('div', { className: 'stw-section stw-summary-block', 'aria-label': t('summaryTableTitle') },
               h('div', { className: 'stw-row' },
                 h('span', { className: 'stw-section-title', style: { flex: '1 1 auto' } }, t('summaryTableTitle')),
+                h('button',{type:'button',className:'stw-btn',disabled:summaryBusy||busy||access.readOnly,
+                  title:'截取进行中的文字和工具状态，不打断任务',onClick:()=>void generateSummary(true)},'强制汇总'),
+                value?.forced ? h('span',{className:'stw-chip'},'含进行中进度') : null,
                 value && value.generatedAt
                   ? h('span', { className: 'stw-chip' }, fmt(t('summaryGeneratedAt'), { t: formatIsoTime(value.generatedAt) }))
                   : null,
@@ -4064,7 +4082,7 @@ window.__ModuleLoader__.load({
                                 type: 'button', className: 'stw-link-btn',
                                 disabled: !targetId, title: t('summaryOpen'),
                                 onClick: () => { if (targetId !== '') selectSession(targetId); },
-                              }, String(item.display || targetId))),
+                              }, (item.tag?'【'+item.tag+'】':'')+String(item.display || targetId))),
                             h('td', { className: 'stw-td', 'data-label': t('summaryColStatus') },
                               status ? h('span', { className: 'stw-status-cell' }, statusBadge(status)) : cellText('')),
                             h('td', { className: 'stw-td', 'data-label': t('summaryColActive') },
@@ -4167,14 +4185,14 @@ window.__ModuleLoader__.load({
 
           const renderQuestion = (hit, index) => {
             const callId = hit.callId;
-            const busyHere = Boolean(answerBusy[callId]);
+            const busyHere = Boolean(answerBusy[callId+'::'+String(hit.sessionId||selected||'')]);
             const draftKey = String(callId) + '::' + String(hit.sessionId || selected || '');
             const draft = answerDraft[draftKey] || {};
             const questions = Array.isArray(hit.questions) ? hit.questions : [];
             const questionState = hit.state === 'continued' ? 'continued' : 'open';
             const fieldsetTitle = [hit.header || t('answerTitle'), hit.text].filter((part) => part && String(part).trim() !== '').join(' · ');
             const readOnly = Boolean(accessRef.current && accessRef.current.readOnly);
-            const answerElsewhere = answerNotice[callId] === 'answered-elsewhere' && questionState !== 'continued';
+            const answerElsewhere = !hit.token && answerNotice[callId] === 'answered-elsewhere' && questionState !== 'continued';
             // FR-23：另一端（原生界面）先答上后，卡片自动收成一条关闭态提示，不再允许提交
             if (answerElsewhere) {
               return h('div', { key: 'q-' + (callId || index), className: 'stw-block', role: 'status' },
@@ -4187,7 +4205,7 @@ window.__ModuleLoader__.load({
                     onClick: () => { setAnswerNotice((prev) => { const copy = { ...prev }; delete copy[callId]; return copy; }); },
                   }, t('retry'))));
             }
-            const disabledSubmit = busyHere || busy || questions.length === 0 || questionState !== 'continued' || readOnly;
+            const disabledSubmit = Boolean(hit.pending) || busyHere || busy || questions.length === 0 || (questionState !== 'continued' && !hit.token) || readOnly;
             const childMark = hit.sessionId && selected && hit.sessionId !== selected;
             return h('div', { key: 'q-' + (callId || index), className: 'stw-block', role: 'group', 'aria-label': t('answerTitle') },
               h('div', { className: 'stw-row' },
@@ -4195,6 +4213,7 @@ window.__ModuleLoader__.load({
                 questionState === 'open' ? h('span', { className: 'stw-badge', style: { color: 'var(--dsw-alias-state-warn-primary)' } }, t('questionOpen')) : null,
                 readOnly ? h('span', { className: 'stw-badge' }, t('shareModeShortView')) : null),
               h('div', { className: 'stw-strong' }, fieldsetTitle || t('answerTitle')),
+              hit.pending ? h('div',{className:'stw-hint'},'已暂存，等待宿主接收') : null,
               hit.header && hit.text ? h('div', { className: 'stw-hint' }, String(hit.header)) : null,
               questions.length === 0 ? h('div', { className: 'stw-hint' }, t('answerNoQuestions')) : null,
               questions.map((q, qi) => {
@@ -4203,7 +4222,7 @@ window.__ModuleLoader__.load({
                 const selectedList = Array.isArray(state.selected) ? state.selected : [];
                 const options = Array.isArray(q.options) ? q.options : [];
                 const multi = Boolean(q.multiSelect);
-                const inputDisabled = busyHere || questionState !== 'continued' || readOnly;
+                const inputDisabled = busyHere || (questionState !== 'continued' && !hit.token) || readOnly;
                 return h('div', { key: qid, className: 'stw-q', role: multi ? 'group' : 'radiogroup', 'aria-label': String(q.question || q.header || t('answerTitle')) },
                   q.header ? h('div', { className: 'stw-chip' }, String(q.header)) : null,
                   h('div', { className: 'stw-q-title' }, String(q.question || '')),
@@ -4234,7 +4253,7 @@ window.__ModuleLoader__.load({
                     onChange: (event) => { setCustomAnswer(draftKey, qid, event && event.target ? String(event.target.value) : ''); },
                   }));
               }),
-              questionState === 'open'
+              questionState === 'open' && !hit.token
                 ? h('div', { className: 'stw-hint' }, t('answerNotReady'))
                 : (readOnly ? h('div', { className: 'stw-hint' }, t('answerReadOnly')) : null),
               h('div', { className: 'stw-row' },
@@ -4379,7 +4398,12 @@ window.__ModuleLoader__.load({
             const pend = pendingSummary(row);
             const lines = rowPendingLines(row);
             const display = row.display || row.alias || row.title || row.sessionId;
-            return h('div', { key: row.sessionId || 'row-' + index, className: 'stw-section' },
+            return h('div', { key: row.sessionId || 'row-' + index, className: 'stw-section',
+              draggable:!access.readOnly && row.sessionId!==stewardId,
+              onDragStart:e=>e.dataTransfer.setData('application/x-steward-session',row.sessionId) },
+              tags.length && row.sessionId!==stewardId ? h('select',{className:'stw-select',value:row.tag||'',disabled:busy||access.readOnly,'aria-label':'分组 · '+display,
+                onChange:e=>writeTags({action:'assign',changes:[{sessionId:row.sessionId,tag:e.target.value}]})},
+                h('option',{value:''},'未分组'),tags.map(tag=>h('option',{key:tag,value:tag},tag))) : null,
               h('div', { className: 'stw-card' + (isActive ? ' stw-card-active' : '') },
                 row.pinned ? h('span', { className: 'stw-badge', style: { alignSelf: 'flex-start', color: 'var(--dsw-alias-brand-primary)' } },
                   h(StarIcon, { filled: true }), h('span', null, t('pinnedTag'))) : null,
@@ -4686,7 +4710,7 @@ window.__ModuleLoader__.load({
                 const isUser = userTurnKeys.has(tid);
                 const active = effectiveActive === key;
                 return h('button', {
-                  key: 'dot-' + key, style: {gridRow: ti+1},
+                  key: 'dot-' + key,
                   type: 'button',
                   className: 'stw-turn-dot' + (isUser ? ' stw-turn-dot-user' : '') + (active ? ' stw-turn-dot-active' : ''),
                   'aria-label': t('turnJump') + (isUser ? ' · ' + t('turnUserMark') : ''),
@@ -4700,6 +4724,7 @@ window.__ModuleLoader__.load({
 
           // 0.3.5：子会话往来挂在「触发它的管家气泡」上，而不是单独成块。
           // 同一个轮次里的最后一条助手气泡承接该轮的往来卡片；旧数据（sent 没有 turn）挂到可见的最新一轮。
+          const markdownCache = React.useMemo(()=>new Map(),[activeDetail,showTools]);
           const renderTurn = (turn, ti) => {
             const roleLabel = (kind) => {
               if (kind === 'user') return t('roleUser');
@@ -4711,7 +4736,7 @@ window.__ModuleLoader__.load({
             const blockKey = (bi) => base + '-b' + bi;
             const lastAssistantIndex = turn.blocks.reduce((last, block, bi) => (block && block.kind === 'assistant' ? bi : last), -1);
             // 0.3.4：不再显示「第 N 轮 / 纯文本」标题；轮次只体现在侧边小方块上。
-            return h('div', { key: 'turn-' + base, className: 'stw-turn', style: {gridRow:ti+1}, 'data-turn-key': base },
+            return h('div', { key: 'turn-' + base, className: 'stw-turn', 'data-turn-key': base },
               turn.blocks.map((block, bi) => {
                 if (block.kind === 'user' || block.kind === 'assistant') {
                   // 0.3.8：对话气泡不再折叠，始终渲染完整文本（全文留在 DOM 里，不截断、不丢字）
@@ -4721,13 +4746,14 @@ window.__ModuleLoader__.load({
                   const showAvatar = !isUser && Boolean(stewardId && selected === stewardId);
                   // 聊天软件口径：用户消息在右、管家消息在左；双方不显示昵称；管家气泡旁带头像；
                   // 管家消息做 Markdown 安全渲染，用户消息保持纯文本。
+                  if(!isUser && !markdownCache.has(key)) markdownCache.set(key,renderMarkdown(block.text,'md-'+key));
                   const bubbleBody = isUser
                     ? h('div', { className: 'stw-msg-body' }, block.text)
-                    : h('div', { className: 'stw-msg-body stw-md' }, ...renderMarkdown(block.text, 'md-' + key));
+                    : h('div', { className: 'stw-msg-body stw-md' }, ...markdownCache.get(key));
                   const attached = !isUser && bi === lastAssistantIndex
                     ? interactionsForTurn(turn.turn, true, true)
                     : [];
-                  return h('div', { key: 'b-' + bi, className: 'stw-msg-row stw-msg-row-' + block.kind },
+                  return h('div', { key: 'b-' + bi, title:block.at ? new Date(block.at).toLocaleString() : undefined, className: 'stw-msg-row stw-msg-row-' + block.kind },
                     showAvatar ? h('span', { className: 'stw-msg-avatar' }, renderAvatar(stewardAvatar, 'sm')) : null,
                     h('div', { className: 'stw-msg stw-msg-' + block.kind + (attached.length > 0 ? ' stw-msg-has-interactions' : '') },
                       bubbleBody,
@@ -4826,14 +4852,14 @@ window.__ModuleLoader__.load({
               open
                 ? h('div', { className: 'stw-interaction-body' },
                     h('div', { className: 'stw-interaction-label' }, t('interactionSent')),
-                    sent.map((entry, si) => h('div', { key: 'sent-' + si, className: 'stw-msg stw-msg-user' },
+                    sent.map((entry, si) => h('div', { key: 'sent-' + si, title:entry.at ? new Date(entry.at).toLocaleString() : undefined, className: 'stw-msg stw-msg-user' },
                       h('div', { className: 'stw-interaction-label' },
                         actionLabel(entry.action) + (entry.failed ? ' · ' + t('interactionFailed') : '')
                         + (typeof entry.at === 'number' ? ' · ' + formatTime(entry.at) : '')),
                       h('div', { className: 'stw-msg-body' }, String(entry.text || '')),
                       entry.error ? h('div', { className: 'stw-msg-note', style: { color: 'var(--dsw-alias-state-error-primary)' } }, String(entry.error)) : null)),
                     h('div', { className: 'stw-interaction-label' }, t('interactionReply')),
-                    h('div', { className: 'stw-msg stw-msg-assistant' },
+                    h('div', { title:reply?.at ? new Date(reply.at).toLocaleString() : undefined, className: 'stw-msg stw-msg-assistant' },
                       reply
                         ? h('div', { className: 'stw-msg-body' }, reply.text)
                         : h('div', { className: 'stw-msg-note' }, t('interactionNoReply')),
@@ -5028,6 +5054,9 @@ window.__ModuleLoader__.load({
               catalogError !== null ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' }, t('modelCatalogFail') + String(catalogError)) : null,
               catalog === null && catalogError === null ? h('div', { className: 'stw-hint' }, t('loading')) : null,
               catalog !== null && modelOptions.length === 0 ? h('div', { className: 'stw-hint' }, t('modelCatalogEmpty')) : null,
+              row.pendingModel ? h('div',{className:'stw-hint'},'本轮结束后切换到 '+row.pendingModel.model) : null,
+              h('input',{className:'stw-input',type:'search',placeholder:'搜索模型或服务商',value:searchModel,onChange:e=>{setSearchModel(e.target.value);setTargetModel('');}}),
+              h('label',{className:'stw-row'},h('input',{type:'checkbox',checked:interrupt,disabled:readOnly||busy,onChange:e=>setInterrupt(e.target.checked)}),'强制打断当前回复后切换（默认等待本轮结束）'),
               modelOptions.length > 0 ? h('div', { className: 'stw-field' },
                 h('select', {
                   className: 'stw-select', value: targetModel, 'aria-label': t('modelPick'),
@@ -5035,14 +5064,14 @@ window.__ModuleLoader__.load({
                   onChange: (event) => setTargetModel(event && event.target ? String(event.target.value) : ''),
                 },
                 h('option', { value: '' }, t('modelPick')),
-                modelOptions.map((option) => h('option', { key: option.value, value: option.value }, option.label)))) : null,
+                modelOptions.filter(o=>(o.label+' '+o.provider+'/'+o.model).toLowerCase().includes(searchModel.trim().toLowerCase())).map((option) => h('option', { key: option.value, value: option.value }, option.label)))) : null,
               h('div', { className: 'stw-row' },
                 h('button', {
                   type: 'button', className: 'stw-btn stw-btn-primary', disabled: busy || targetModel === '' || readOnly,
                   onClick: () => {
                     const hit = modelOptions.find((option) => option.value === targetModel);
                     if (!hit) return;
-                    setPendingAction({ kind: 'model', sessionId: selected, provider: hit.provider, model: hit.model, display: String(display), subagent: rowIsSubagent });
+                    setPendingAction({ kind: 'model', interrupt, sessionId: selected, provider: hit.provider, model: hit.model, display: String(display), subagent: rowIsSubagent });
                   },
                 }, t('modelSet'))),
               h('div', { className: 'stw-hint' }, rowIsSubagent ? t('modelSubagentWarn') : t('modelGlobalWarn')));
@@ -5097,8 +5126,7 @@ window.__ModuleLoader__.load({
                     renderOptimistic())
                 : h('div', { className: 'stw-chat-area' },
                     renderTurnRail(),
-                    h('div', { className: 'stw-chat-list' }, visibleTurns.map(renderTurn)),
-                    renderOptimistic()));
+                    h('div', { className: 'stw-chat-list' }, visibleTurns.map(renderTurn), renderOptimistic())));
 
             const composer = h('div', { className: 'stw-composer' },
               h('div', { className: 'stw-row' },
@@ -5172,6 +5200,7 @@ window.__ModuleLoader__.load({
             } else if (action.kind === 'model') {
               lines.push(fmt(t('confirmModel'), { id: action.display || action.sessionId }));
               lines.push(action.provider + ' / ' + action.model);
+              lines.push(action.interrupt?'将打断当前回复再切换':'当前回复结束后切换');
               lines.push(t(action.subagent ? 'modelSubagentWarn' : 'modelGlobalWarn'));
             } else if (action.kind === 'card') {
               title = t('confirmTitle') + ' · ' + t('cardTitle');
@@ -5305,6 +5334,12 @@ window.__ModuleLoader__.load({
             void refresh();
           };
           const [memoDraft, setMemoDraft] = React.useState({todo:'',review:''});
+          const [decisionOpen,setDecisionOpen]=React.useState(false);
+          const [searchModel,setSearchModel]=React.useState('');
+          const [interrupt,setInterrupt]=React.useState(false);
+          const [tagName,setTagName]=React.useState('');
+          const [suggested,setSuggested]=React.useState([]);
+          const [preference,setPreference]=React.useState(null);
           const [memoTargets, setMemoTargets] = React.useState({});
           const [editTitle, setEditTitle] = React.useState(null);
           const [rates, setRates] = React.useState(() => {
@@ -5343,7 +5378,7 @@ window.__ModuleLoader__.load({
           };
           const updateMemo = async input => {
             if (access.readOnly) return;
-            const result = await run(()=>call('memo',input), input.action === 'add' ? '已记录' :
+            const result = await run(()=>call('memo',input), input.action === 'tag' ? '标签已更新' : input.action === 'add' ? '已记录' :
               !input.done ? '已恢复' : input.kind === 'todo' ? '已完成' : '已验收', '备忘更新失败 · ');
             if (result.ok) {
               if (input.action === 'add') setMemoDraft(prev=>({...prev,[input.kind]:''}));
@@ -5359,7 +5394,8 @@ window.__ModuleLoader__.load({
             const disabled = busy || access.readOnly || !stewardId;
             const projects = rows.filter(r=>r.sessionId!==stewardId);
             const target = projects.find(r=>r.sessionId===memoTargets[kind]);
-            const groups = list => {
+            const memoTag=tags.find(tag=>'tag:'+tag===memoTargets[kind]);
+            const sessions = list => {
               const bySession = new Map();
               for (const m of list) {
                 const id = m.sessionId || '';
@@ -5372,22 +5408,26 @@ window.__ModuleLoader__.load({
                   h('summary',null,name+' · '+group.length),group.map(line));
               });
             };
+            const groups = list => renderGrouped(list, sessions);
             const line = m => h('label',{key:m.id,className:'stw-memo-line'},
               h('input',{type:'checkbox',checked:Boolean(m.doneAt),disabled,
                 'aria-label':(m.doneAt?'恢复':review?'验收':'完成')+' '+m.text,
                 onChange:()=>updateMemo({action:'check',id:m.id,kind,done:!m.doneAt})}),
               h('span',null,h('small',{className:'stw-hint'},[m.source,m.doneAt?new Date(m.doneAt).toLocaleString():null].filter(Boolean).join(' · ')),
-                h(m.doneAt?'s':'div',null,m.text)));
+                h(m.doneAt?'s':'div',null,m.text),
+                tags.length && !access.readOnly ? h('select',{className:'stw-select',value:m.ownTag||'','aria-label':'事项标签 · '+m.text,
+                  disabled,onClick:e=>e.stopPropagation(),onChange:e=>updateMemo({action:'tag',id:m.id,tag:e.target.value})},
+                  h('option',{value:''},m.sessionId?'跟随会话标签':'未分组'),tags.map(tag=>h('option',{key:tag,value:tag},tag))) : null));
             return h('section',{key:kind,className:'stw-memo-box','aria-label':title},
               h('div',{className:'stw-row'},h('strong',null,title),h('span',{className:'stw-chip'},String(open.length)),
                 h('span',{className:'stw-space'}),h('small',{className:'stw-hint'},review?'勾选即验收':'勾选即完成')),
               !access.readOnly ? h('form',{className:'stw-memo-editor',onSubmit:e=>{
                 e.preventDefault();
-                if (!disabled && memoDraft[kind].trim()) void updateMemo({action:'add',kind,text:memoDraft[kind],sessionId:target?.sessionId,project:target?.display});
+                if (!disabled && memoDraft[kind].trim()) void updateMemo({action:'add',kind,text:memoDraft[kind],tag:memoTag,sessionId:target?.sessionId,project:target?.display});
               }},
-                h('select',{className:'stw-input','aria-label':title+'所属会话',value:target?.sessionId || '',disabled,
+                h('select',{className:'stw-input','aria-label':title+'所属会话',value:target?.sessionId || (memoTag?'tag:'+memoTag:''),disabled,
                   onChange:e=>setMemoTargets({...memoTargets,[kind]:e.target.value})},
-                  h('option',{value:''},'未分配会话'),projects.map(r=>h('option',{key:r.sessionId,value:r.sessionId},r.display || r.title || r.sessionId))),
+                  h('option',{value:''},'未分配会话'),tags.map(tag=>h('option',{key:tag,value:'tag:'+tag},'标签 · '+tag)),projects.map(r=>h('option',{key:r.sessionId,value:r.sessionId},r.display || r.title || r.sessionId))),
                 h('input',{className:'stw-input',maxLength:1600,disabled,value:memoDraft[kind],
                 placeholder:review?'交付物和验收标准':'记录下一件要做的事','aria-label':'添加'+title,
                 onChange:e=>setMemoDraft({...memoDraft,[kind]:e.target.value})}),
@@ -5424,16 +5464,16 @@ window.__ModuleLoader__.load({
               h('div',{className:'stw-plan-mode'},[false,true].map(mode=>h('button',{key:String(mode),type:'button',className:'stw-btn','aria-pressed':historyMode===mode,onClick:()=>setHistoryMode(mode)},
                 mode ? '时间线 · '+ history.length : '排班表 · '+planned.length))),
               !list.length ? h('div',{className:'stw-hint'},historyMode ? '暂无记录。管家收到指令后，进度会显示在这里。' : '暂无排班。选择时间，就能预约下一项工作。') :
-              h('div',null,list.map(j=>h('article',{key:j.id,className:'stw-job','data-status':j.status},
+              h('div',null,renderGrouped(list,group=>group.map(j=>h('article',{key:j.id,className:'stw-job','data-status':j.status},
                 h('div',{className:'stw-job-body'},
                   h('div',{className:'stw-row'},h('time',null,stamp(j.start || j.sent || j.at) + (j.end ? ' → '+stamp(j.end) : '')),
                     h('span',{className:'stw-job-state'},j.label)),
-                  h('strong',null,j.text),
+                  j.tag?h('span',{className:'stw-chip'},j.tag):null,h('strong',null,j.text),
                   j.note ? h('div',{className:'stw-job-note'},j.note) : null,
                   h('div',{className:'stw-row'},historyMode ?
                     button('基于此任务派单',()=>{ setDraftJob(j.text); setWhenJob(''); composer.current?.focus(); },false,Boolean(draftJob.trim())) :
                     button('现在执行',()=>sendPlan({action:'run',id:j.id}),true),
-                    historyMode ? null : button('取消排班',()=>sendPlan({action:'cancel',id:j.id}))))))));
+                    historyMode ? null : button('取消排班',()=>sendPlan({action:'cancel',id:j.id})))))))));
           };
 
           // 日程与对话共享快照。
@@ -5494,6 +5534,9 @@ window.__ModuleLoader__.load({
             const lastOverview = lastOverviewRecord();
             const lastOverviewPath = lastOverview && typeof lastOverview.path === 'string' ? lastOverview.path : '';
             return h('div', { className: 'stw-more-page' },
+            access.mode==='owner'?h('div',{className:'stw-section'},
+              h('button',{type:'button',className:'stw-btn',disabled:busy,onClick:exportRecords},'导出日志和交互记录'),
+              h('small',{className:'stw-hint'},'包含操作日志、决策和各常用会话最近 100 轮正文。可能含私人内容，请检查后再分享。')):null,
             h('div', { className: 'stw-row' },
               h('span', { className: 'stw-section-title' }, t('morePageTitle')),
               h('span', { className: 'stw-space' }),
@@ -5533,12 +5576,90 @@ window.__ModuleLoader__.load({
                 (snapshot && Array.isArray(snapshot.suggestPool) ? snapshot.suggestPool : []).map((item) => h('option', { key: item.sessionId, value: item.sessionId }, String(item.title || item.sessionId))))));
           };
 
+          const tags=snapshot?.settings?.tags||[];
+          const writeTags=async input=>{
+            if(access.readOnly) return;
+            const result=await run(()=>call('tags',input),input.action==='suggest'?'建议已生成，请勾选后应用':'分组已更新');
+            if(!result.ok) return;
+            if(input.action==='suggest') setSuggested(result.value);
+            else {
+              applySnapshot(result.value);
+              if(input.action==='create') setTagName('');
+              if(input.action==='assign') setSuggested([]);
+            }
+          };
+          const renderGrouped=(items,render,drop=false)=>{
+            const names=drop?tags:Array.from(new Set(items.map(m=>m.tag).filter(Boolean)));
+            if(!names.length) return render(items);
+            return [...names,''].map(name=>{
+              const group=items.filter(m=>(m.tag||'')===name);
+              if(!drop && !group.length) return null;
+              return h('details',{key:name,className:'stw-tag-section',open:true,
+                onDragOver:e=>{if(drop&&!access.readOnly)e.preventDefault();},
+                onDrop:e=>{
+                  if(!drop||access.readOnly)return;
+                  e.preventDefault();
+                  const id=e.dataTransfer.getData('application/x-steward-session');
+                  if(id) void writeTags({action:'assign',changes:[{sessionId:id,tag:name}]});
+                }},
+                h('summary',null,(name||'未分组')+' · '+group.length),
+                drop&&name&&!access.readOnly?h('button',{type:'button',className:'stw-btn',disabled:busy,onClick:()=>writeTags({action:'delete',name})},'移除标签，保留会话'):null,
+                render(group));
+            });
+          };
+          const tagEditor=()=>access.readOnly?null:h('section',{className:'stw-section'},
+            h('form',{className:'stw-row',onSubmit:e=>{e.preventDefault();void writeTags({action:'create',name:tagName});}},
+              h('input',{className:'stw-input',value:tagName,maxLength:32,placeholder:'新标签名称',onChange:e=>setTagName(e.target.value)}),
+              h('button',{type:'submit',className:'stw-btn',disabled:busy||!tagName.trim()},'新建标签'),
+              h('button',{type:'button',className:'stw-btn',disabled:busy,onClick:()=>writeTags({action:'suggest'})},'AI 建议分组')),
+            h('small',{className:'stw-hint'},'拖动会话到标签，或下拉选择。AI 将使用汇总模型读取名称和最近两轮摘录，勾选后才应用。'),
+            suggested.map((s,i)=>{
+              const row=rows.find(r=>r.sessionId===s.sessionId);
+              const edit=patch=>setSuggested(prev=>prev.map((x,j)=>j===i?{...x,...patch}:x));
+              return h('div',{key:s.sessionId,className:'stw-row'},
+                h('label',null,h('input',{type:'checkbox',checked:Boolean(s.checked),onChange:e=>edit({checked:e.target.checked})}),row?.display+' · '+(row?.tag||'未分组')+' → '),
+                h('input',{className:'stw-input',value:s.tag,maxLength:32,onChange:e=>edit({tag:e.target.value})}),
+                h('small',null,s.reason));
+            }),
+            suggested.length?h('div',{className:'stw-row'},
+              h('button',{className:'stw-btn stw-btn-primary',disabled:busy||!suggested.some(s=>s.checked),onClick:()=>writeTags({action:'assign',changes:suggested.filter(s=>s.checked)})},'应用勾选项'),
+              h('button',{className:'stw-btn',onClick:()=>setSuggested([])},'放弃建议')):null);
+          const inbox=snapshot?.inbox||[];
+          const reviewDecisions=()=>!decisionOpen?null:h('div',{className:'stw-overlay'},
+            h('div',{className:'stw-dialog',role:'dialog','aria-modal':true,'aria-label':'管家决策',style:{width:'min(720px,100%)'}},
+              h('div',{className:'stw-row'},h('strong',null,'管家决策 · 待答 '+inbox.length),
+                h('span',{className:'stw-space'}),h('button',{className:'stw-btn',onClick:()=>setDecisionOpen(false)},'关闭')),
+              inbox.map((q,i)=>h('details',{key:q.key,open:i===0,className:'stw-tag-section'},
+                h('summary',null,(i+1)+' · '+q.name+' · '+q.text),
+                h('small',null,'提问时间 '+new Date(q.at).toLocaleString()+(snapshot.settings?.autoDecision?' · 代答时间 '+new Date(q.at+3600000).toLocaleString():'')),
+                h('p',null,q.context||'暂无更多背景'),q.error?h('p',null,q.error):null,
+                q.pending?h('p',null,'已暂存回答，等待宿主接收'):renderQuestion(q,i))),
+              h('strong',null,'自动拍板'),
+              h('small',null,'每题独立计时一小时。开启后，管家模型会参考偏好和近期人工答案，自动提交决定。需要本人确认的事项仍会保留。'),
+              h('textarea',{className:'stw-textarea',placeholder:'填写你的决策偏好和不可代答的事项',maxLength:2000,disabled:access.readOnly,
+                value:preference??snapshot?.settings?.decisionPreferences??'',onChange:e=>setPreference(e.target.value)}),
+              h('div',{className:'stw-row'},[true,false].map(enabled=>h('button',{key:String(enabled),className:'stw-btn'+(enabled===Boolean(snapshot?.settings?.autoDecision)?' stw-btn-primary':''),disabled:busy||access.readOnly,
+                onClick:()=>run(async()=>applySnapshot(await call('settings.decision',{enabled,preferences:preference??snapshot?.settings?.decisionPreferences??''})),enabled?'自动拍板已开启':'自动拍板已关闭')},
+                (enabled?'开启':'关闭')+'并保存'+(enabled===Boolean(snapshot?.settings?.autoDecision)?'（当前）':'')))),
+              h('strong',null,'决策记录'),
+              (snapshot?.decisions||[]).map(d=>h('details',{key:d.sessionId+d.callId+d.at+d.status,className:'stw-tag-section'},
+                h('summary',null,d.source+' · '+d.name+' · '+new Date(d.at).toLocaleString()),
+                h('p',null,d.question),h('p',null,d.context),
+                h('p',null,d.answers.map(a=>[...a.selected,a.custom].filter(Boolean).join('、')).join(' / ')),
+                h('small',null,({answered:'已提交',stale:'已关闭',queued:'已排队',deferred:'待本人确认'}[d.status]||d.status)+' · '+d.reason)))));
+          const exportRecords=()=>run(async()=>{
+            const data=await call('diagnostics',{});
+            const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+            const a=document.createElement('a');
+            a.href=url;a.download='steward-'+Date.now()+'.json';a.click();
+            setTimeout(()=>URL.revokeObjectURL(url),30000);
+          },'已生成排查记录');
           const renderTabPages = () => h('div', { className: 'stw-main' },
             tabPanel('summary', 'stw-summary-page', renderSummaryPage()),
             tabPanel('list', 'stw-list-page', h('div', { className: 'stw-list' },
               snapshot === null && error === null ? h('div', { className: 'stw-note', role: 'status' }, t('loading')) : null,
               snapshot !== null && rows.length === 0 ? h('div', { className: 'stw-note' }, t('empty')) : null,
-              rows.map(renderRowCard))),
+              tagEditor(), renderGrouped(rows,group=>group.map(renderRowCard),true))),
             tabPanel('chat', 'stw-chat-page', selected !== null
               ? renderDetail()
               : h('div', { className: 'stw-tab-empty' },
@@ -5582,7 +5703,7 @@ window.__ModuleLoader__.load({
                   sideCollapsed ? null : h('div', { className: 'stw-side-list' },
                     snapshot === null ? h('div', { className: 'stw-hint' }, t('loading')) : null,
                     snapshot !== null && rows.length === 0 ? h('div', { className: 'stw-hint' }, t('empty')) : null,
-                    rows.map((row) => {
+                    renderGrouped(rows,group=>group.map((row) => {
                       if (!row || typeof row !== 'object') return null;
                       const isActive = selected === row.sessionId;
                       const display = row.display || row.alias || row.title || row.sessionId;
@@ -5613,17 +5734,20 @@ window.__ModuleLoader__.load({
                             row.pinned ? h('span', { className: 'stw-side-pin' }, t('pinnedTag')) : null,
                             h('span', { className: 'stw-dot', style: { background: (STATUS_META[row.status] || {}).color || 'var(--dsw-alias-label-tertiary)' }, 'aria-hidden': true })),
                           h('span', { className: 'stw-side-item-sub' }, String(sub)))), renameButton(row,true));
-                    }))),
+                    })))),
                 h('div', { className: 'stw-shell-main' },
                   h('div', { className: 'stw-work-head' },
                     h('div', { className: 'stw-row' },
+                      sideCollapsed ? h('button',{type:'button',className:'stw-btn','aria-expanded':false,onClick:()=>setSideCollapsed(false)},'展开会话栏') : null,
                       h('h2', { className: 'stw-title', style: { margin: '0', flex: '1 1 120px' } }, selectedRow ? String(selectedRow.display || selectedRow.alias || selectedRow.title || selectedRow.sessionId) : t('panel')),
+                      h('button',{className:'stw-btn'+(inbox.length?' stw-btn-primary':''),onClick:()=>setDecisionOpen(true)},'管家决策'+(inbox.length?' · '+inbox.length:'')),
                       selectedRow && selectedRow.status ? statusBadge(selectedRow.status) : null,
                       h('span', { className: 'stw-conn' + (conn === 'live' ? '' : ' stw-conn-warn'), role: 'status' }, connLabel()),
                       h('span', { className: 'stw-space' }),
                       h('button', { type: 'button', className: 'stw-btn', disabled: refreshing, onClick: () => { void refresh({ force: true }); } }, refreshing ? t('refreshing') : t('refresh'))),
                     renderTabBar()),
                   overviewHtml !== null ? renderOverview() : renderTabPages())),
+              reviewDecisions(),
               titleDialog(),
               renderPendingDialog(),
               renderShareOptionsDialog()));

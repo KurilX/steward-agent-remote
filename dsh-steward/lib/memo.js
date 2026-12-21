@@ -9,7 +9,7 @@ export function memos(state) {
     (!m.sessionId || (m.sessionId !== owner && Object.hasOwn(state.watch || {}, m.sessionId))))
 }
 
-function insert(state, kind, text, source, row) {
+function insert(state, kind, text, source, row, tag='') {
   const owner = state.settings.stewardId
   const title = clean(text)
   if (!owner) throw new Error('请先指定总管家')
@@ -17,10 +17,10 @@ function insert(state, kind, text, source, row) {
   if (!['todo','review'].includes(kind)) throw new Error('请选择待办或待验收')
   state.memos ||= []
   const hit = state.memos.find(m => m.owner === owner && m.kind === kind &&
-    key(m.text) === key(title) && ((m.sessionId || null) === (row?.sessionId || null) && (source === '汇总' || !m.doneAt)))
+    (source==='汇总' || (m.tag||'')===tag) && key(m.text) === key(title) && ((m.sessionId || null) === (row?.sessionId || null) && (source === '汇总' || !m.doneAt)))
   if (hit) return hit
   const id = source === '汇总' ? createHash('sha256').update(JSON.stringify([owner,row.sessionId,kind,key(title)])).digest('hex').slice(0,32) : randomUUID()
-  const item = { id, owner, kind, text:title, source, createdAt:Date.now(), doneAt:null,
+  const item = { id, owner, kind, tag, text:title, source, createdAt:Date.now(), doneAt:null,
     sessionId:row?.sessionId || null, project:row?.display || '' }
   state.memos.unshift(item)
   return item
@@ -42,11 +42,20 @@ export async function editMemo(ledger, input, source = '面板') {
   if (action === 'list') return memos(ledger.snapshot())
   let result
   await ledger.mutate(s => {
+    const tag=input.tag||''
+    if(tag && !s.settings.tags?.includes(tag)) throw Error('标签无效')
+    if(action==='tag' && source==='面板') {
+      const item=memos(s).find(m=>m.id===id)
+      if(!item) throw Error('事项已失效')
+      item.tag=tag
+      result=item
+      return
+    }
     if (action === 'add') {
       const id = input.sessionId
       if (id && (id === s.settings.stewardId || !Object.hasOwn(s.watch, id))) throw new Error('请选择常用会话')
       const row = id ? { sessionId:id, display:s.watch[id].alias || input.project || '' } : null
-      result = insert(s,kind,text,source,row)
+      result = insert(s,kind,text,source,row,tag)
       return
     }
     if (source === '管家' || action !== 'check' || typeof done !== 'boolean') throw new Error('请由用户勾选事项')

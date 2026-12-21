@@ -2,6 +2,7 @@
 // 总览图：先写一份 HTML（一定能开），再尝试用 officeKit 把 DOCX 渲染成 PNG。
 // 渲染失败就把失败原因如实带回去降级成 HTML，绝不假装成功。
 
+import { tagged } from './groups.js'
 import { timeline } from './board.js'
 import { snapshotPoster } from './poster.js'
 import fs from 'node:fs'
@@ -151,7 +152,7 @@ export function buildOverviewDocx(rows, meta = {}) {
       .join('')}</w:tblGrid>${tableRows.join('')}</w:tbl>`,
     para('', { spacing: 120 }),
     para('项目思维导图', {bold:true, size:24}),
-    ...rows.map(r=>para('总管家 → '+r.display+' → '+(r.lastLine || '暂无进展').slice(0,90))),
+    ...rows.map(r=>para('总管家 → '+tagged(r.tag,r.display)+' → '+(r.lastLine || '暂无进展').slice(0,90))),
     ...['todo','review'].flatMap(kind=>[para(kind==='todo'?'待办':'待验收',{bold:true,size:24}),
       ...(meta.memos || []).filter(m=>m.kind===kind&&!m.doneAt).map(m=>para('□ '+m.text))]),
     para('工作时间线',{bold:true,size:24}),
@@ -306,14 +307,15 @@ function boardHtml(list, meta, now, title) {
     esc(new Date(now).toLocaleString('zh-CN'))+' 更新'+(meta.summaryTime?'　·　最近汇总 '+esc(stamp(meta.summaryTime)):'')+'</div><div class="stats">'+
     stats.map(([k,v])=>'<span><b>'+v+'</b>'+k+'</span>').join('')+'</div></header>'
   const card = (name,body,cls='')=>'<section class="card '+cls+'"><h2>'+name+'</h2>'+(body||'<div class="empty">暂无记录</div>')+'</section>'
-  const tree = list.map(row=>{
+  const tree = list.map((row,i)=>{
     const sections = parseOutlineSections(row.outline)?.sections || []
     const section = k=>sections.find(s=>s.key===k)?.text
     const links = (row.children || []).map(c=>[c.label || c.display || c.sessionId,statusLabel(c.status)].join(' · ')).join('　/　')
     const lines = [['目标',section('goal')],['进展',row.brief?.situation || section('doing') || section('done') || row.lastLine],
       ['阻碍',section('blocked')],['待决',row.pendingSummary?.join('；') || row.brief?.decisions],['子任务',links]]
       .filter(([,v])=>v && !/^(无|暂无|—)[。！]?$/.test(v))
-    return '<div class="branch"><div class="node">'+esc(row.display || row.sessionId)+'<small>'+esc(statusLabel(row.status))+' · '+esc(formatWhen(row.updatedAt,now))+'</small></div><div class="leaf">'+
+    const group = row.tag !== list[i-1]?.tag && (row.tag || i) ? '<h3>'+esc(row.tag || '未分组')+'</h3>' : ''
+    return group+'<div class="branch"><div class="node">'+esc(row.display || row.sessionId)+'<small>'+esc(statusLabel(row.status))+' · '+esc(formatWhen(row.updatedAt,now))+'</small></div><div class="leaf">'+
       (lines.map(([k,v])=>'<p><b>'+k+'　</b>'+short(v,meta.poster?105:340)+'</p>').join('') || short(row.model?.label || '暂无进展记录'))+'</div></div>'
   }).join('')
   function checklist(items) {
@@ -398,7 +400,7 @@ function pressureText(pressure) {
 function outlineBlock(row) {
   const outline = typeof row.outline === 'string' && row.outline.trim() !== '' ? row.outline : null
   if (!outline) {
-    return `<div class="item"><h3>${xmlEscape(row.display || row.sessionId || '')}</h3><div class="empty">未写提纲</div></div>`
+    return `<div class="item"><h3>${xmlEscape(tagged(row.tag,row.display || row.sessionId || ''))}</h3><div class="empty">未写提纲</div></div>`
   }
   const lines = outline.split('\n').length
   const long = outline.length > OUTLINE_COLLAPSE_CHARS || lines > OUTLINE_COLLAPSE_LINES
@@ -406,10 +408,10 @@ function outlineBlock(row) {
   // 短提纲直接展示全文；长提纲收进 <details>（默认收起，点「展开」看全文）。两种都带「展开 / 收起」控件，
   // 页面里始终可找到，避免用户以为内容只有首行。
   if (!long) {
-    return `<div class="item"><h3>${xmlEscape(row.display || row.sessionId || '')}</h3>
+    return `<div class="item"><h3>${xmlEscape(tagged(row.tag,row.display || row.sessionId || ''))}</h3>
 <details open><summary>展开 / 收起全文</summary>${body}</details></div>`
   }
-  return `<div class="item"><h3>${xmlEscape(row.display || row.sessionId || '')}</h3>
+  return `<div class="item"><h3>${xmlEscape(tagged(row.tag,row.display || row.sessionId || ''))}</h3>
 <details><summary>展开全文（${outline.length} 字 / ${lines} 行）</summary>${body}</details></div>`
 }
 
@@ -419,7 +421,7 @@ function progressBlock(row, now) {
   const p = row.pressure && typeof row.pressure === 'object' ? row.pressure : null
   const ratio = p && p.pressureTokens && p.contextWindow ? Math.min(100, Math.max(0, Math.round((p.pressureTokens / p.contextWindow) * 100))) : null
   const children = Array.isArray(row.children) ? row.children.length : 0
-  return `<div class="item"><h3>${xmlEscape(row.display || row.sessionId || '')} <span class="badge ${xmlEscape(row.status || 'idle')}">${xmlEscape(statusLabel(row.status))}</span></h3>
+  return `<div class="item"><h3>${xmlEscape(tagged(row.tag,row.display || row.sessionId || ''))} <span class="badge ${xmlEscape(row.status || 'idle')}">${xmlEscape(statusLabel(row.status))}</span></h3>
 <div class="meta">${row.running ? '运行中' : '未在运行'} · 排队 ${queue} · 待输入 ${pending} · 上下文压力 ${xmlEscape(pressureText(p))}${children > 0 ? ` · 子会话 ${children}` : ''} · 最近活动 ${xmlEscape(formatWhen(row.updatedAt, now))}</div>
 ${ratio !== null ? `<div class="progress"><span style="width:${ratio}%"></span></div>` : ''}
 ${row.model && row.model.label ? `<div class="mono">${xmlEscape(row.model.label)}</div>` : ''}</div>`
@@ -437,7 +439,7 @@ function pendingBlock(rows, now) {
       const state = item.kind === 'question' ? (item.state === 'continued' ? '可答' : (item.state === 'open' ? '模型中' : '')) : ''
       const title = item.title || item.text || item.header || ''
       const waiting = typeof item.at === 'number' && item.at > 0 ? ` · 已等待 ${formatWhen(item.at, now)}` : ''
-      items.push(`<div class="item"><h3>${xmlEscape(title)}</h3><div class="meta">${xmlEscape(kind)}${state ? ` · ${state}` : ''} · 会话：${xmlEscape(row.display || row.sessionId || '')}${waiting}</div></div>`)
+      items.push(`<div class="item"><h3>${xmlEscape(title)}</h3><div class="meta">${xmlEscape(kind)}${state ? ` · ${state}` : ''} · 会话：${xmlEscape(tagged(row.tag,row.display || row.sessionId || ''))}${waiting}</div></div>`)
     }
   }
   if (items.length === 0) return '<div class="empty">暂无待拍板事项</div>'

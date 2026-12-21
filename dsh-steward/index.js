@@ -7,6 +7,9 @@ import { createTools } from './lib/tools.js'
 import { createRoute } from './lib/route.js'
 import { createRemote } from './lib/remote.js'
 import { renderOverview } from './lib/overview.js'
+import { diagnosticLogger } from './lib/groups.js'
+import { createInbox } from './lib/inbox.js'
+import { createSwitches } from './lib/switches.js'
 import { createAutoNotify } from './lib/notify.js'
 import { createAutoDigest } from './lib/autodigest.js'
 import { createPlanner } from './lib/planner.js'
@@ -19,7 +22,7 @@ export const inject = ['tools', 'connection']
 export const Config = undefined
 
 export function apply(ctx, config) {
-  const logger = ctx.logger ?? console
+  const logger = diagnosticLogger(ctx.logger ?? console)
   const ledger = createLedger(logger)
   const confirms = createConfirmStore()
 
@@ -33,9 +36,15 @@ export function apply(ctx, config) {
 
   // ── 0.4.0：飞书分享通道（全局一个；面板与工具共用）──
   // 它调用面板 op 时走 opsRef.handle（由面板 route 的 createOps 填充），保证与面板同一套逻辑。
+  const switches = createSwitches({getCtx,ledger,logger})
+  ctx.effect(()=>switches.start(),'steward: model queue')
+  const revisions = new Map()
+  // 尚未落为 assistant/message 的可见增量只保留短尾部，不存推理内容。
+  const liveText = new Map()
   const opsRef = { handle: null }
   const planner = createPlanner({ ledger, getCtx, logger, handle: (op, body) => opsRef.handle(op, body) })
   const feishu = createFeishuGateway({
+    managedQuestions:true,
     getCtx,
     ledger,
     logger,
@@ -44,12 +53,26 @@ export function apply(ctx, config) {
       return opsRef.handle(op, body)
     },
   })
+  const inbox = createInbox({getCtx,ledger,feishu,logger})
+  ctx.effect(()=>inbox.start(),'steward: question inbox')
   ctx.effect(() => {
     // 有配置且上次开启着长连接 → 自动重连（失败只记状态，不影响宿主）
     void feishu.autoConnect().catch(() => {})
     // 0.4.2：飞书自然语言转给总管家后，把对应这一轮的回复发回原飞书聊天
     const offSession = ctx.on('session/event', (session, event) => {
       try {
+        const chunk=event.data?.chunk
+        if (event.type==='assistant/chunk' && chunk?.type==='text-delta') {
+          liveText.set(session.id,((liveText.get(session.id)||'')+chunk.text).slice(-500))
+          if(liveText.size>100) liveText.delete(liveText.keys().next().value)
+        }
+        if (['turn/start','assistant/message','turn/end'].includes(event.type)) liveText.delete(session.id)
+        if (event.type !== 'assistant/chunk') {
+          revisions.set(session.id,(revisions.get(session.id)||0)+1)
+          revisions.set('*',(revisions.get('*')||0)+1)
+        }
+        inbox.event(session,event)
+        switches.event(session,event)
         feishu.onSessionEvent?.(session, event)
         planner.onEvent(session, event)
       } catch (err) {
@@ -78,6 +101,7 @@ export function apply(ctx, config) {
       setStewardId,
       logger,
       feishu,
+      switches,inbox,revisions,liveText,
       renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
     })
     return () => {
@@ -97,6 +121,7 @@ export function apply(ctx, config) {
       logger,
       feishu,
       opsRef,
+      switches,inbox,revisions,liveText,
       renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
     })
     return register()
@@ -114,6 +139,7 @@ export function apply(ctx, config) {
       getStewardId,
       logger,
       feishu,
+      switches,inbox,revisions,liveText,
       renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
     })
     return register()
@@ -140,7 +166,7 @@ export function apply(ctx, config) {
           '用户要求汇总常用会话、问各会话在干啥 / 什么情况时：调 steward_summary（内容由模型生成，不要自己写脚本拼），结果会自动落库、面板摘要页刷新后仍能看到同一份；把返回的 Markdown 表格原样贴给用户。表格每个常用会话一行，列固定为「大致情况 / 待拍板 / 待验收」；没有的就写「无」，不要编。',
           '用户要求记待办、备忘或登记待验收时，用 steward_memo 的 add，kind 分别为 todo、review。交付一项明确需要用户验收的成果时，记录产物位置及检查方法。先 list 避免重复，只有用户可以勾选完成或验收。',
           '要深入某一条就用 steward_detail；要写提纲用 steward_outline（generate 让模型总结 → 可改 → save 落库）。提纲固定「目标 / 已完成 / 正在做 / 阻碍」四节，每节按实际项目分点：每个项目单独一行、以「- 【项目名】」开头；不同项目不要合并在同一行或同一句里，只有同一个项目下的子任务或同一件事的子集才能合并。',
-          '会话里挂着提问就用 steward_answer 代答（answers 的条数、id 必须跟 detail 里的 questions 对上）；挂着行动卡就用 steward_decide 按。',
+          '会话里挂着提问先让管家提问队列收集用户选择，只有用户明确指定答案时才用 steward_answer 代答（answers 的条数、id 必须跟 detail 里的 questions 对上）；挂着行动卡就用 steward_decide 按。',
           '收到标着「[自动通知]」的消息时，说明常用会话刚完成了一轮：先用 steward_detail 看最新事实，再用一两句话向用户总结进展；没有新进展就简短带过，不要重复打扰。',
           '常用范围口径：你只能查看和操作常用会话名单里的会话及其子会话（加上你自己的总管家会话）。对范围外的会话不得调用 steward_detail / steward_outline / steward_ask / steward_answer / steward_decide / steward_model / steward_feishu(push_session)，不得读取、写入、代答、改模型或推送它的详情；工具会拒绝。',
           '如果你想新增常用会话，只能先用 steward_watch 的 suggest 动作记一条建议（建议池可包含范围外会话），由用户在面板上批准；add 也必须先向用户说明并拿到确认口令后才写入。不要自行扩大名单，也不要把范围外的会话当作提问/建议的可选操作对象。',

@@ -11,9 +11,9 @@ export const labels = {
 
 export function agenda(state) {
   const id = state.settings.stewardId
-  return (state.jobs || []).filter(job => id && job.sessionId === id)
+  return [...(state.jobs||[]),...(state.completions||[])].filter(job => id && job.sessionId === id)
     .sort((a, b) => a.at - b.at)
-    .map(job => ({ ...job, text: cleanVisibleText(job.text), note: cleanVisibleText(job.note), label: labels[job.status] }))
+    .map(job => ({ ...job, tag:[...new Set((job.targets||[]).map(id=>state.watch?.[id]?.tag).filter(Boolean))].join(' / '), text: cleanVisibleText(job.text), note: cleanVisibleText(job.note), label: labels[job.status] }))
     .filter(job => job.text)
 }
 
@@ -120,12 +120,19 @@ export function createPlanner({ ledger, getCtx, handle, logger }) {
       }
       const ready = job ? update(job, { status: 'running', start }).then(() => job)
         : text ? add(text.slice(0, 2000), start, 'running') : null
-      current = ready && { sessionId: session.id, ready, start, steps: [], response: '' }
+      current = ready && { sessionId: session.id, ready, start, steps: [], targets:new Set(), response: '' }
       ready?.catch(warn)
       return
     }
     if (!current || current.sessionId !== session.id) return
     const turn = current
+    if (event.type === 'tool/call' && data.name?.startsWith('steward_')) {
+      try {
+        const args=typeof data.arguments==='string'?JSON.parse(data.arguments):data.arguments
+        const target=args?.session || args?.sessionId
+        if (target && Object.hasOwn(state().watch || {}, target)) turn.targets.add(target)
+      } catch {}
+    }
     if (event.type === 'tool/call' && turn.steps.length < 30) turn.steps.push(new Date().toISOString() + ' ' + data.name)
     if (event.type === 'assistant/message') {
       const text = cleanVisibleText(plain(data.message?.content ?? data.content))
@@ -138,10 +145,10 @@ export function createPlanner({ ledger, getCtx, handle, logger }) {
     turn.ready.then(async job => {
       const status = reason && !['completed','stop','success'].includes(reason) ? 'failed' : 'done'
       if (!generationConfig(state().settings, 'timeline').auto) {
-        await update(job, { status, start: turn.start, end, note: turn.response.slice(-480).trim() || '本轮没有文字回复' })
+        await update(job, { status, start: turn.start, end, targets:[...turn.targets], note: turn.response.slice(-480).trim() || '本轮没有文字回复' })
         return
       }
-      await update(job, { status, start: turn.start, end, note: '正在整理时间线…' })
+      await update(job, { status, start: turn.start, end, targets:[...turn.targets], note: '正在整理时间线…' })
       let note
       try { note = await report(getCtx(), job, turn.response, turn.steps, ledger) }
       catch { note = '模型未生成时间线 · ' + (turn.response.slice(-480) || '本轮没有文字回复，请查看会话。') }

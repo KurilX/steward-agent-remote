@@ -8,6 +8,7 @@ import { editMemo, memos } from './memo.js'
 import { collectBoard } from './board.js'
 import { agenda } from './planner.js'
 import { generateOutline } from './outline.js'
+import { byTag, changeGroups, suggestGroups, diagnostics } from './groups.js'
 import { saveGeneration } from './generation.js'
 import { sessionUsage } from './usage.js'
 import { generateSessionSummaries, summaryTableMarkdown } from './summary.js'
@@ -129,16 +130,16 @@ function fingerprint(value) {
 }
 
 /** 把主会话行补上它的 agent 子会话（带完整状态），形成「主会话 → 子会话」两层。 */
-async function withChildren(ctx, rows) {
+async function withChildren(ctx, rows, directory) {
   await attachDescendants(ctx, rows)
   const childEntries = []
   for (const row of rows) {
     for (const child of row.children || []) {
-      childEntries.push({ sessionId: child.sessionId, alias: null, order: child.depth })
+      childEntries.push({ sessionId: child.sessionId, alias: null, tag:row.tag, order: child.depth })
     }
   }
   if (childEntries.length === 0) return rows
-  const childRows = await buildRows(ctx, childEntries)
+  const childRows = await buildRows(ctx, childEntries, directory)
   const byId = new Map(childRows.map((item) => [item.sessionId, item]))
   for (const row of rows) {
     row.children = (row.children || []).map((child) => ({
@@ -185,10 +186,14 @@ export function createOps(deps) {
   async function snapshot() {
     const ctx = getCtx()
     const state = ledger.snapshot()
-    const rows = await withChildren(ctx, await buildRows(ctx, await entries()))
+    const directory = new Map()
+    const rows = await withChildren(ctx, await buildRows(ctx, await entries(), directory), directory)
 
+    rows.sort(byTag)
     // 提纲首行：总览表格里给它一列，但只读一行，别把整段提纲塞进快照
     for (const row of rows) {
+      row.pendingModel = state.switches?.find(p=>p.sessionId===row.sessionId)?.selection
+      for (const child of row.children || []) child.pendingModel=state.switches?.find(p=>p.sessionId===child.sessionId)?.selection
       const stored = state.outline[row.sessionId]
       const first = stored?.outline ? String(stored.outline).split('\n').find((line) => line.trim() !== '') : null
       row.outlineFirstLine = first ? first.trim().slice(0, 40) : null
@@ -196,9 +201,7 @@ export function createOps(deps) {
 
     let suggestions = []
     try {
-      const controller = ctx.get('sessionController')
-      const value = await controller.list({}, NO_ABORT_SIGNAL)
-      const items = Array.isArray(value?.items) ? value.items : []
+      const items = directory.get('items') || []
       const watched = new Set(Object.keys(state.watch))
       suggestions = items
         .filter((item) => !watched.has(item.sessionId))
@@ -245,10 +248,12 @@ export function createOps(deps) {
     if (summary?.rows) {
       const names = new Map(rows.map(r => [r.sessionId, r.display]))
       const visible = summary.rows.filter(r => r.sessionId !== state.settings.stewardId)
-        .map(r => ({ ...r, display: names.get(r.sessionId) || r.display }))
+        .map(r => ({ ...r, tag:state.watch[r.sessionId]?.tag || '', display: names.get(r.sessionId) || r.display })).sort(byTag)
       summary = visible.length ? { ...summary, rows: visible, count: visible.length, markdown: summaryTableMarkdown(visible) } : null
     }
     return {
+      inbox:deps.inbox?.current() || [],
+      decisions:(state.decisions||[]).filter(d=>d.owner===state.settings.stewardId).slice(0,100),
       stewardId: state.settings.stewardId,
       settings: state.settings,
       // 0.3.3：摘要条直接显示总管家自己的提纲全文（其它行的提纲仍只给首行，别整表都塞长文本）
@@ -263,7 +268,7 @@ export function createOps(deps) {
       shareCapability,
       // 0.3.13：常用会话汇总落库（自动生成与手动生成共用），刷新页面/重连后仍能看到最近一次结果。
       memos: memos(state).map(item => ({
-        ...item, project: rows.find(row => row.sessionId === item.sessionId)?.display || item.project,
+        ...item, ownTag:item.tag||'', tag:item.tag || state.watch[item.sessionId]?.tag || '', project: rows.find(row => row.sessionId === item.sessionId)?.display || item.project,
       })),
       jobs: agenda(state),
       summary,
@@ -295,6 +300,7 @@ export function createOps(deps) {
       outlineAuto: value.outlineAuto,
       sharesError: value.sharesError,
     }))
+    map.set('questions',JSON.stringify([value.inbox,value.decisions]))
     map.set('so', JSON.stringify(value.stewardOutline ?? null))
     map.set('memos', JSON.stringify(value.memos))
     map.set('jobs', JSON.stringify(value.jobs))
@@ -336,8 +342,10 @@ export function createOps(deps) {
    *   未变化的旧条目不出现在 items，由客户端保留。
    * - 状态无变化时 cursor 保持不变；有变化时前进；首次之后的再读也前进一次，建立稳定基线。
    */
+  let inFlight
   async function snapshotWithCursor(since) {
-    const value = await snapshot()
+    inFlight ??= snapshot().finally(()=>{inFlight=null})
+    const value = await inFlight
     const next = currentFingerprints(value)
     const prev = delta.fingerprints
     const sinceStr = typeof since === 'string' ? since : ''
@@ -416,6 +424,7 @@ export function createOps(deps) {
       items,
       removed,
       ...(metaChanged ? { stewardId: value.stewardId, settings: value.settings, outlineAuto: value.outlineAuto } : {}),
+      ...(base.fingerprints.get('questions')!==next.get('questions')?{inbox:value.inbox,decisions:value.decisions}:{}),
       ...(outlineChanged ? { stewardOutline: value.stewardOutline } : {}),
       ...(base.fingerprints.get('memos') !== next.get('memos') ? { memos: value.memos } : {}),
       ...(base.fingerprints.get('jobs') !== next.get('jobs') ? { jobs: value.jobs } : {}),
@@ -434,8 +443,28 @@ export function createOps(deps) {
 
     switch (op) {
       case 'snapshot':
+        if(input.sidebarOnly && deps.revisions) {
+          const stewardId=getStewardId()
+          return pass({stewardId,rows:stewardId?[{sessionId:stewardId,updatedAt:deps.revisions.get(stewardId)||0}]:[]})
+        }
         return pass(await snapshotWithCursor(input.since))
 
+      case 'settings.decision':
+        await ledger.mutate(s=>{
+          s.settings.autoDecision=input.enabled===true
+          s.settings.decisionPreferences=String(input.preferences||'').trim().slice(0,2000)
+        })
+        await ledger.audit({action:'auto-decision',target:getStewardId(),after:{enabled:input.enabled===true}})
+        return pass(await snapshot())
+      case 'tags':
+        try {
+          if (input.action==='suggest') return pass(await suggestGroups(ctx,ledger))
+          await changeGroups(ledger,input)
+          return pass(await snapshot())
+        } catch (err) { return fail(err.message,'steward/tags') }
+      case 'diagnostics':
+        try { return pass(await diagnostics(ctx,ledger,input.sessionId,deps.logger)) }
+        catch (err) { return fail(err.message,'steward/export') }
       case 'memo':
         try { return pass(await editMemo(ledger,input)) }
         catch (err) { return fail(err.message,'steward/memo') }
@@ -455,6 +484,7 @@ export function createOps(deps) {
           const existing = s.watch[sessionId]
           s.watch[sessionId] = {
             sessionId,
+            tag: existing?.tag || '',
             alias: existing?.alias ?? null,
             note: existing?.note ?? null,
             addedAt: existing?.addedAt ?? new Date().toISOString(),
@@ -578,13 +608,25 @@ export function createOps(deps) {
 
       case 'detail': {
         const sessionId = String(body.sessionId ?? '').trim()
+        const state=ledger.snapshot()
+        const revision=deps.revisions && fingerprint([sessionId,body.turns,body.includeTools,deps.revisions.get('*'),
+          state.outline?.[sessionId]?.revision,state.digest?.usage?.['session:'+sessionId],state.questions?.length,
+          Math.floor(Date.now()/10000)])
+        if(revision && input.revision===revision) return pass({unchanged:true,revision})
         const events = await readEvents(ctx, sessionId)
         const detail = await buildDetail(ctx, sessionId, {
           turns: typeof body.turns === 'number' ? body.turns : 8,
           includeTools: body.includeTools === true,
           events,
         })
+        if(input.sidebarOnly) return pass({sessionId,transcript:detail.transcript})
         const attention = await detectAttention(ctx, sessionId, events)
+        for(const q of deps.inbox?.current() || []) {
+          if(q.sessionId!==sessionId) continue
+          const index=attention.findIndex(h=>h.callId===q.callId && h.kind==='question')
+          if(index<0) attention.push(q)
+          else attention[index]={...q,state:attention[index].state}
+        }
         const stored = ledger.snapshot().outline[sessionId] ?? null
         // 0.3.2：总管家对子会话做过什么（发了什么、子会话回了什么）按目标会话分组返回，
         // 面板在总管家自己的回复下面列成可展开的卡片，不再混进总管家对话里。
@@ -600,7 +642,7 @@ export function createOps(deps) {
           },
         })
         const usage = sessionUsage(events, ledger.snapshot().digest?.usage?.['session:' + sessionId])
-        return pass({ ...detail, attention, outline: stored, interactions, usage })
+        return pass({ ...detail, attention, outline: stored, interactions, usage, revision })
       }
 
       case 'outline.save': {
@@ -655,7 +697,7 @@ export function createOps(deps) {
         }))
         if (targets.length === 0) return fail('常用名单还是空的，没有可汇总的会话', 'steward/summary-empty')
         try {
-          const result = await generateSessionSummaries(ctx, targets, { ledger, anchorSessionId: state.settings.stewardId || targets[0].sessionId })
+          const result = await generateSessionSummaries(ctx, targets, { ledger, liveText:deps.liveText, force:input.force===true, anchorSessionId: state.settings.stewardId || targets[0].sessionId })
           // 0.3.13：汇总结果落库，自动生成与手动生成写同一处；面板靠 snapshot 就能看到最新结果。
           await ledger.mutate((s) => {
             s.digest = s.digest && typeof s.digest === 'object' ? s.digest : {}
@@ -743,6 +785,11 @@ export function createOps(deps) {
           })
           return pass(result)
         }
+        const queued=deps.inbox?.find(sessionId,callId)
+        if (queued) {
+          try {return pass(await deps.inbox.submit(queued,answers))}
+          catch(err){return fail(err.message,'steward/answer')}
+        }
         // FR-21：提交前校验投影里该 callId 仍是 continued；open 直接 not-ready，不调用宿主 answer。
         const currentState = await readQuestionState(ctx, sessionId, callId)
         if (currentState === 'open') {
@@ -777,6 +824,7 @@ export function createOps(deps) {
         let resolved
         try {
           resolved = await controller.resolveAgent(sessionId)
+          if (resolved && !resolved.agent && !resolved.error) resolved = { agent:resolved }
         } catch (err) {
           resolved = { error: { code: err?.code ?? 'RESOLVE_FAILED', message: err?.message ?? String(err) } }
         }
@@ -798,6 +846,7 @@ export function createOps(deps) {
         const payload = body.payload && typeof body.payload === 'object' ? body.payload : undefined
         const controller = ctx.get('sessionController')
         const resolved = await controller.resolveAgent(sessionId)
+          if (resolved && !resolved.agent && !resolved.error) resolved = { agent:resolved }
         const result = await decideCard(ctx, resolved, callId, verb, payload)
         await ledger.audit({
           action: 'decide',
@@ -861,13 +910,13 @@ export function createOps(deps) {
         const check = confirms.consume(token, 'model')
         if (!check.ok) return fail(check.reason, 'steward/confirm-required')
         try {
-          const result = await setSessionModel(ctx, sessionId, {
+          const result = await (deps.switches?.request ?? setSessionModel)(ctx, sessionId, {
             provider,
             model,
             ...(typeof body.reasoningEffort === 'string' && body.reasoningEffort !== ''
               ? { reasoningEffort: body.reasoningEffort }
               : {}),
-          })
+          }, input.interrupt===true)
           if (!result.ok) return fail(result.message, result.code)
           await ledger.audit({
             action: 'model',
@@ -875,7 +924,7 @@ export function createOps(deps) {
             after: { provider, model, selected: result.selected, kind: result.kind },
             confirmation: 'twice',
           })
-          return pass({ selected: result.selected ?? null, kind: result.kind, note: result.note })
+          return pass({ queued: Boolean(result.queued), selected: result.selected ?? null, kind: result.kind, note: result.note })
         } catch (err) {
           return fail(`切换失败：${err?.code ?? ''} ${err?.message ?? String(err)}`)
         }

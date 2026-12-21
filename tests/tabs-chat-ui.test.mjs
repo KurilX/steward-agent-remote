@@ -294,7 +294,7 @@ test('0.3.4 客户端：管家消息 Markdown 渲染（粗体/行内代码/列�
   assert.equal(app.internals.safeMarkdownHref('https://ok.example/x'), 'https://ok.example/x')
 })
 
-test('0.3.4 客户端：不显示「第 N 轮」，编号与消息共享网格行，用户轮次有标记并可点击', () => {
+test('0.3.4 客户端：不显示「第 N 轮」，编号集中显示，用户轮次有标记并可点击', () => {
   const app = openStewardDetail()
   let tree = app.render()
   const all = texts(tree)
@@ -306,8 +306,9 @@ test('0.3.4 客户端：不显示「第 N 轮」，编号与消息共享网格�
   const dots = byClass(rail, (c) => c.includes('stw-turn-dot') && !c.includes('stw-turn-dot-inner'))
   assert.equal(dots.length, 3, '三可见轮对应三个编号')
   const turns = byClass(tree,c=>c==='stw-turn')
-  assert.deepEqual(dots.map(d=>d.props.style.gridRow),[1,2,3])
-  assert.deepEqual(turns.map(d=>d.props.style.gridRow),[1,2,3])
+  assert.equal(dots.length,turns.length)
+  assert.deepEqual(dots.map(d=>texts(d).join('')),['1','2','3'])
+  assert.equal(byClass(rail,c=>c==='stw-turn').length,0)
   const redDots = dots.filter((node) => String(node.props.className).includes('stw-turn-dot-user'))
   assert.equal(redDots.length, 2, '仅用户发言的轮次带标记')
   assert.equal(byClass(rail, (c) => c.includes('stw-turn-dot-inner')).length, 3)
@@ -475,4 +476,31 @@ test('侧栏独立重命名，按会话折叠事项，按用量和费率估算�
   byClass(tree,c=>c==='stw-edit-title')[1].props.onClick()
   const dialog=byClass(app.render(),c=>c==='stw-dialog')[0]
   assert.equal(byType(dialog,'input')[0].props.value,'小Y 下的常用会话')
+})
+
+test('面板标签、悬浮时间、恢复侧栏与提问队列',()=>{
+  const app=openStewardDetail()
+  const question={kind:'question',token:'a',key:'a',state:'continued',sessionId:CHILD,callId:'c',at:100,
+    text:'如何验收',context:'刚完成手机布局',name:'移动端',questions:[{id:'q',question:'验收方法',options:[{label:'实机'}]}]}
+  app.set(0,{...SNAPSHOT,settings:{tags:['研发']},rows:SNAPSHOT.rows.map(r=>r.sessionId===CHILD?{...r,tag:'研发'}:r),
+    inbox:[question],memos:[{kind:'todo',tag:'研发',text:'确认手机'}]})
+  const at=Date.now()
+  app.set(6,{...DETAIL,transcript:[{turn:5,blocks:[{kind:'user',text:'测试',at},{kind:'assistant',text:'答复',at}]}]})
+  let tree=app.render()
+  assert.ok(texts(tree).includes('AI 建议分组'))
+  assert.ok(texts(tree).includes('强制汇总'))
+  assert.ok(texts(tree).includes('导出日志和交互记录'))
+  assert.ok(byClass(tree,c=>c==='stw-tag-section').length>=3)
+  assert.equal(byClass(tree,c=>c.includes('stw-msg-row-')).filter(x=>x.props.title===new Date(at).toLocaleString()).length,2)
+  const collapse=byType(byClass(tree,c=>c==='stw-side-head')[0],'button')[0]
+  collapse.props.onClick()
+  tree=app.render()
+  findByText(byType(tree,'button'),'展开会话栏').props.onClick()
+  tree=app.render()
+  assert.ok(byClass(tree,c=>c==='stw-side-list').length)
+  findByText(byType(tree,'button'),'管家决策 · 1').props.onClick()
+  tree=app.render()
+  assert.ok(texts(tree).includes('刚完成手机布局'))
+  assert.ok(texts(tree).includes('实机'))
+  assert.ok(texts(tree).includes('决策记录'))
 })
