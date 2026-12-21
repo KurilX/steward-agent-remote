@@ -137,14 +137,14 @@ export function summaryTableMarkdown(rows) {
  * @param {string} anchorSessionId 用来解析模型的会话 id（通常是总管家）
  * @param {object[]} items [{ sessionId, display, status, modelLabel, pendingQuestions, pendingCards, queueCount, materialText, attention }]
  */
-export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, ledger) {
+export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, ledger, selection) {
   const list = Array.isArray(items) ? items.filter((item) => item && typeof item.sessionId === 'string' && item.sessionId !== '') : []
   if (list.length === 0) throw new Error('没有可汇总的常用会话')
   const llm = resolveLlmService(ctx)
   if (!llm || typeof llm.stream !== 'function') {
     throw new Error('宿主没有提供模型服务（ctx.get("llm")），无法生成汇总')
   }
-  const { provider, model } = await resolveOutlineModel(ctx, anchorSessionId || list[0].sessionId)
+  const { provider, model } = selection ?? await resolveOutlineModel(ctx, anchorSessionId || list[0].sessionId, ledger, 'summary')
   const material = buildSummaryMaterial(list)
   const controller = new AbortController()
   const timer = setTimeout(() => {
@@ -204,7 +204,12 @@ export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, le
 export async function generateSessionSummaries(ctx, targets, options = {}) {
   const list = Array.isArray(targets) ? targets.filter((item) => item && typeof item.sessionId === 'string' && item.sessionId !== '') : []
   if (list.length === 0) throw new Error('常用名单还是空的，没有可汇总的会话')
-  const previous = new Map((options.previous?.rows || []).map(row => [row.sessionId, row]))
+  // 同一份汇总的所有批次使用同一个模型。切换模型后旧行不可复用。
+  const anchorSessionId = options.anchorSessionId || list[0].sessionId
+  const selection = await resolveOutlineModel(ctx, anchorSessionId, options.ledger, 'summary')
+  const cachedSummary = options.previous
+  const sameModel = cachedSummary?.provider === selection.provider && cachedSummary?.model === selection.model
+  const previous = new Map((sameModel ? cachedSummary.rows || [] : []).map(row => [row.sessionId, row]))
   const completed = new Map()
   const keys = new Map()
   const materialItems = []
@@ -234,14 +239,11 @@ export async function generateSessionSummaries(ctx, targets, options = {}) {
     else materialItems.push(item)
     keys.set(item.sessionId, key)
   }
-  const anchorSessionId = options.anchorSessionId || list[0].sessionId
   // 分批限制输入，任何一批失败都不覆盖上一次完整结果。
-  const result = { provider: options.previous?.provider, model: options.previous?.model }
+  const result = { ...selection }
   for (let i = 0; i < materialItems.length; i += 6) {
-    const batch = await summarizeSessionsWithModel(ctx, anchorSessionId, materialItems.slice(i, i + 6), options.ledger)
+    const batch = await summarizeSessionsWithModel(ctx, anchorSessionId, materialItems.slice(i, i + 6), options.ledger, selection)
     for (const row of batch.rows) completed.set(row.sessionId, { ...row, materialKey: keys.get(row.sessionId) })
-    result.provider = batch.provider
-    result.model = batch.model
   }
   result.rows = list.map(item => completed.get(item.sessionId))
   result.markdown = summaryTableMarkdown(result.rows)

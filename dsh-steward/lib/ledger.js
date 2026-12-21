@@ -26,6 +26,7 @@ export const DEFAULT_SETTINGS = {
   stewardAvatar: null,
   // 0.3.13：子会话完成后默认自动重生成总管家提纲与常用会话汇总；可在设置里关闭回退手动。
   autoDigest: { enabled: true },
+  generation: {},
   // 兼容旧台账里的预留字段；新逻辑只读 autoDigest。
   outlineAuto: { enabled: false },
   // 0.4.0：飞书分享 / 绑定（App Secret 不进台账，只在 credentials 记录或本地凭据文件里）。

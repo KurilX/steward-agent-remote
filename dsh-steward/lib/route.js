@@ -8,6 +8,7 @@ import { editMemo, memos } from './memo.js'
 import { collectBoard } from './board.js'
 import { agenda } from './planner.js'
 import { generateOutline } from './outline.js'
+import { saveGeneration } from './generation.js'
 import { sessionUsage } from './usage.js'
 import { generateSessionSummaries, summaryTableMarkdown } from './summary.js'
 import { answerQuestion, decideCard } from './act.js'
@@ -672,10 +673,22 @@ export function createOps(deps) {
         }
       }
 
+      case 'settings.generation': {
+        try {
+          await saveGeneration(ctx, ledger, input)
+          return pass(await snapshot())
+        } catch (err) {
+          return fail(err.message, 'steward/generation')
+        }
+      }
+
       case 'settings.autoDigest': {
         // 0.3.13：设置里开关「自动生成提纲与汇总」；默认开启，关闭后回退手动按钮。
         const enabled = body.enabled !== false
         await ledger.mutate((s) => {
+          for (const kind of ['outline','summary']) {
+            if (s.settings.generation?.[kind]) delete s.settings.generation[kind].auto
+          }
           s.settings.autoDigest = { ...(s.settings.autoDigest && typeof s.settings.autoDigest === 'object' ? s.settings.autoDigest : {}), enabled }
         })
         await ledger.audit({ action: 'auto-digest', target: 'steward', after: { enabled }, confirmation: 'n/a' })

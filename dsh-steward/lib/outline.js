@@ -3,6 +3,7 @@
 // 用户确认后再 save 落库。工具 steward_outline 的 generate 也走同一条真实模型调用。
 // 调用链：ctx.llm.stream({ provider, model, messages, system, maxTokens })，逐块收 text-delta。
 
+import { generationConfig } from './generation.js'
 import { meteredStream } from './usage.js'
 import { buildDetail, detectAttention, readTitle, clip, readModelCatalog, NO_ABORT_SIGNAL } from './observe.js'
 
@@ -84,11 +85,13 @@ export function resolveLlmService(ctx) {
 }
 
 /**
- * 解析提纲用哪个模型：优先会话自己的当前模型（投影 modelSelection），
+ * 生成任务优先使用指定模型，未指定时读取会话当前模型（投影 modelSelection），
  * 然后宿主默认模型（agentDefaultModel），最后模型目录里的 default。
  * 都没有时抛出可读原因。
  */
-export async function resolveOutlineModel(ctx, sessionId) {
+export async function resolveOutlineModel(ctx, sessionId, ledger, kind = 'outline') {
+  const selected = generationConfig(ledger?.snapshot().settings, kind).selection
+  if (selected) return { provider: selected.provider, model: selected.model }
   const controller = getService(ctx, 'sessionController')
   if (controller?.projections) {
     try {
@@ -150,7 +153,7 @@ export async function summarizeOutlineWithModel(ctx, sessionId, input = {}) {
   if (!llm || typeof llm.stream !== 'function') {
     throw new Error('宿主没有提供模型服务（ctx.get("llm")），无法生成提纲')
   }
-  const { provider, model } = await resolveOutlineModel(ctx, sessionId)
+  const { provider, model } = await resolveOutlineModel(ctx, sessionId, input.ledger)
   const material = buildOutlineMaterial(input.detail ?? { text: '', turns: [], totalTurns: 0 }, Array.isArray(input.attention) ? input.attention : [])
   const controller = new AbortController()
   const timer = setTimeout(() => {

@@ -1,3 +1,4 @@
+import { generationConfig } from './generation.js'
 import { meteredStream } from './usage.js'
 import { cleanVisibleText } from './observe.js'
 import { randomUUID } from 'node:crypto'
@@ -24,7 +25,7 @@ function plain(content) {
 async function report(ctx, job, response, steps, ledger) {
   const llm = resolveLlmService(ctx)
   if (!llm?.stream) throw new Error('模型不可用')
-  const model = await resolveOutlineModel(ctx, job.sessionId)
+  const model = await resolveOutlineModel(ctx, job.sessionId, ledger, 'timeline')
   const material = JSON.stringify({ 指令: cleanVisibleText(job.text).slice(0, 1000), 状态: labels[job.status], 工具记录: steps.slice(-16).map(s => s.slice(0, 100)), 回复: response.slice(-2400) })
   let result = ''
   for await (const chunk of meteredStream(llm, {
@@ -136,6 +137,10 @@ export function createPlanner({ ledger, getCtx, handle, logger }) {
     const end = Date.now()
     turn.ready.then(async job => {
       const status = reason && !['completed','stop','success'].includes(reason) ? 'failed' : 'done'
+      if (!generationConfig(state().settings, 'timeline').auto) {
+        await update(job, { status, start: turn.start, end, note: turn.response.slice(-480).trim() || '本轮没有文字回复' })
+        return
+      }
       await update(job, { status, start: turn.start, end, note: '正在整理时间线…' })
       let note
       try { note = await report(getCtx(), job, turn.response, turn.steps, ledger) }

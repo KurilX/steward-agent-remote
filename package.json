@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-steward",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "总管家：把常用会话收进一张总览表，看状态、看动向、看要你拍板的问题，并能给指定会话发消息、切换模型、记录提纲。",
   "private": true,
   "type": "module",

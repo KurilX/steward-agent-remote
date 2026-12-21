@@ -133,7 +133,7 @@ window.__ModuleLoader__.load({
       outlineDirty: '有还没保存的改动',
       // 0.3.13：子会话完成后自动重生成提纲与汇总（默认开启，可在设置里关）
       autoDigestTitle: '自动生成提纲与汇总',
-      autoDigestHint: '默认开启：每次有常用会话（或其子会话）完成一轮，就自动重新生成总管家提纲和常用会话汇总。生成期间又有子任务完成时，会丢弃旧的待办、按最新一次完成再跑一轮，不会积压重复调用；短时间内的多次完成会合并成一次。关闭后回退为手动点按钮生成。',
+      autoDigestHint: '此按钮同时控制提纲与汇总。开启后，常用会话及子会话完成时自动整理，短时间内的多次完成会合并。关闭后回退为手动点按钮生成。',
       autoDigestOn: '已开启（自动生成）',
       autoDigestOff: '已关闭（手动生成）',
       autoDigestEnable: '开启自动生成',
@@ -1228,6 +1228,9 @@ window.__ModuleLoader__.load({
       ".stw-page .stw-composer textarea{border-radius:14px;border:1px solid var(--stw-border-soft);padding:12px 14px;line-height:1.6}",
       ".stw-page .stw-composer textarea:focus{outline:2px solid var(--stw-ink);outline-offset:1px}",
       "@media(max-width:600px){.stw-page .stw-msg-assistant{padding:9px 11px}.stw-page .stw-msg-row-user .stw-msg{max-width:94%}}",
+      ".stw-generation-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:10px}",
+      ".stw-generation-row{display:grid;gap:10px;min-width:0;padding:12px;background:var(--stw-wash);border-radius:12px}",
+      ".stw-generation-row .stw-select{width:100%;min-width:0;max-width:100%}.stw-generation-row label{cursor:pointer;font-size:12px}.stw-generation-row input{accent-color:var(--stw-ink)}",
       ".stw-meter{font-size:12px;line-height:1.65;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}",
       ".stw-meter summary{cursor:pointer;color:var(--stw-ink);width:fit-content}",
       ".stw-meter-line{display:grid;gap:6px;padding:12px;border-radius:12px;background:var(--stw-wash);margin-top:6px}",
@@ -2482,7 +2485,7 @@ window.__ModuleLoader__.load({
           // 0.3.10：滚动高亮的当前轮次 key（避免每次滚动都 setState）
           const activeTurnRef = React.useRef('');
           // 0.3.13：自动生成开关保存中（放 ref，不占 state 槽位，避免影响既有槽位索引）
-          const autoDigestBusyRef = React.useRef(false);
+          const generationSaving = React.useRef(false);
           // 0.4.0：飞书分享（新增状态一律追加在既有槽位之后，避免影响测试里的固定索引）
           const [feishuAppIdDraft, setFeishuAppIdDraft] = React.useState(null);
           const [feishuSecretDraft, setFeishuSecretDraft] = React.useState('');
@@ -3055,20 +3058,18 @@ window.__ModuleLoader__.load({
             }
           };
 
-          // 0.3.13：保存「自动生成提纲与汇总」开关（设置页）；关闭后回退为手动按钮。
-          const saveAutoDigest = async (enabled) => {
-            if (autoDigestBusyRef.current) return;
-            autoDigestBusyRef.current = true;
+          const saveGeneration = async (kind, patch) => {
+            if (generationSaving.current || access.readOnly || busy) return;
+            generationSaving.current = true;
             try {
-              const snapshotValue = await call('settings.autoDigest', { enabled: Boolean(enabled) });
-              if (!aliveRef.current) return;
-              if (snapshotValue && Array.isArray(snapshotValue.rows)) applySnapshot(snapshotValue);
-              else await refresh({ force: true, silent: true });
-              setNotice({ tone: 'success', text: t('autoDigestSaved') });
-            } catch (err) {
-              if (aliveRef.current) setNotice({ tone: 'error', text: t('autoDigestFail') + errorMessage(err) });
+              await run(async () => {
+                const value = kind === 'both'
+                  ? await call('settings.autoDigest', patch)
+                  : await call('settings.generation', { kind, ...patch });
+                applySnapshot(value);
+              }, t('autoDigestSaved'), t('autoDigestFail'));
             } finally {
-              autoDigestBusyRef.current = false;
+              generationSaving.current = false;
             }
           };
 
@@ -3882,11 +3883,13 @@ window.__ModuleLoader__.load({
                 onClick:()=>change(false)}, t(customAvatar ? 'restoreAvatar' : 'stopBotAvatar')) : null,
               following ? h('span',{className:'stw-hint'},t('followingAvatar')) : null);
           };
-          // 0.3.13：自动生成提纲与汇总（默认开启，settings.autoDigest.enabled === false 才关闭）
+          // 各任务可单独覆盖旧版联动开关。
           const savedAutoDigest = snapshot && snapshot.settings && typeof snapshot.settings === 'object'
             ? snapshot.settings.autoDigest
             : null;
-          const autoDigestEnabled = !(savedAutoDigest && savedAutoDigest.enabled === false);
+          const generation = snapshot?.settings?.generation || {};
+          const autoFor = kind => generation[kind]?.auto ?? (kind === 'timeline' || savedAutoDigest?.enabled !== false);
+          const autoDigestEnabled = autoFor('outline') && autoFor('summary');
           const countAllRows = (list) => {
             let total = 0;
             for (const row of Array.isArray(list) ? list : []) {
@@ -4032,7 +4035,7 @@ window.__ModuleLoader__.load({
                   disabled: summaryBusy || busy || access.readOnly,
                   onClick: () => { void generateSummary(); },
                 }, summaryBusy ? t('summaryGenerating') : (value ? t('summaryRegenerate') : t('summaryGenerate')))),
-              h('div', { className: 'stw-hint' }, autoDigestEnabled ? t('summaryAutoHint') : t('summaryHint')),
+              h('div', { className: 'stw-hint' }, autoFor('summary') ? t('summaryAutoHint') : t('summaryHint')),
               summaryError !== null ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' }, t('summaryFailed') + String(summaryError)) : null,
               summaryBusy && list.length === 0 ? h('div', { className: 'stw-hint', role: 'status' }, t('summaryGenerating')) : null,
               !summaryBusy && value === null && summaryError === null ? h('div', { className: 'stw-hint' }, t('summaryEmpty')) : null,
@@ -4866,15 +4869,48 @@ window.__ModuleLoader__.load({
           // 对话页只保留聊天、待答提示和发送框。
           const renderSessionSettings = () => {
             // 0.3.13：自动生成提纲与汇总的开关（全局设置；没选中会话时也能改）
+            const generationRow = (kind, label) => {
+              const selected = generation[kind]?.selection;
+              const hit = selected && modelOptions.find(o=>o.provider===selected.provider && o.model===selected.model);
+              const disabled = busy || access.readOnly || !snapshot;
+              return h('div',{className:'stw-generation-row',key:kind},
+                h('div',{className:'stw-row'},
+                  h('strong',null,label),
+                  h('span',{className:'stw-space'}),
+                  h('label',{className:'stw-row'},
+                    h('input',{type:'checkbox',checked:autoFor(kind),disabled,'aria-label':'自动生成'+label,
+                      onChange:e=>saveGeneration(kind,{auto:e.target.checked})}),
+                    '自动生成')),
+                h('select',{className:'stw-select','aria-label':label+'生成模型',disabled,
+                  value:hit?.value || (selected?'missing':''),
+                  onChange:e=>{
+                    const option = modelOptions.find(o=>o.value===e.target.value);
+                    void saveGeneration(kind,{selection:option?{provider:option.provider,model:option.model}:null});
+                  }},
+                  h('option',{value:''},kind==='outline'?'跟随目标会话模型':'跟随总管家模型'),
+                  selected && !hit ? h('option',{value:'missing',disabled:true},
+                    selected.provider+'/'+selected.model+(catalog?'（目录中不可用）':'')) : null,
+                  modelOptions.map(o=>h('option',{key:o.value,value:o.value},o.label))));
+            };
             const autoDigestBlock = h('div', { className: 'stw-settings-section' },
-              h('div', { className: 'stw-section-title' }, t('autoDigestTitle')),
+              h('div',{className:'stw-row'},
+                h('strong',{className:'stw-section-title'},'生成模型'),
+                h('span',{className:'stw-space'}),
+                h('button',{type:'button',className:'stw-btn',onClick:()=>void loadCatalog()},'刷新模型目录')),
+              h('div',{className:'stw-hint'},'修改后立即保存，对所有会话生效。手动与自动生成使用同一选择，不改变对话模型。关闭时间线自动生成后，仍保留任务记录和回复摘录。'),
+              catalogError ? h('div',{role:'alert'},t('modelCatalogFail')+catalogError) :
+                !catalog ? h('div',{className:'stw-hint'},t('loading')) :
+                !modelOptions.length ? h('div',{className:'stw-hint'},t('modelCatalogEmpty')) : null,
+              h('div',{className:'stw-generation-grid'},
+                generationRow('timeline','时间线'),generationRow('outline','提纲'),generationRow('summary','汇总')),
               h('div', { className: 'stw-row' },
-                h('span', { className: 'stw-chip' }, autoDigestEnabled ? t('autoDigestOn') : t('autoDigestOff')),
+                h('span', { className: 'stw-section-title' }, t('autoDigestTitle')),
+                h('span', { className: 'stw-chip' }, autoFor('outline') !== autoFor('summary') ? '部分开启' : autoDigestEnabled ? t('autoDigestOn') : t('autoDigestOff')),
                 h('button', {
                   type: 'button',
                   className: 'stw-btn' + (autoDigestEnabled ? ' stw-btn-danger' : ' stw-btn-primary'),
                   disabled: busy || Boolean(accessRef.current && accessRef.current.readOnly),
-                  onClick: () => { void saveAutoDigest(!autoDigestEnabled); },
+                  onClick: () => { void saveGeneration('both', {enabled:!autoDigestEnabled}); },
                 }, autoDigestEnabled ? t('autoDigestDisable') : t('autoDigestEnable'))),
               h('div', { className: 'stw-hint' }, t('autoDigestHint')));
             if (!selectedRow) {
@@ -5383,7 +5419,7 @@ window.__ModuleLoader__.load({
                   whenJob ? button('清除时间',()=>setWhenJob('')) : null,
                   button(whenJob ? '加入排班' : '立即执行',()=>sendPlan({action:'add',text:draftJob,at:whenJob ? Date.parse(whenJob) : null}),true,!draftJob.trim() || (whenJob && !(Date.parse(whenJob)>Date.now())))),
                 h('div',{className:'stw-hint'},access.readOnly ? t('readOnlyAction') : whenJob && !(Date.parse(whenJob)>Date.now()) ? '请选择未来时间' :
-                  '按设备当地时间预约 · 宿主离线时将在恢复后补发。每轮结束后由管家模型整理时间线。')),
+                  '按设备当地时间预约 · 宿主离线时将在恢复后补发。' + (autoFor('timeline') ? '每轮结束后自动整理时间线。' : '时间线仅保留回复摘录。'))),
               renderMemos(),
               h('div',{className:'stw-plan-mode'},[false,true].map(mode=>h('button',{key:String(mode),type:'button',className:'stw-btn','aria-pressed':historyMode===mode,onClick:()=>setHistoryMode(mode)},
                 mode ? '时间线 · '+ history.length : '排班表 · '+planned.length))),

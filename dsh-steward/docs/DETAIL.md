@@ -65,10 +65,15 @@
 - 防循环与限流：只通知常用范围内的会话；总管家自己的回合、总管家直接派出的子代理不通知；同一会话 8 秒冷却、同一轮去重；1.2 秒合并窗口内多个会话同时完成合成一条；两次通知至少隔 1.5 秒。`settings.autoNotify.enabled === false` 可关闭；失败只记警告。
 
 **提纲模型调用（0.3.5）**
-- `outline.draft` op 与 `steward_outline({ action:'generate' })` 都调用模型（0.3.9 起经 `resolveLlmService(ctx)` → `ctx.get('llm')`；直接读 `ctx.llm` 在宿主 Cordis ctx 上会抛 `cannot get property "llm" without inject`，因为插件 `inject` 只有 tools / connection）：优先会话当前模型投影，其次默认模型，再到模型目录 default；60 秒超时，收集 `text-delta`，处理 `error` / `aborted` / `max-tokens`。
+- `outline.draft` op 与 `steward_outline({ action:'generate' })` 都调用模型（0.3.9 起经 `resolveLlmService(ctx)` → `ctx.get('llm')`；直接读 `ctx.llm` 在宿主 Cordis ctx 上会抛 `cannot get property "llm" without inject`，因为插件 `inject` 只有 tools / connection）：优先使用指定的提纲模型，再读会话当前模型投影，其次默认模型，再到模型目录 default；60 秒超时，收集 `text-delta`，处理 `error` / `aborted` / `max-tokens`。
 - 面板失败返回 `steward/outline-failed` + 可读原因；工具在模型不可用时回退为素材 + 本地骨架，由总管家自己写后再 `save`。
 - **汇总模型调用（0.3.7，0.3.9 修）**：`summary` op 与 `steward_summary` 同样经 `resolveLlmService(ctx)`；模型只写「大致情况 / 待拍板 / 待验收」，状态与最近活跃由程序填。
 - **汇总持久化（0.3.13，0.4.1 补工具路径）**：`summary` op 与 `steward_summary` 工具生成后都写台账 `digest.summary`（`generatedBy: 'manual'`，工具路径审计带 `by: 'tool'`），快照 `summary` 字段随全量/增量（`sm` 指纹）下发；刷新/重开面板仍显示上次汇总。此前工具不落库，是「总管家汇总完面板还要再点一次」的根因。
+
+**独立生成模型（0.6.1）**
+
+- 在设置中为时间线、提纲和汇总分别选择 DSH 目录中的模型。通过 `settings.generation` 更新单个任务的 `auto` 或 `selection`。后者为 `{provider, model}`，传入 `null` 恢复跟随。模型选择不调用宿主切换会话模型的接口。
+- 单独的自动开关优先于旧联动开关。操作联动开关会重设提纲与汇总的自动开关，保留选定模型。时间线独立，关闭后仅记录回复摘录。模型变更从下一次生成生效，自动汇总不会跨模型复用缓存。
 
 **自动生成提纲与汇总（0.3.13，`lib/autodigest.js`）**
 - 监听宿主 `session/event` 的 `turn/end` 与 `subagent/end`，范围为常用名单及其 agent 子会话；总管家自己的回合、总管家直接派出的子代理不触发（与自动通知防循环口径一致）。每次完成一轮，自动用同一模型链重生成「总管家提纲」（`generatedBy: 'auto'`）与「常用会话汇总」，结果落库（`digest.summary`）。

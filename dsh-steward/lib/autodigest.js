@@ -11,6 +11,7 @@
 // 常用名单及其 agent 子会话，总管家自己的回合与总管家直接派出的子代理不触发。
 
 import { buildRows, NO_ABORT_SIGNAL } from './observe.js'
+import { generationConfig } from './generation.js'
 import { generateOutline } from './outline.js'
 import { generateSessionSummaries } from './summary.js'
 
@@ -43,10 +44,8 @@ export function createAutoDigest({ getCtx, ledger, logger, debounceMs = AUTO_DIG
   // 供测试与诊断：跑了多少轮、合并丢弃了多少次
   const stats = { runs: 0, coalesced: 0 }
 
-  const enabled = () => {
-    const settings = ledger.snapshot().settings
-    return !(settings && settings.autoDigest && settings.autoDigest.enabled === false)
-  }
+  const config = kind => generationConfig(ledger.snapshot().settings, kind)
+  const enabled = () => config('outline').auto || config('summary').auto
 
   /** 会话是否在「常用名单或其 agent 子会话」范围内。 */
   async function inWatchedScope(ctx, sessionId, parentId) {
@@ -97,7 +96,8 @@ export function createAutoDigest({ getCtx, ledger, logger, debounceMs = AUTO_DIG
     const stale = () => disposed || !enabled() || ledger.snapshot().settings.stewardId !== stewardId
 
     // 1) 总管家提纲：模型按常用会话摘录重新总结，直接落库（generatedBy: 'auto'）
-    if (stewardId) {
+    const outline = config('outline')
+    if (stewardId && outline.auto) {
       try {
         const result = await generateOutline(ctx, stewardId, { ledger })
         if (stale()) {
@@ -107,7 +107,9 @@ export function createAutoDigest({ getCtx, ledger, logger, debounceMs = AUTO_DIG
         }
         const current = ledger.snapshot()
         const currentRev = current.outline?.[stewardId]?.revision ?? 0
-        if (currentRev !== outlineRevBefore) {
+        if (JSON.stringify(config('outline')) !== JSON.stringify(outline)) {
+          outcome.errors.push('提纲配置已变化，跳过写入')
+        } else if (currentRev !== outlineRevBefore) {
           // 用户在这期间手改并保存了提纲：保留用户的最新版本，只跳过这一次提纲写入，汇总照常继续。
           outcome.errors.push('提纲：生成期间提纲已被手动保存，自动结果未覆盖')
           logger?.warn?.('steward: auto-digest outline skipped (saved manually meanwhile)')
@@ -132,7 +134,8 @@ export function createAutoDigest({ getCtx, ledger, logger, debounceMs = AUTO_DIG
 
     // 2) 常用会话汇总：与手动 summary op 同一条模型链，结果落库
     try {
-      if (stale()) return outcome
+      const summary = config('summary')
+      if (stale() || !summary.auto) return outcome
       const entries = Object.values(ledger.snapshot().watch ?? {}).filter(e => e.sessionId !== stewardId)
       if (entries.length > 0) {
         const rows = await buildRows(ctx, entries)
@@ -149,7 +152,7 @@ export function createAutoDigest({ getCtx, ledger, logger, debounceMs = AUTO_DIG
         const result = await generateSessionSummaries(ctx, targets, {
           ledger, previous: state.digest?.summary, anchorSessionId: stewardId || targets[0].sessionId,
         })
-        if (stale()) {
+        if (stale() || JSON.stringify(config('summary')) !== JSON.stringify(summary)) {
           outcome.errors.push('汇总：生成期间自动生成已关闭或插件已卸载，结果未写入')
           logger?.warn?.('steward: auto-digest summary skipped (disabled or disposed)')
           return outcome
