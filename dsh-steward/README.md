@@ -75,7 +75,7 @@
       name: '@local/dsh-steward'
 ```
 
-**从仓库安装**：仓库根目录已有 DSH bundle 清单，在 DSH 插件页「添加插件」输入 `git+https://github.com/KurilX/steward-agent-remote.git`（或 `github:KurilX/steward-agent-remote`）即可，不需要再写 `#path:/dsh-steward`。旧的子目录写法 `github:KurilX/steward-agent-remote#path:/dsh-steward` 仍可用。推荐带 `git+https://` 的地址，避免 pnpm 在本机 HTTPS 探测失败时回退到未配置的 SSH。
+**从仓库安装**：仓库根目录已有 DSH bundle 清单，在 DSH 插件页「添加插件」输入 `github:KurilX/steward-agent-remote` 即可，不需要再写 `#path:/dsh-steward`。也可以使用 `git+https://github.com/KurilX/steward-agent-remote.git` 或 `https://github.com/KurilX/steward-agent-remote`。旧的子目录写法 `github:KurilX/steward-agent-remote#path:/dsh-steward` 仍可用。
 
 当前版本 **0.5.1**，适配 **DSH 0.3.0-rc.2**（`package.json` 的 `engines.dsh` 为 `^0.3.0-rc.2`；另外导出 `./client`、`./locale/*.json`、`./icon`）。
 

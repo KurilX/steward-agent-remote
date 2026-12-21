@@ -8,13 +8,13 @@ DeepSeek Harness（DSH）插件 **总管家（`@local/dsh-steward`）** 的源�
 
 ## 安装
 
-仓库根目录已提供 DSH bundle 清单，在 DSH「插件」页的**添加插件**里输入仓库地址即可安装（不需要子目录参数）。推荐使用带 `git+https://` 的地址（直接走 HTTPS，避免 pnpm 回退到本机未配置的 SSH）：
+仓库根目录已提供 DSH bundle 清单，在 DSH「插件」页的**添加插件**里输入仓库地址即可安装（不需要子目录参数）：
 
 ```
-git+https://github.com/KurilX/steward-agent-remote.git
+github:KurilX/steward-agent-remote
 ```
 
-也可以使用简写 `github:KurilX/steward-agent-remote` 或 `https://github.com/KurilX/steward-agent-remote`；如果本机访问 GitHub HTTPS 失败，pnpm 可能回退到 SSH 从而报 Host key verification failed。
+也可以使用 `git+https://github.com/KurilX/steward-agent-remote.git` 或 `https://github.com/KurilX/steward-agent-remote`。
 
 如需固定版本，在末尾追加 `#<完整提交哈希>`。旧的子目录写法 `github:KurilX/steward-agent-remote#path:/dsh-steward` 仍可用。安装后需在插件页启用 `@local/dsh-steward`（或按 DSH 提示立即启用）。
 
