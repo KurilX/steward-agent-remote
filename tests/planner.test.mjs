@@ -95,3 +95,20 @@ test('普通对话也记录，模型不可用时保留回复，重启不重复�
   assert.equal(data.jobs[1].status,'unknown')
   assert.equal(calls.length,1)
 })
+
+test('注入与子任务返回不建时间线，保留混合消息正文，过滤旧截断记录', async () => {
+  const {data, emit, models} = fixture()
+  const injection = '<system-reminder>私有上下文</system-reminder>'
+  emit('user/message', {content:injection})
+  emit('turn/end', {})
+  assert.equal(data.jobs.length,0)
+  emit('user/message', {content:injection+'用户任务'})
+  emit('user/message', {content:injection})
+  emit('assistant/message', {content:injection+'已处理'})
+  emit('turn/end', {})
+  await settle()
+  assert.equal(models.length,1)
+  assert.doesNotMatch(JSON.stringify(models),/私有上下文/)
+  data.jobs.push({sessionId:'chief', text:'<system-reminder>私有上下文'})
+  assert.deepEqual(agenda(data).map(j=>j.text),['用户任务'])
+})

@@ -93,7 +93,7 @@ test('0.3.13 自动生成：默认开启，子会话完成一轮 → 提纲与�
   assert.equal(state.outline[STEWARD].generatedBy, 'auto')
   assert.ok(state.outline[STEWARD].outline.includes('自动提纲第 1 版'))
   assert.equal(state.digest.summary.generatedBy, 'auto')
-  assert.equal(state.digest.summary.rows.length, Object.keys(state.watch).length, '汇总覆盖所有常用顶层会话')
+  assert.equal(state.digest.summary.rows.length, Object.keys(state.watch).length - 1, '汇总排除总管家')
   assert.equal(state.audit.some((entry) => entry.action === 'auto-digest'), true, '写审计')
   digest.dispose()
 })
@@ -283,7 +283,7 @@ test('0.3.13 设置 op：settings.autoDigest 切换开关并写审计，快照�
   const ledger = createLedgerStub({
     settings: { stewardId: STEWARD },
     watch: { [STEWARD]: { sessionId: STEWARD, order: 0, pinned: true } },
-    digest: { summary: { rows: [{ sessionId: STEWARD, situation: '已存汇总' }], generatedAt: '2026-12-17T10:00:00.000Z', generatedBy: 'auto' } },
+    digest: { summary: { rows: [{ sessionId: STEWARD, situation: '管家内容' }, { sessionId: CHILD, situation: '已存汇总' }], generatedAt: '2026-12-17T10:00:00.000Z', generatedBy: 'auto' } },
   })
   const ops = createOps({
     getCtx: () => makeCtx(),

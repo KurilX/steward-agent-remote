@@ -3,7 +3,8 @@
 // 用户确认后再 save 落库。工具 steward_outline 的 generate 也走同一条真实模型调用。
 // 调用链：ctx.llm.stream({ provider, model, messages, system, maxTokens })，逐块收 text-delta。
 
-import { clip, readModelCatalog, NO_ABORT_SIGNAL } from './observe.js'
+import { meteredStream } from './usage.js'
+import { buildDetail, detectAttention, readTitle, clip, readModelCatalog, NO_ABORT_SIGNAL } from './observe.js'
 
 const OUTLINE_TIMEOUT_MS = 60_000
 const OUTLINE_SYSTEM_PROMPT = [
@@ -24,10 +25,10 @@ const OUTLINE_SYSTEM_PROMPT = [
 export function buildOutlineMaterial(detail, attention = []) {
   const lines = []
   lines.push('【素材】以下是这个会话最近几轮的原文摘录，请据此写提纲。')
-  lines.push(detail.text === '' ? '（最近几轮没有可读的对话内容）' : detail.text)
+  lines.push(detail.text === '' ? '（最近几轮没有可读的对话内容）' : detail.text.slice(-6000))
   if (attention.length > 0) {
     lines.push('\n【待处理迹象】')
-    for (const hit of attention) {
+    for (const hit of attention.slice(0, 4)) {
       lines.push(`- ${hit.kind}: ${clip(hit.text, 160)}`)
     }
   }
@@ -174,7 +175,7 @@ export async function summarizeOutlineWithModel(ctx, sessionId, input = {}) {
       maxTokens: 1200,
       signal: controller.signal,
     }
-    for await (const chunk of llm.stream(options)) {
+    for await (const chunk of meteredStream(llm, options, input.ledger, sessionId, '提纲')) {
       if (!chunk || typeof chunk !== 'object') continue
       if (chunk.type === 'text-delta' && typeof chunk.text === 'string') parts.push(chunk.text)
       else if (chunk.type === 'finish') finish = chunk.reason ?? null
@@ -204,11 +205,28 @@ export async function summarizeOutlineWithModel(ctx, sessionId, input = {}) {
  * 面板/工具共用入口：读取会话并生成真实模型提纲。
  * @returns {{ outline: string, provider: string, model: string, turnsCovered: number }}
  */
+export async function outlineInput(ctx, sessionId, state) {
+  if (sessionId !== state.settings.stewardId) {
+    return { detail: await buildDetail(ctx, sessionId, { turns: 8 }), attention: await detectAttention(ctx, sessionId) }
+  }
+  const entries = Object.values(state.watch || {}).filter(e => e.sessionId !== sessionId)
+  if (!entries.length) throw new Error('请先添加需要整理提纲的常用会话')
+  const budget = Math.floor(6000 / entries.length)
+  const parts = []
+  for (const entry of entries) {
+    const name = entry.alias || await readTitle(ctx, entry.sessionId, entry.sessionId)
+    const detail = await buildDetail(ctx, entry.sessionId, { turns: 4 })
+    const prefix = '【' + name.slice(0, Math.min(60, Math.floor(budget / 3))) + '】'
+    parts.push(prefix + detail.text.slice(-Math.max(1, budget - prefix.length - 1)))
+  }
+  return { detail: { text: parts.join('\n'), turns: [] }, attention: [] }
+}
+
 export async function generateOutline(ctx, sessionId, input = {}) {
-  const { buildDetail, detectAttention } = await import('./observe.js')
+  if (input.ledger && !input.detail) Object.assign(input, await outlineInput(ctx, sessionId, input.ledger.snapshot()))
   const detail = input.detail ?? await buildDetail(ctx, sessionId, { turns: 8, includeTools: false })
   const attention = input.attention ?? await detectAttention(ctx, sessionId)
-  const result = await summarizeOutlineWithModel(ctx, sessionId, { detail, attention, signal: input.signal })
+  const result = await summarizeOutlineWithModel(ctx, sessionId, { detail, attention, signal: input.signal, ledger: input.ledger })
   const turns = Array.isArray(detail.turns) ? detail.turns : []
   return {
     outline: result.outline,

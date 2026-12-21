@@ -147,7 +147,7 @@ test('0.3.9 汇总：route summary op 在宿主式 ctx 下成功，行带 status
   const ops = createOps({ getCtx: () => ctx, ledger, confirms: createConfirmsStub(), getStewardId: () => STEWARD })
   const res = await ops.handle('summary', {})
   assert.equal(res.ok, true, JSON.stringify(res))
-  assert.equal(res.value.rows.length, 2)
+  assert.equal(res.value.rows.length, 1)
   assert.equal(typeof res.value.rows[0].status, 'string')
   assert.ok(Object.prototype.hasOwnProperty.call(res.value.rows[0], 'updatedAt'))
   const res2 = await ops.handle('summary', {})

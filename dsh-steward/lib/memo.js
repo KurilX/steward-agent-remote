@@ -30,7 +30,7 @@ function insert(state, kind, text, source, row) {
 export function captureReviews(state) {
   if (!state.settings.stewardId) return
   for (const row of state.digest?.summary?.rows || []) {
-    if (!row?.sessionId || (!Object.hasOwn(state.watch || {},row.sessionId) && row.sessionId !== state.settings.stewardId)) continue
+    if (!row?.sessionId || row.sessionId === state.settings.stewardId || !Object.hasOwn(state.watch || {},row.sessionId)) continue
     const text = clean(row.acceptance)
     if (!text || /^(无|暂无|无待验收事项|暂无待验收事项|无需验收|无待验收|无须验收|[-—]+|n\/a)[。.!！]?$/i.test(text)) continue
     insert(state,'review',text.slice(0,1600),'汇总',row)

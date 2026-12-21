@@ -8,7 +8,7 @@
 import { editMemo } from './memo.js'
 import { collectBoard } from './board.js'
 import { attachDescendants, clip, buildRows, buildDetail, detectAttention, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
-import { buildOutlineMaterial, draftOutline, outlineKey, generateOutline } from './outline.js'
+import { buildOutlineMaterial, draftOutline, outlineKey, generateOutline, outlineInput } from './outline.js'
 import { generateSessionSummaries } from './summary.js'
 import { answerQuestion, decideCard } from './act.js'
 import { createStewardShare, errorText, probeLiveshare } from './share.js'
@@ -207,7 +207,7 @@ export function createTools(deps) {
     timeoutMs: RENDER_TIMEOUT,
     isConcurrencySafe: () => false,
     async execute(args) {
-      const entries = await watchedEntries()
+      const entries = (await watchedEntries()).filter(e => e.sessionId !== getStewardId())
       if (entries.length === 0) throw new Error('常用名单还是空的，没有可汇总的会话')
       const rows = await buildRows(getCtx(), entries)
       const targets = rows.map((row) => ({
@@ -227,7 +227,7 @@ export function createTools(deps) {
         const denied = `steward_summary：会话 ${anchor} 不在常用会话范围内，不能读取也不能用它生成汇总。`
         return { count: 0, markdown: denied, rows: [], provider: '', model: '', generatedAt: '', generatedBy: '' }
       }
-      const result = await generateSessionSummaries(getCtx(), targets, { anchorSessionId: anchor })
+      const result = await generateSessionSummaries(getCtx(), targets, { ledger, anchorSessionId: anchor })
       // 0.4.1：工具生成的结果与面板手动生成走同一个落库位置，刷新 / 重开面板后仍能看到；
       // 之前这里只返回结果不写台账，总管家“汇总”完面板摘要页还是空的，用户只能再点一次按钮。
       const stored = { ...result, generatedBy: 'manual' }
@@ -527,14 +527,14 @@ export function createTools(deps) {
       }
 
       // generate（0.3.5：直接走真实模型总结；模型不可用时回退为素材 + 骨架，让总管家自己写）
-      const detail = await buildDetail(getCtx(), sessionId, { turns: 8, includeTools: false })
-      const attention = await detectAttention(getCtx(), sessionId)
-      const material = buildOutlineMaterial(detail, attention)
+      const { detail, attention } = await outlineInput(getCtx(), sessionId, state)
+      let material = buildOutlineMaterial(detail, attention)
       let outline = ''
       let modelNote = ''
       try {
-        const result = await generateOutline(getCtx(), sessionId, { detail, attention })
+        const result = await generateOutline(getCtx(), sessionId, { detail, attention, ledger })
         outline = result.outline
+        material = ''
         modelNote = `已由模型 ${result.provider}/${result.model} 生成提纲：\n\n${outline}\n\n可以再用 steward_outline({action:"save", outline:"…"}) 修订后存回去。`
       } catch (err) {
         outline = draftOutline(detail, attention)

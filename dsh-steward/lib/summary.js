@@ -3,12 +3,13 @@
 // 「大致情况 / 待拍板 / 待验收」三列内容，不用脚本模板拼文字。
 // 只有表格排版（把结构化行拼成 Markdown 表格）是确定性的。
 
+import { meteredStream } from './usage.js'
 import { buildDetail, detectAttention, NO_ABORT_SIGNAL } from './observe.js'
 import { resolveOutlineModel, resolveLlmService } from './outline.js'
 
 const SUMMARY_TIMEOUT_MS = 90_000
 const SUMMARY_DETAIL_TURNS = 6
-const MATERIAL_PER_SESSION = 2800
+const MATERIAL_PER_SESSION = 1600
 
 export const SUMMARY_COLUMNS = ['会话', '状态', '活跃时间', '大致情况', '待拍板', '待验收']
 
@@ -61,10 +62,10 @@ export function buildSummaryMaterial(items) {
     lines.push('')
     lines.push(`## 会话 ${index + 1}`)
     lines.push(`sessionId: ${item.sessionId}`)
-    lines.push(`名称: ${item.display || item.sessionId}`)
+    lines.push(`名称: ${(item.display || item.sessionId).slice(0, 100)}`)
     if (item.status) lines.push(`状态: ${item.status}`)
     if (item.updatedAt !== undefined && item.updatedAt !== null) lines.push(`最近活跃: ${formatActiveAt(item.updatedAt)}`)
-    if (item.modelLabel) lines.push(`模型: ${item.modelLabel}`)
+    if (item.modelLabel) lines.push(`模型: ${item.modelLabel.slice(0, 100)}`)
     if (Number(item.pendingQuestions) > 0) lines.push(`待答提问数: ${item.pendingQuestions}`)
     if (Number(item.pendingCards) > 0) lines.push(`待处理行动卡数: ${item.pendingCards}`)
     if (Number(item.queueCount) > 0) lines.push(`排队消息数: ${item.queueCount}`)
@@ -74,7 +75,7 @@ export function buildSummaryMaterial(items) {
     const attention = Array.isArray(item.attention) ? item.attention : []
     if (attention.length > 0) {
       lines.push('【待处理迹象】')
-      for (const hit of attention.slice(0, 8)) {
+      for (const hit of attention.slice(0, 3)) {
         lines.push(`- ${hit.kind}: ${clipText(hit.text, 160)}`)
       }
     }
@@ -135,7 +136,7 @@ export function summaryTableMarkdown(rows) {
  * @param {string} anchorSessionId 用来解析模型的会话 id（通常是总管家）
  * @param {object[]} items [{ sessionId, display, status, modelLabel, pendingQuestions, pendingCards, queueCount, materialText, attention }]
  */
-export async function summarizeSessionsWithModel(ctx, anchorSessionId, items) {
+export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, ledger) {
   const list = Array.isArray(items) ? items.filter((item) => item && typeof item.sessionId === 'string' && item.sessionId !== '') : []
   if (list.length === 0) throw new Error('没有可汇总的常用会话')
   const llm = resolveLlmService(ctx)
@@ -160,7 +161,7 @@ export async function summarizeSessionsWithModel(ctx, anchorSessionId, items) {
       maxTokens: Math.min(8000, 300 + list.length * 420),
       signal: controller.signal,
     }
-    for await (const chunk of llm.stream(options)) {
+    for await (const chunk of meteredStream(llm, options, ledger, anchorSessionId, '汇总')) {
       if (!chunk || typeof chunk !== 'object') continue
       if (chunk.type === 'text-delta' && typeof chunk.text === 'string') parts.push(chunk.text)
       else if (chunk.type === 'finish') finish = chunk.reason ?? null
@@ -223,7 +224,15 @@ export async function generateSessionSummaries(ctx, targets, options = {}) {
     })
   }
   const anchorSessionId = options.anchorSessionId || list[0].sessionId
-  const result = await summarizeSessionsWithModel(ctx, anchorSessionId, materialItems)
+  // 分批限制输入，任何一批失败都不覆盖上一次完整结果。
+  const result = { rows: [] }
+  for (let i = 0; i < materialItems.length; i += 6) {
+    const batch = await summarizeSessionsWithModel(ctx, anchorSessionId, materialItems.slice(i, i + 6), options.ledger)
+    result.rows.push(...batch.rows)
+    result.provider = batch.provider
+    result.model = batch.model
+  }
+  result.markdown = summaryTableMarkdown(result.rows)
   return {
     ...result,
     generatedAt: new Date().toISOString(),

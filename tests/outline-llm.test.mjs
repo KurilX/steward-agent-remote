@@ -119,7 +119,7 @@ test('0.3.5 提纲：generateOutline 读取会话与待处理迹象后生成，�
 })
 
 test('0.3.5 提纲：route outline.draft 走真实模型，失败返回可读错误', async () => {
-  const ledger = createLedgerStub({ settings: { stewardId: SESSION } })
+  const ledger = createLedgerStub({ settings: { stewardId: SESSION }, watch: { login: { sessionId: 'login' } } })
   const events = [
     { type: 'turn/start', data: { turn: 1 }, time: 1, seq: 1 },
     { type: 'user/message', data: { content: [{ type: 'text', text: '把登录页改完' }] }, time: 2, seq: 2 },

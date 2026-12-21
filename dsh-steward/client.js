@@ -1216,6 +1216,10 @@ window.__ModuleLoader__.load({
       ".stw-page .stw-side-item-active{box-shadow:inset 3px 0 var(--stw-ink);background:var(--stw-wash)}",
       ".stw-page .stw-msg-user{background:linear-gradient(135deg,var(--stw-active),var(--stw-wash));border-radius:18px 18px 5px 18px;padding:10px 15px}",
       ".stw-page .stw-msg-assistant{line-height:1.75}",
+      ".stw-meter{font-size:12px;line-height:1.65;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}",
+      ".stw-meter summary{cursor:pointer;color:var(--stw-ink);width:fit-content}",
+      ".stw-meter-line{display:grid;gap:6px;padding:12px;border-radius:12px;background:var(--stw-wash);margin-top:6px}",
+      ".stw-meter-line .stw-input{width:82px;padding:4px 6px}",
       ".stw-page .stw-plan:not([hidden]){overflow:auto;overscroll-behavior:contain;display:block;padding:16px 16px calc(24px + env(safe-area-inset-bottom))}",
       ".stw-plan-inner{max-width:940px;margin:auto;display:grid;grid-template-columns:minmax(0,1fr);gap:18px}",
       ".stw-plan-compose{display:grid;gap:12px;padding:16px;background:linear-gradient(125deg,var(--stw-wash),transparent);border:1px solid var(--stw-border-soft);border-radius:18px;box-shadow:var(--stw-elevation)}",
@@ -4993,6 +4997,7 @@ window.__ModuleLoader__.load({
               h('div', { className: 'stw-row' },
                 h('span', { className: 'stw-section-title', style: { flex: '1 1 160px' } }, t('detail')),
                 detailLoading ? h('span', { className: 'stw-chip', role: 'status' }, t('refreshing')) : null),
+              detailIsForSelected ? renderUsage(detail.usage) : null,
               detailIsForSelected && detail.truncated ? h('div', { className: 'stw-notice stw-notice-warn' }, t('truncated')) : null,
               // 0.3.3：简洁 / 详细两档，默认简洁
               h('div', { className: 'stw-mode-toggle', role: 'group', 'aria-label': t('detailMode') },
@@ -5223,6 +5228,40 @@ window.__ModuleLoader__.load({
             void refresh();
           };
           const [memoDraft, setMemoDraft] = React.useState({todo:'',review:''});
+          const [rates, setRates] = React.useState(() => {
+            try { return JSON.parse(globalThis.localStorage.getItem('stw.rates') || '{}') || {}; }
+            catch { return {}; }
+          });
+          const renderUsage = (usage) => {
+            if (!usage?.length) return h('span',{className:'stw-hint'},'暂无用量记录');
+            const data = usage.map(row => {
+              const pro = /deepseek-(v4-)?pro$/i.test(row.model);
+              const prices = rates?.[row.model] || (pro ? [9,27,0.3] : [2,8,0.04]);
+              const cache = Math.min(row.input, row.cache || 0);
+              const cost = ((row.input-cache)*prices[0]+row.output*prices[1]+cache*prices[2])/1000000;
+              return {...row,prices,cost};
+            });
+            const total = data.reduce((n,x)=>n+x.input+x.output,0);
+            const missing = data.reduce((n,x)=>n+x.missing,0);
+            const price = data.reduce((n,x)=>n+x.cost,0);
+            return h('details',{className:'stw-meter'},
+              h('summary',null,'用量 · ' + total.toLocaleString() + ' tokens · 约 ¥' + price.toFixed(4) +
+                (missing ? ' · ' + missing + ' 次未上报' : '')),
+              h('p',{className:'stw-hint'},'当前会话全部可读记录。未上报的调用不计费。单价为元 / 百万 tokens，按模型保存在本机。默认参考 DeepSeek Flash 或 Pro 高峰价，其他模型按 Flash 示例价估算。'),
+              data.map(({model,source,input,output,cache,cost,prices,calls}) =>
+                h('div',{key:model+source,className:'stw-meter-line'},
+                  h('strong',null,source + ' · ' + model + ' · ' + calls + ' 次'),
+                  h('div',null,'输入 ' + input.toLocaleString() + ' · 含缓存 ' + cache.toLocaleString() + ' · 输出 ' + output.toLocaleString() + ' · 约 ¥' + cost.toFixed(4)),
+                  h('div',{className:'stw-row'},['输入','输出','缓存命中'].map((label,i) =>
+                    h('label',{key:label},label+' ',h('input',{className:'stw-input',type:'number',min:0,step:'any',value:prices[i],
+                      onChange:e=>{
+                        const next = prices.slice();
+                        next[i] = e.target.value === '' ? '' : Math.max(0, Number(e.target.value));
+                        const updated = {...rates,[model]:next};
+                        setRates(updated);
+                        try { globalThis.localStorage.setItem('stw.rates',JSON.stringify(updated)); } catch {}
+                      }})))))));
+          };
           const updateMemo = async input => {
             if (access.readOnly) return;
             const result = await run(()=>call('memo',input), input.action === 'add' ? '已记录' :

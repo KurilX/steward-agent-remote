@@ -11,6 +11,7 @@
 // App Secret 只进宿主的 credentials 记录（scope=steward，id=feishu）；credentials 不可用时
 // 才降级到 0600 权限的本地文件。任何状态 / 快照 / 卡片 / 日志都不会带出 Secret。
 
+import { cleanVisibleText } from './observe.js'
 import { createRequire } from 'node:module'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -1786,7 +1787,7 @@ export function createFeishuGateway(deps) {
    * 卡片被拒时 sendCards 自带纯文本回退；长回复折叠展示。
    */
   async function sendReply(chatId, rawText) {
-    const raw = String(rawText ?? '')
+    const raw = cleanVisibleText(rawText)
     const rich = looksLikeMarkdown(raw)
     const body = formatReplyText(raw)
     if (body === '') return
@@ -2424,7 +2425,7 @@ export function createFeishuGateway(deps) {
       const name = label && label !== sessionId ? label : '子会话 ' + (i + 1)
       if (i < 4) buttons.push({ label: '看 ' + name, value: { a: 'view', s: sessionId } })
       const status = ['completed', 'success', 'stop'].includes(reason) ? '已完成' : '结束 · ' + reason
-      return '**' + name + '** · ' + status + '\n' + clipText(formatReplyText(reply), 220).text
+      return '**' + name + '** · ' + status + '\n' + clipText(formatReplyText(cleanVisibleText(reply)), 220).text
     })
     await sendCards(client, cfg.boundChatId, buildCards({
       title: items.length + ' 个会话结束本轮', template: 'green', parts, buttons,

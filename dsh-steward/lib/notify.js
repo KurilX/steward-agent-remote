@@ -88,8 +88,8 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
     const stewardId = ledger.snapshot().settings.stewardId ?? null
     if (id === stewardId) return
     // 防循环：总管家自己派的子代理完成后不再回头通知总管家
-    if (parent === stewardId) return
-    const reply = textOfContent(info.lastAssistantMessage)
+    if (parent === stewardId && !pushCompletions) return
+    const reply = textOfContent(info.lastAssistantMessage) || pending.get(id)?.reply || ''
     pending.set(id, {
       sessionId: id,
       turn: pending.get(id)?.turn ?? null,
@@ -139,6 +139,7 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
       const controller = getService(ctx, 'sessionController')
 
       const allowed = await watchedTargets(ctx)
+      if (stewardId) allowed.add(stewardId)
       const now = Date.now()
       const items = []
       for (const [sessionId, info] of [...pending.entries()]) {
@@ -159,7 +160,7 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
           label = typeof title === 'string' && title.trim() !== '' ? title.trim() : sessionId
         }
         lastNotified.set(sessionId, { turn: info.turn, at: now })
-        items.push({ sessionId, label, reason: info.reason, reply })
+        items.push({ sessionId, label, reason: info.reason, reply, phoneOnly: info.parent === stewardId })
       }
       if (items.length === 0) return
       if (pushCompletions && !disposed) {
@@ -167,7 +168,7 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
           logger?.warn?.('steward: 飞书完成通知失败 ' + err.message))
       }
       if (!stewardId || !controller?.prompt) return
-      const text = formatCompletionNotice(items)
+      const text = formatCompletionNotice(items.filter(item => !item.phoneOnly))
       if (text === '') return
       // 两次通知之间留出间隔，避免连续轰炸总管家
       const wait = Math.max(0, lastPromptAt + NOTIFY_GAP_MS - Date.now())
@@ -217,7 +218,7 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
     const turn = typeof event.data?.turn === 'number' ? event.data.turn : null
     if (turn !== null && lastTurn.get(sessionId) === turn) return
     if (turn !== null) lastTurn.set(sessionId, turn)
-    const reply = lastAssistant.get(sessionId) ?? ''
+    const reply = lastAssistant.get(sessionId) || pending.get(sessionId)?.reply || ''
     lastAssistant.delete(sessionId)
     pending.set(sessionId, {
       sessionId,

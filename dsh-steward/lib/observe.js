@@ -11,6 +11,12 @@ const COLLAPSE_LINES = 8
 const INJECTION_TAGS = 'system-reminder|available_skills|system|environment_context|user_instructions|skill_content|skills_system_reminder'
 const INJECTION_RE = new RegExp(`<(${INJECTION_TAGS})[^>]*>[\\s\\S]*?<\\/\\1>`, 'g')
 
+// 旧时间线中可能只保存了注入的前半截，缺失闭标签时丢弃余下部分。
+export function cleanVisibleText(text) {
+  return String(text ?? '').replace(INJECTION_RE, '')
+    .replace(/<system-reminder\b[^]*$/i, '').trim()
+}
+
 function textOf(content) {
   if (!content) return ''
   if (typeof content === 'string') return content
@@ -515,7 +521,7 @@ export async function buildDetail(ctx, sessionId, { turns = 6, includeTools = fa
       out.push({ kind: 'injection-full', text: match[0] })
       last = match.index + match[0].length
     }
-    const rest = source.slice(last)
+    const rest = source.slice(last).replace(/<system-reminder\b[^]*$/i, '')
     if (rest.trim() !== '') out.push({ kind: 'injection', text: rest })
     return out
   }
@@ -554,7 +560,7 @@ export async function buildDetail(ctx, sessionId, { turns = 6, includeTools = fa
       const type = event?.type
       if (type === 'user/message') {
         // 兼容旧客户端：user/message 里若还有未识别到的注入片段，仍在这里拆开；注入不进 text。
-        const parts = userContentParts(event.data?.content ?? event.data)
+        const parts = userContentParts(event.data?.message?.content ?? event.data?.content ?? event.data)
         // 0.3.6：自动通知是插件自己用 sessionController.prompt 发给总管家的消息，
         // 不是用户说的话。识别出来后单独成块，客户端渲染成居中的折叠提示条，不当成用户气泡。
         const sourceRpcId = typeof event.data?.source?.rpcId === 'string' ? event.data.source.rpcId : ''
@@ -578,7 +584,7 @@ export async function buildDetail(ctx, sessionId, { turns = 6, includeTools = fa
         flushUser()
       } else if (type === 'assistant/message') {
         const message = event.data?.message
-        const raw = textOf(message?.content)
+        const raw = cleanVisibleText(textOf(message?.content))
         if (raw.trim() !== '') turnBlocks.push(block('assistant', raw))
         if (event.data?.interrupted) turnBlocks.push(block('note', '（这一轮被打断了）'))
       } else if (type === 'tool/call' && includeTools) {

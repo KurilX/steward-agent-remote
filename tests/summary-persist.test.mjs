@@ -76,11 +76,11 @@ test('0.4.1 汇总：steward_summary 工具生成后落库，刷新面板仍能�
   const ctx = makeCtx()
   const tool = makeTools(ledger, ctx)
   const result = await tool.execute({})
-  assert.equal(result.count, 2)
+  assert.equal(result.count, 1)
   const stored = ledger.state.digest.summary
   assert.ok(stored, '工具生成后应写入 digest.summary')
   assert.equal(stored.generatedBy, 'manual')
-  assert.equal(stored.rows.length, 2)
+  assert.equal(stored.rows.length, 1)
   assert.ok(stored.generatedAt, '应带生成时间')
   assert.equal(ledger.state.audit.at(-1).action, 'summary', '应写一条 summary 审计')
   assert.equal(ledger.state.audit.at(-1).after.by, 'tool')
@@ -89,7 +89,7 @@ test('0.4.1 汇总：steward_summary 工具生成后落库，刷新面板仍能�
   const full = await ops.handle('snapshot', {})
   assert.equal(full.ok, true)
   assert.equal(full.value.summary.generatedAt, stored.generatedAt, '全量快照应带上次汇总')
-  assert.equal(full.value.summary.rows.length, 2)
+  assert.equal(full.value.summary.rows.length, 1)
 })
 
 test('0.4.1 汇总：route summary op 落库并写审计，增量快照带上 summary', async () => {

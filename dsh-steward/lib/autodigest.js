@@ -96,10 +96,10 @@ export function createAutoDigest({ getCtx, ledger, logger, debounceMs = AUTO_DIG
     const summaryAtBefore = state.digest?.summary?.generatedAt ?? null
     const stale = () => disposed || !enabled()
 
-    // 1) 总管家提纲：模型读总管家会话最近几轮重新总结，直接落库（generatedBy: 'auto'）
+    // 1) 总管家提纲：模型按常用会话摘录重新总结，直接落库（generatedBy: 'auto'）
     if (stewardId) {
       try {
-        const result = await generateOutline(ctx, stewardId)
+        const result = await generateOutline(ctx, stewardId, { ledger })
         if (stale()) {
           outcome.errors.push('提纲：生成期间自动生成已关闭或插件已卸载，结果未写入')
           logger?.warn?.('steward: auto-digest outline skipped (disabled or disposed)')
@@ -133,7 +133,7 @@ export function createAutoDigest({ getCtx, ledger, logger, debounceMs = AUTO_DIG
     // 2) 常用会话汇总：与手动 summary op 同一条模型链，结果落库
     try {
       if (stale()) return outcome
-      const entries = Object.values(ledger.snapshot().watch ?? {})
+      const entries = Object.values(ledger.snapshot().watch ?? {}).filter(e => e.sessionId !== stewardId)
       if (entries.length > 0) {
         const rows = await buildRows(ctx, entries)
         const targets = rows.map((row) => ({
@@ -147,7 +147,7 @@ export function createAutoDigest({ getCtx, ledger, logger, debounceMs = AUTO_DIG
           updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : null,
         }))
         const result = await generateSessionSummaries(ctx, targets, {
-          anchorSessionId: stewardId || targets[0].sessionId,
+          ledger, anchorSessionId: stewardId || targets[0].sessionId,
         })
         if (stale()) {
           outcome.errors.push('汇总：生成期间自动生成已关闭或插件已卸载，结果未写入')

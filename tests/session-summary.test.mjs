@@ -155,9 +155,10 @@ test('0.3.7 汇总：route summary op 汇总常用会话（走模型），失败
   const ops = createOps({ getCtx: () => ctx, ledger, confirms: createConfirmsStub(), getStewardId: () => STEWARD })
   const res = await ops.handle('summary', {})
   assert.equal(res.ok, true, JSON.stringify(res))
-  assert.equal(res.value.count, 2)
+  assert.equal(res.value.count, 1)
+  assert.doesNotMatch(ctx.calls[0].messages[0].content[0].text, /帮我汇总|管家总仓/)
   assert.equal(ctx.calls.length, 1, '应真的调了模型')
-  assert.equal(res.value.rows.length, 2)
+  assert.equal(res.value.rows.length, 1)
   assert.ok(res.value.markdown.includes('| 会话 | 状态 | 活跃时间 | 大致情况 | 待拍板 | 待验收 |'))
   assert.ok(ctx.calls[0].messages[0].content[0].text.includes('更新 README'), '素材来自每个常用会话的最近对话')
 

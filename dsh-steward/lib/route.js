@@ -8,7 +8,8 @@ import { editMemo, memos } from './memo.js'
 import { collectBoard } from './board.js'
 import { agenda } from './planner.js'
 import { generateOutline } from './outline.js'
-import { generateSessionSummaries } from './summary.js'
+import { sessionUsage } from './usage.js'
+import { generateSessionSummaries, summaryTableMarkdown } from './summary.js'
 import { answerQuestion, decideCard } from './act.js'
 import { qrSvg } from './qr.js'
 import { createStewardShare, errorText, shareFailure, probeLiveshare } from './share.js'
@@ -238,6 +239,13 @@ export function createOps(deps) {
       shareCapability = { available: false, stage: 'service-error', message: sharesError }
     }
 
+    let summary = state.digest?.summary ?? null
+    if (summary?.rows) {
+      const names = new Map(rows.map(r => [r.sessionId, r.display]))
+      const visible = summary.rows.filter(r => r.sessionId !== state.settings.stewardId)
+        .map(r => ({ ...r, display: names.get(r.sessionId) || r.display }))
+      summary = visible.length ? { ...summary, rows: visible, count: visible.length, markdown: summaryTableMarkdown(visible) } : null
+    }
     return {
       stewardId: state.settings.stewardId,
       settings: state.settings,
@@ -254,7 +262,7 @@ export function createOps(deps) {
       // 0.3.13：常用会话汇总落库（自动生成与手动生成共用），刷新页面/重连后仍能看到最近一次结果。
       memos: memos(state),
       jobs: agenda(state),
-      summary: state.digest?.summary ?? null,
+      summary,
       outlineAuto: state.settings.outlineAuto,
       confirmStoreSize: confirms.size(),
       // 0.4.0：飞书分享通道状态（只含可读状态，不含 Secret）
@@ -566,7 +574,8 @@ export function createOps(deps) {
             return typeof title === 'string' && title.trim() !== '' ? title.trim() : targetId
           },
         })
-        return pass({ ...detail, attention, outline: stored, interactions })
+        const usage = sessionUsage(events, ledger.snapshot().digest?.usage?.['session:' + sessionId])
+        return pass({ ...detail, attention, outline: stored, interactions, usage })
       }
 
       case 'outline.save': {
@@ -592,7 +601,7 @@ export function createOps(deps) {
         const sessionId = String(body.sessionId ?? '').trim()
         if (sessionId === '') return fail('需要 sessionId')
         try {
-          const result = await generateOutline(ctx, sessionId)
+          const result = await generateOutline(ctx, sessionId, { ledger })
           return pass({
             outline: result.outline,
             turnsCovered: result.turnsCovered,
@@ -607,7 +616,7 @@ export function createOps(deps) {
       case 'summary': {
         // 0.3.7：按「大致情况 / 待拍板 / 待验收」三列汇总常用会话，内容由真实模型生成。
         const state = ledger.snapshot()
-        const rows = await withChildren(ctx, await buildRows(ctx, await entries()))
+        const rows = await buildRows(ctx, (await entries()).filter(e => e.sessionId !== state.settings.stewardId))
         // 只汇总顶层常用会话（子会话属于父会话的树，不单独占一行）
         const targets = rows.map((row) => ({
           sessionId: row.sessionId,
@@ -621,7 +630,7 @@ export function createOps(deps) {
         }))
         if (targets.length === 0) return fail('常用名单还是空的，没有可汇总的会话', 'steward/summary-empty')
         try {
-          const result = await generateSessionSummaries(ctx, targets, { anchorSessionId: state.settings.stewardId || targets[0].sessionId })
+          const result = await generateSessionSummaries(ctx, targets, { ledger, anchorSessionId: state.settings.stewardId || targets[0].sessionId })
           // 0.3.13：汇总结果落库，自动生成与手动生成写同一处；面板靠 snapshot 就能看到最新结果。
           await ledger.mutate((s) => {
             s.digest = s.digest && typeof s.digest === 'object' ? s.digest : {}
@@ -1073,7 +1082,7 @@ export function createOps(deps) {
 
       case 'overview': {
         const state = ledger.snapshot()
-        const rows = await withChildren(ctx, await buildRows(ctx, await entries()))
+        const rows = await withChildren(ctx, await buildRows(ctx, (await entries()).filter(e => e.sessionId !== state.settings.stewardId)))
         for (const row of rows) {
           const stored = state.outline[row.sessionId]
           row.outline = stored?.outline ? String(stored.outline) : null
@@ -1093,7 +1102,7 @@ export function createOps(deps) {
       }
 
       case 'image.render': {
-        const rows = await withChildren(ctx,await buildRows(ctx,await entries()))
+        const rows = await withChildren(ctx,await buildRows(ctx,(await entries()).filter(e => e.sessionId !== getStewardId())))
         const board = await collectBoard(ctx,ledger.snapshot(),rows)
         const render = typeof deps.renderOverview === 'function' ? deps.renderOverview : defaultRenderOverview
         const result = await render(rows, { ...board, format: input.format === 'html' ? 'html' : 'png', ctx })
