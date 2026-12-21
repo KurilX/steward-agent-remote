@@ -8,7 +8,7 @@
 //   - 通知通过 sessionController.prompt 以 queue 模式发给总管家会话，由总管家决定是否调工具去看、去总结。
 // 默认开启；台账 settings.autoNotify.enabled === false 时关闭。
 
-import { readEvents, readTitle, NO_ABORT_SIGNAL } from './observe.js'
+import { readTitle, NO_ABORT_SIGNAL } from './observe.js'
 
 // 合并窗口：等一小会儿把同时完成的会话合并成一条，减少对总管家的打扰
 export const NOTIFY_BATCH_MS = 1200
@@ -60,7 +60,7 @@ export function formatCompletionNotice(items) {
   return lines.join('\n')
 }
 
-export function createAutoNotify({ getCtx, ledger, logger }) {
+export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
   let timer = null
   let flushing = false
   let lastPromptAt = 0
@@ -86,13 +86,13 @@ export function createAutoNotify({ getCtx, ledger, logger }) {
     const parent = typeof info.parentSessionId === 'string' ? info.parentSessionId : ''
     if (id === '' || parent === '') return
     const stewardId = ledger.snapshot().settings.stewardId ?? null
-    if (!stewardId || id === stewardId) return
+    if (id === stewardId) return
     // 防循环：总管家自己派的子代理完成后不再回头通知总管家
     if (parent === stewardId) return
     const reply = textOfContent(info.lastAssistantMessage)
     pending.set(id, {
       sessionId: id,
-      turn: null,
+      turn: pending.get(id)?.turn ?? null,
       reason: reasonKind(info.stopReason),
       reply,
       parent,
@@ -121,7 +121,7 @@ export function createAutoNotify({ getCtx, ledger, logger }) {
   }
 
   function recordAssistant(sessionId, text) {
-    if (typeof text === 'string' && text.trim() !== '') lastAssistant.set(sessionId, text)
+    if (typeof text === 'string' && text.trim() !== '') lastAssistant.set(sessionId, text.slice(0, 500))
   }
 
   async function flush() {
@@ -131,19 +131,13 @@ export function createAutoNotify({ getCtx, ledger, logger }) {
     try {
       const ctx = getCtx()
       const stewardId = ledger.snapshot().settings.stewardId ?? null
-      if (!stewardId) {
-        pending.clear()
-        return
-      }
+
       if (!enabled()) {
         pending.clear()
         return
       }
       const controller = getService(ctx, 'sessionController')
-      if (!controller?.prompt) {
-        pending.clear()
-        return
-      }
+
       const allowed = await watchedTargets(ctx)
       const now = Date.now()
       const items = []
@@ -168,6 +162,11 @@ export function createAutoNotify({ getCtx, ledger, logger }) {
         items.push({ sessionId, label, reason: info.reason, reply })
       }
       if (items.length === 0) return
+      if (pushCompletions && !disposed) {
+        Promise.resolve().then(() => pushCompletions(items)).catch(err =>
+          logger?.warn?.('steward: 飞书完成通知失败 ' + err.message))
+      }
+      if (!stewardId || !controller?.prompt) return
       const text = formatCompletionNotice(items)
       if (text === '') return
       // 两次通知之间留出间隔，避免连续轰炸总管家
@@ -222,6 +221,7 @@ export function createAutoNotify({ getCtx, ledger, logger }) {
     lastAssistant.delete(sessionId)
     pending.set(sessionId, {
       sessionId,
+      parent: pending.get(sessionId)?.parent,
       turn,
       reason: reasonKind(event.data?.reason),
       reply,

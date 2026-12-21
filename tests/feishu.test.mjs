@@ -175,7 +175,7 @@ test('0.4.0 飞书：renderDetailParts 展示对话、待答问题与行动卡',
   assert.ok(all.includes('最近 2 / 5 轮'))
   assert.ok(all.includes('用户：问题'))
   assert.ok(all.includes('助手：回答'))
-  assert.ok(all.includes('系统注入'))
+  assert.ok(!all.includes('系统注入'))
   assert.ok(all.includes('待你回答'))
   assert.ok(all.includes('1. A（甲）'))
   assert.ok(all.includes('答 <会话> call-1'))
@@ -317,7 +317,7 @@ const SNAP = {
   stewardOutline: '目标：A\n已完成：B',
   summary: {
     generatedAt: '2026-12-17T10:00:00.000Z', generatedBy: 'manual',
-    rows: [{ sessionId: 's-1', display: '总管家', situation: '在跑', decisions: '无', acceptance: '无' }],
+    rows: [{ sessionId: 's-2', display: '小程序', situation: '在跑', decisions: '无', acceptance: '无' }],
   },
   settings: { stewardAvatar: '' },
   shares: [],
@@ -334,6 +334,22 @@ const DETAIL = {
   ],
   outline: { outline: '目标：A' },
 }
+
+test('完成通知只发给已绑定的私聊，长回复折叠，按钮保留真实目标', async () => {
+  const { gateway, ledger, fake } = makeGateway()
+  await gateway.configure({ appId: CRED, appSecret: 'secret' })
+  const items = [{ sessionId:'s-2', label:'小程序', reason:'completed', reply:'结果'.repeat(500) }]
+  await gateway.pushCompletions(items)
+  assert.equal(fake.created.sent.length, 0)
+  await seedBinding(gateway, ledger)
+  await gateway.pushCompletions(items)
+  const message = fake.created.sent.at(-1)
+  assert.equal(message.receive_id, 'oc_chat_1')
+  assert.match(message.content, /看 小程序/)
+  assert.doesNotMatch(message.content, /看 s-2|object Object/)
+  assert.match(message.content, /结果/)
+  gateway.dispose()
+})
 
 const CRED = 'cli_0123456789abcdef'
 
@@ -464,7 +480,9 @@ test('0.4.0 飞书：绑定用户的「面板」指令把完整面板推成卡�
   const action = card.elements.find((el) => el.tag === 'action')
   assert.ok(action, '面板卡片应带操作按钮')
   assert.ok(action.actions.some((btn) => btn.value.a === 'panel'))
-  assert.ok(action.actions.some((btn) => btn.value.a === 'view' && btn.value.s === 's-1'))
+  assert.match(bodyText, /collapsible_panel/)
+  assert.match(bodyText, /看 小程序/)
+  assert.doesNotMatch(bodyText, /看总管家|看 s-2/)
 })
 
 test('0.4.0 飞书：未绑定用户的卡片按钮回调被忽略；绑定用户的按钮可答题与按行动卡', async () => {
@@ -507,26 +525,26 @@ test('0.4.0 飞书：文本指令「看」「问」「答」「按」「模型�
   await gateway.configure({ appId: CRED, appSecret: 'secret' })
   await seedBinding(gateway, ledger)
   await run(fake, gateway, '看 1')
-  assert.ok(ops.find((item) => item.op === 'detail' && item.body.sessionId === 's-1'))
+  assert.ok(ops.find((item) => item.op === 'detail' && item.body.sessionId === 's-2'))
   await run(fake, gateway, '看 s-2 详细')
-  const detailOp = ops.find((item) => item.op === 'detail' && item.body.sessionId === 's-2')
+  const detailOp = ops.findLast((item) => item.op === 'detail' && item.body.sessionId === 's-2')
   assert.ok(detailOp && detailOp.body.includeTools === true)
-  await run(fake, gateway, '问 2 帮我检查一下')
+  await run(fake, gateway, '问 1 帮我检查一下')
   const askOp = ops.find((item) => item.op === 'ask')
   assert.deepEqual(askOp.body, { sessionId: 's-2', text: '帮我检查一下', mode: 'queue' })
   await run(fake, gateway, '答 1 call-1 2')
   const answerOp = ops.find((item) => item.op === 'answer')
-  assert.deepEqual(answerOp.body, { sessionId: 's-1', callId: 'call-1', answers: [{ id: 'q1', selected: ['B'] }] })
+  assert.deepEqual(answerOp.body, { sessionId: 's-2', callId: 'call-1', answers: [{ id: 'q1', selected: ['B'] }] })
   await run(fake, gateway, '按 1 call-2')
   const decideOp = ops.find((item) => item.op === 'decide')
-  assert.deepEqual(decideOp.body, { sessionId: 's-1', callId: 'call-2', verb: 'approve' })
+  assert.deepEqual(decideOp.body, { sessionId: 's-2', callId: 'call-2', verb: 'approve' })
   await run(fake, gateway, '模型 1')
   await run(fake, gateway, '模型 1 workbuddy/deepseek')
   const modelOp = ops.find((item) => item.op === 'model.set')
-  assert.deepEqual(modelOp.body, { sessionId: 's-1', provider: 'workbuddy', model: 'deepseek' })
+  assert.deepEqual(modelOp.body, { sessionId: 's-2', provider: 'workbuddy', model: 'deepseek' })
   await run(fake, gateway, '添加 session-new')
   assert.deepEqual(ops.find((item) => item.op === 'watch.add').body, { sessionId: 'session-new' })
-  await run(fake, gateway, '移除 2')
+  await run(fake, gateway, '移除 1')
   assert.deepEqual(ops.find((item) => item.op === 'watch.remove').body, { sessionId: 's-2' })
 })
 
@@ -559,7 +577,7 @@ test('0.4.2 飞书：自然语言不拦截，自动转给总管家对话（queue
   // 文本以指令词开头时才按指令执行（「看」走 detail，不走 ask）
   const beforeOps = ops.length
   await run(fake, gateway, '看 1')
-  assert.ok(ops.slice(beforeOps).some((item) => item.op === 'detail' && item.body.sessionId === 's-1'))
+  assert.ok(ops.slice(beforeOps).some((item) => item.op === 'detail' && item.body.sessionId === 's-2'))
   assert.equal(ops.slice(beforeOps).some((item) => item.op === 'ask'), false, '指令词开头的不发 ask')
   // 没有指定总管家时给出可读提示，不乱发 ask
   const noSteward = makeGateway({ snapshot: { ...SNAP, stewardId: null } })
