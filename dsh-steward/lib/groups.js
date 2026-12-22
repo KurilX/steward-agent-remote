@@ -1,3 +1,4 @@
+import {scrub} from './export-review.js'
 import {buildDetail, readTitle, cleanVisibleText, readEvents} from './observe.js'
 import {resolveOutlineModel, resolveLlmService} from './outline.js'
 import {meteredStream} from './usage.js'
@@ -72,12 +73,12 @@ export function diagnosticLogger(sink) {
   const records=[]
   const logger={records}
   for(const level of ['warn','error','info','debug']) logger[level]=(...args)=>{
-    const message=args.map(String).join(' ')
+    const message=scrub(args.map(String).join(' '))
       .replace(/(bearer\s+|(?:app[_-]?secret|api[_-]?key|access[_-]?token|password|authorization|cookie)["':=\s]+)[^\s,"]+/gi,'$1[隐藏]')
       .replace(/https?:\/\/[^\s]+/gi,'[链接]').slice(0,600)
     records.push({at:Date.now(),level,message})
     if(records.length>300) records.shift()
-    sink?.[level]?.(...args)
+    sink?.[level]?.(message)
   }
   return logger
 }

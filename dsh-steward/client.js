@@ -1365,7 +1365,7 @@ window.__ModuleLoader__.load({
       const rpc = connection && connection.rpc && typeof connection.rpc.call === 'function' ? connection.rpc : null;
       // 旧记录批量归档只使用宿主 owner-only HTTP，不走 viewer 可见的 Typert Remote。
       const ownerMemoArchive=op==='memo' && ['archive.preview','archive','archive.restore'].includes(body?.action);
-      if (rpc && !ownerMemoArchive) {
+      if (rpc && !ownerMemoArchive && op!=='diagnostics') {
         let result;
         try {
           result = await rpc.call('/api', 'steward/call', { args: { request } }, signal);
@@ -5615,6 +5615,8 @@ window.__ModuleLoader__.load({
           const [railPreview, setRailPreview] = React.useState(null);
           // 0.7.1：常用列表/侧栏条目的操作子面板（重命名 / 移出常用）。追加在 hooks 末尾，避免打乱既有槽位。
           const [rowMenu, setRowMenu] = React.useState(null);
+          const [exportView,setExportView]=React.useState(null);
+          const [maskTerm,setMaskTerm]=React.useState('');
           const [reviewArchive, setReviewArchive] = React.useState(null);
           const [reviewArchiveIds, setReviewArchiveIds] = React.useState([]);
           const renderUsage = (usage) => {
@@ -5845,7 +5847,18 @@ window.__ModuleLoader__.load({
             return h('div', { className: 'stw-more-page' },
             access.mode==='owner'?h('div',{className:'stw-section'},
               h('button',{type:'button',className:'stw-btn',disabled:busy,onClick:exportRecords},'导出日志和交互记录'),
-              h('small',{className:'stw-hint'},'包含操作日志、决策和各常用会话最近 100 轮正文。可能含私人内容，请检查后再分享。')):null,
+              h('small',null,'先在本机脱敏，再预览、审查和下载。请勿未经核对直接分享。'),
+              exportView?h('div',{className:'stw-section'},
+                h('strong',null,'导出预览（本机脱敏后）'),
+                h('p',{role:'status'},({local:'尚未进行 AI 审查',reviewed:'AI 已核查字段特征，不代表无敏感信息',partial:'仅核查前 200 个字段，其余未审查',unavailable:'AI 未完成审查；仅本机规则已生效'})[exportView.status]),
+                h('textarea',{value:exportView.json,readOnly:true,rows:12,'aria-label':'脱敏后的完整 JSON'}),
+                h('p',null,'AI 只看字段类型、长度档和预定义词标记，不发送原文。'),
+                h('button',{type:'button',disabled:busy,onClick:()=>changeExport('review')},'AI 审查预览'),
+                ...(exportView.suggest||[]).map(x=>h('button',{key:x.id,type:'button',disabled:busy,onClick:()=>changeExport('mask',{ids:[x.id]})},'遮盖 '+x.path.join(' / '))),
+                h('input',{value:maskTerm,placeholder:'输入需追加遮盖的文本',onChange:e=>setMaskTerm(e.target.value)}),
+                h('button',{type:'button',disabled:busy||!maskTerm.trim(),onClick:()=>changeExport('literal',{term:maskTerm})},'遮盖所有匹配文本'),
+                h('button',{type:'button',disabled:busy||(exportView.suggest||[]).length>0,onClick:downloadExport},'下载此预览 JSON'),
+                h('button',{type:'button',disabled:busy,onClick:()=>{setExportView(null);setMaskTerm('')}},'取消导出')):null):null,
             h('div', { className: 'stw-row' },
               h('span', { className: 'stw-section-title' }, t('morePageTitle')),
               h('span', { className: 'stw-space' }),
@@ -6003,13 +6016,16 @@ window.__ModuleLoader__.load({
                 h('p',null,d.answers.map(a=>[...a.selected,a.custom].filter(Boolean).join('、')).join(' / ')),
                 d.autoAttempt?h('div',null,h('p',null,'代答依据：'+d.autoAttempt.evidence+' · 等待 '+d.autoAttempt.waitMinutes+' 分钟'),h('p',null,d.autoAttempt.impact),h('p',null,'回滚基线（拍板前干净提交）：'),h('code',null,d.autoAttempt.rollback?.repository+' @ '+d.autoAttempt.rollback?.commit),h('small',null,'如需撤销，仅核对并 revert 本次决策产生的后续提交，切勿重置或丢弃无关修改。')):null,
                 h('small',null,({answered:'已提交',stale:'已关闭',queued:'已排队',deferred:'待本人确认'}[d.status]||d.status)+' · '+d.reason)))));
-          const exportRecords=()=>run(async()=>{
-            const data=await call('diagnostics',{});
-            const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
-            const a=document.createElement('a');
-            a.href=url;a.download='steward-'+Date.now()+'.json';a.click();
+          const exportRecords=()=>run(async()=>{const preview=await call('diagnostics',{action:'preview'});setExportView(preview);setMaskTerm('')},'已生成脱敏预览');
+          const changeExport=(action,extra={})=>run(async()=>{
+            const result=await call('diagnostics',{action,id:exportView.id,...extra});
+            setExportView({...exportView,...result});setMaskTerm('');
+          },'已更新审查状态');
+          const downloadExport=()=>{
+            const url=URL.createObjectURL(new Blob([exportView.json],{type:'application/json'}));
+            const a=document.createElement('a');a.href=url;a.download='steward-'+Date.now()+'.json';a.click();
             setTimeout(()=>URL.revokeObjectURL(url),30000);
-          },'已生成排查记录');
+          };
           const renderTabPages = () => h('div', { className: 'stw-main' },
             tabPanel('summary', 'stw-summary-page', renderSummaryPage()),
             tabPanel('list', 'stw-list-page', h('div', { className: 'stw-list' },

@@ -1,3 +1,4 @@
+import { createExportReview } from './export-review.js'
 // dsh-steward / lib/route.js
 // 面板用的 HTTP 端点：POST /api/steward/<op>
 // 走 ctx.connection.fetch.register —— 信任与鉴权由宿主 Connection 统一处理，
@@ -163,6 +164,7 @@ export function createOps(deps) {
   const { getCtx, ledger, confirms, getStewardId } = deps
   // 0.4.0：飞书通道实例由 index.js 创建（全局单例），通过 deps.feishu 传进来；
   // 同一个实例也负责把面板 op 的 handle 挂进 index.js 的桥，供卡片按钮/指令调用。
+  const exportReview = createExportReview()
   const feishu = deps.feishu ?? null
 
   // 增量轮询状态（PRD FR-7 / T9）：cursor 只在内容变化时前进；
@@ -481,8 +483,11 @@ export function createOps(deps) {
           return pass(await snapshot())
         } catch (err) { return fail(err.message,'steward/tags') }
       case 'diagnostics':
-        try { return pass(await diagnostics(ctx,ledger,input.sessionId,deps.logger)) }
-        catch (err) { return fail(err.message,'steward/export') }
+        if (!ownerHttp) return fail('仅本机所有者可导出诊断','steward/owner-only')
+        try {
+          if (input.action && input.action !== 'preview') return pass(await exportReview.act(input,ctx,ledger,getStewardId()))
+          return pass(exportReview.prepare(await diagnostics(ctx,ledger,input.sessionId,deps.logger)))
+        } catch { return fail('预览已失效或不可用，请重新生成','steward/export') }
       case 'memo':
         // Typert viewer 没有可信的逐请求写权限上下文；批量归档仅从宿主 owner-only HTTP 路由进入。
         // 飞书和所有 Remote caller 都不能通过伪造请求字段获得归档权限。

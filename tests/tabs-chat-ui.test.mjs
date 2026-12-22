@@ -509,3 +509,26 @@ test('面板标签、悬浮时间、恢复侧栏与提问队列',()=>{
   assert.ok(texts(tree).includes('实机'))
   assert.ok(texts(tree).includes('决策记录'))
 })
+
+test('owner export button opens a reviewed snapshot before download; AI is opt-in, no RPC or raw fallback',async(t)=>{
+  const app=openStewardDetail(), request=[], blob=[]
+  const json='{"logs":["[REDACTED]"]}'
+  t.mock.method(globalThis,'fetch',async(_url,opts)=>{
+    const {op,body}=JSON.parse(opts.body);request.push(body.action);assert.equal(op,'diagnostics')
+    return {ok:true,json:async()=>({ok:true,value:body.action==='preview'?{id:'one',json,status:'local',suggest:[]}:{id:'one',status:'unavailable',suggest:[]}})}
+  })
+  app.ctx.get=k=>k==='connection'?{rpc:{call:()=>{throw Error('unexpected RPC')}}}:undefined
+  t.mock.method(URL,'createObjectURL',b=>{blob.push(b);return 'blob:test'})
+  const prev=globalThis.document;globalThis.document={createElement:()=>({click(){}})}
+  try {
+    const button=label=>findByText(byType(app.render(),'button'),label)
+    assert.ok(!button('下载此预览 JSON'))
+    await button('导出日志和交互记录').props.onClick();assert.deepEqual(request,['preview']);assert.equal(blob.length,0)
+    assert.equal(byType(app.render(),'textarea').find(x=>x.props['aria-label']==='脱敏后的完整 JSON').props.value,json)
+    await button('AI 审查预览').props.onClick();assert.deepEqual(request,['preview','review'])
+    assert.ok(texts(app.render()).some(x=>x.includes('仅本机规则已生效')))
+    t.mock.method(globalThis,'setTimeout',()=>({}))
+    button('下载此预览 JSON').props.onClick();assert.equal(await blob[0].text(),json)
+    button('取消导出').props.onClick();assert.ok(!button('下载此预览 JSON'))
+  } finally {if(prev===undefined)delete globalThis.document;else globalThis.document=prev}
+})
