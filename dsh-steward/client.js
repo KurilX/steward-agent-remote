@@ -359,9 +359,10 @@ window.__ModuleLoader__.load({
       summaryActiveNone: '—',
       unreadNew: '有新消息',
       askEnterHint: 'Enter 发送 · Shift+Enter 换行',
-      turnRail: '轮次跳转',
-      turnJump: '跳到这一轮',
+      turnRail: '轮次导航',
+      turnJump: '跳到第 {turn} 轮',
       turnUserMark: '用户发言的轮次',
+      toBottom: '回到底部',
       mdLink: '链接',
       // 0.3 新增
       sysInject: '系统注入',
@@ -763,9 +764,10 @@ window.__ModuleLoader__.load({
       summaryActiveNone: '—',
       unreadNew: 'New message',
       askEnterHint: 'Enter to send · Shift+Enter for a new line',
-      turnRail: 'Turn shortcuts',
-      turnJump: 'Jump to this turn',
+      turnRail: 'Turn navigation',
+      turnJump: 'Jump to turn {turn}',
       turnUserMark: 'Turn with a user message',
+      toBottom: 'Back to bottom',
       mdLink: 'Link',
       // 0.3 additions
       sysInject: 'System injection',
@@ -940,6 +942,14 @@ window.__ModuleLoader__.load({
       '.stw-detail-head{flex:0 0 auto;display:flex;flex-direction:column;gap:4px;padding:8px 12px;border-bottom:1px solid var(--stw-border-soft);background:transparent;min-width:0}',
       '.stw-detail-head-row{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;min-width:0}',
       '.stw-detail-body{flex:1 1 auto;min-height:0;min-width:0;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px}',
+      // 0.7.1：滚动区外的悬浮「回到底部」圆按钮；滚动容器本身保持不变，按钮不随内容滚动
+      '.stw-chat-stage{position:relative;flex:1 1 auto;min-height:0;min-width:0;display:flex;flex-direction:column}',
+      '.stw-to-bottom-slot{position:absolute;right:max(18px,calc((100% - 920px) / 2));bottom:14px;z-index:8;display:flex;justify-content:flex-end;pointer-events:none}',
+      '.stw-to-bottom{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;min-width:0;margin:0;padding:0;border:0;border-radius:50%;background:var(--dsw-alias-button-floating-fill,var(--dsw-alias-bg-layer-1,#fff));color:var(--dsw-alias-label-primary,var(--stw-ink));box-shadow:var(--dsw-elevation-panel,0 4px 14px rgba(23,43,78,.18));font:inherit;cursor:pointer;pointer-events:auto;transition:background-color .14s ease,transform .14s ease}',
+      '.stw-to-bottom:hover{background:var(--dsw-alias-button-floating-hover,var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-layer-1,#fff)))}',
+      '.stw-to-bottom:active{transform:scale(.96)}',
+      '.stw-to-bottom:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,var(--stw-ink));outline-offset:2px}',
+      '@media(max-width:600px){.stw-to-bottom-slot{right:12px;bottom:12px}}',
       '.stw-composer{flex:0 0 auto;display:flex;flex-direction:column;gap:8px;padding:10px 14px 12px;border-top:1px solid var(--stw-border-soft);background:transparent;min-width:0}',
       '.stw-composer textarea{min-height:56px;max-height:30vh}',
       '.stw-composer-input{min-height:52px;max-height:30vh;padding:10px 12px;border-radius:14px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-2);resize:vertical}',
@@ -964,14 +974,28 @@ window.__ModuleLoader__.load({
       '.stw-block-warn{border-color:var(--dsw-alias-state-warn-primary)}',
       '.stw-block-error{border-color:var(--dsw-alias-state-error-primary)}',
       '.stw-pre{font-size:13px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;min-width:0;max-width:100%;padding:8px 10px;border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
-      '.stw-chat-area{display:flex;gap:12px;align-items:flex-start;width:100%;max-width:920px;margin:auto}',
+      '.stw-chat-area{position:relative;display:flex;gap:8px;align-items:flex-start;width:100%;max-width:920px;margin:auto}',
       '.stw-chat-list{display:grid;gap:24px;min-width:0;flex:1}',
-      '.stw-turn-rail{position:sticky;top:12px;flex:none;display:flex;flex-direction:column;gap:4px;max-height:min(52vh,340px);overflow-y:auto;scrollbar-width:thin;padding:4px;border-radius:10px;background:var(--stw-wash)}',
-      '.stw-turn-dot{flex:none;min-width:24px;height:20px;padding:0 3px;appearance:none;border-radius:5px;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:600 10px/1 system-ui;cursor:pointer}',
-      '.stw-turn-dot-user{background:var(--stw-wash);color:var(--stw-ink)}',
-      '.stw-turn-dot:hover,.stw-turn-dot:focus-visible{outline:2px solid var(--stw-ink);outline-offset:2px}',
-      '.stw-turn-dot-active{background:var(--stw-ink);color:white;border-color:transparent;box-shadow:0 0 0 4px var(--stw-wash)}',
-      '.stw-turn{display:flex;flex-direction:column;gap:14px;min-width:0;scroll-margin-top:12px}',
+      // 0.7.1：参照 DSH 原生 TurnNavigator 的固定节距刻度轨道（10px 一格），而不是堆叠编号方块。
+      // 外层 wrap 负责吸顶居中并承载悬停预览；轨道自身独立滚动（保留 sticky/overflow 声明以满足既有样式断言）。
+      '.stw-turn-rail-wrap{position:sticky;top:50%;transform:translateY(-50%);flex:none;align-self:flex-start;display:flex;flex-direction:column;width:28px;max-height:min(52vh,380px)}',
+      '.stw-turn-rail{position:sticky;top:0;flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:0;width:100%;max-height:inherit;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:none;padding:6px 0;border-radius:8px;background:transparent}',
+      '.stw-turn-rail::-webkit-scrollbar{display:none}',
+      '.stw-turn-dot{position:relative;flex:none;display:block;width:28px;height:10px;min-width:0;margin:0;padding:0;border:0;border-radius:8px;background:transparent;color:transparent;font:0/0 system-ui;cursor:pointer}',
+      '.stw-turn-dot::before{content:"";position:absolute;top:50%;left:0;width:20px;height:2px;border-radius:2px;background:var(--dsw-alias-border-l4,var(--stw-border));transform:translateY(-50%) scaleX(.6);transform-origin:left center;transition:transform .14s ease,background-color .14s ease}',
+      '.stw-turn-dot-user::before{background:var(--dsw-alias-brand-primary,var(--stw-ink));opacity:.68}',
+      '.stw-turn-dot:hover::before,.stw-turn-dot:focus-visible::before{transform:translateY(-50%) scaleX(.9);background:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));opacity:1}',
+      '.stw-turn-dot:focus-visible{outline:none}',
+      '.stw-turn-dot:focus-visible::after{content:"";position:absolute;inset:0 auto 0 0;width:20px;border-radius:4px;outline:1px solid var(--dsw-focus-ring-color,var(--dsw-alias-brand-primary));outline-offset:-1px}',
+      '.stw-turn-dot-active::before{transform:translateY(-50%) scaleX(1);background:var(--dsw-alias-label-primary,var(--stw-ink));opacity:1}',
+      '.stw-turn-dot-inner{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}',
+      // 0.7.1：参照 DSH TurnNavigator 的悬停/聚焦预览（prompt 1 行 + response 3 行），浮在正文之上、不拦截指针
+      '.stw-rail-preview{position:absolute;left:40px;z-index:7;display:flex;flex-direction:column;gap:4px;width:300px;max-width:calc(100% - 48px);padding:10px 12px;border-radius:12px;background:var(--dsw-alias-bg-layer-1,var(--stw-wash));color:var(--dsw-alias-label-primary,var(--stw-ink));box-shadow:var(--dsw-elevation-panel,var(--stw-elevation));transform:translateY(-50%);pointer-events:none;overflow:hidden}',
+      '.stw-rail-preview-prompt,.stw-rail-preview-response{display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}',
+      '.stw-rail-preview-prompt{font-size:13px;font-weight:600;line-height:1.45;-webkit-line-clamp:1}',
+      '.stw-rail-preview-response{margin-top:0;font-size:12px;line-height:1.55;color:var(--dsw-alias-label-caption,var(--dsw-alias-label-secondary));-webkit-line-clamp:3}',
+      '@media(max-width:720px){.stw-rail-preview{display:none}}',
+      '.stw-turn{display:flex;flex-direction:column;gap:14px;min-width:0;scroll-margin-top:24px}',
       '.stw-tag-section{display:grid;min-width:0;gap:8px;border:1px solid var(--stw-border-soft);border-radius:12px;padding:10px}.stw-tag-section>summary{cursor:pointer;font-weight:600;color:var(--stw-ink)}.stw-tag-section:has(:focus-visible){border-color:var(--stw-ink)}.stw-chat-block{flex-shrink:0}',
       '.stw-side-entry{display:flex;align-items:center;min-width:0;gap:2px}',
       '.stw-edit-title{background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;border:0;padding:4px;font:18px/1 system-ui;border-radius:8px;min-width:28px;min-height:32px}',
@@ -979,7 +1003,8 @@ window.__ModuleLoader__.load({
       '.stw-memo-group{border-top:1px solid var(--stw-border-soft);padding:6px 0}',
       '.stw-memo-group summary{cursor:pointer;font-size:13px;color:var(--stw-ink);font-weight:600;padding:6px;overflow-wrap:anywhere}',
       '.stw-memo-editor select.stw-input{flex:0 1 32%;max-width:140px}',
-      '@media(max-width:720px){.stw-side-entry{flex:none}.stw-side-list>.stw-tag-section{flex:none;max-height:24vh;overflow:auto;max-width:76vw}.stw-chat-area{gap:7px}.stw-turn-dot{width:23px;height:23px;font-size:10px}}',
+      '@media(max-width:720px){.stw-side-entry{flex:none}.stw-side-list>.stw-tag-section{flex:none;max-height:24vh;overflow:auto;max-width:76vw}.stw-chat-area{gap:6px}.stw-turn-rail-wrap{width:24px;max-height:min(42vh,300px)}.stw-rail-preview{left:34px}.stw-turn-dot{width:24px;height:10px}.stw-turn-dot::before,.stw-turn-dot:focus-visible::after{width:18px}}',
+      '@media(prefers-reduced-motion:reduce){.stw-turn-dot::before,.stw-to-bottom{transition:none}}',
       // 0.3.5：原生对话风——无边框轻气泡：管家靠左纯文本带头像，用户靠右浅色气泡
       '.stw-msg-row{display:flex;align-items:flex-start;gap:8px;min-width:0}',
       '.stw-msg-row-user{justify-content:flex-end}',
@@ -1571,6 +1596,63 @@ window.__ModuleLoader__.load({
         else if (chosen !== null) break;
       }
       return chosen !== null ? chosen : first;
+    }
+
+    /** 与 DSH 原生对话一致的阅读线：取滚动区顶部往下 min(96px, 高度 20%)，小窗保底 24px。 */
+    function chatReadingThreshold(el) {
+      const height = Number(el && el.clientHeight) || 0;
+      if (height <= 0) return 24;
+      return Math.max(24, Math.min(96, height * 0.2));
+    }
+
+    /** 当前对话容器内最后一个轮次 key（跟尾 / 回到底部时作为高亮轮次）。 */
+    function lastTurnFromScroll(el) {
+      if (!el || typeof el !== 'object' || typeof el.querySelectorAll !== 'function') return null;
+      let nodes;
+      try { nodes = el.querySelectorAll('[data-turn-key]'); } catch (_err) { return null; }
+      if (!nodes) return null;
+      const list = Array.isArray(nodes) ? nodes : Array.from(nodes);
+      let last = null;
+      for (const node of list) {
+        if (!node || typeof node.getAttribute !== 'function') continue;
+        const key = node.getAttribute('data-turn-key');
+        if (key) last = key;
+      }
+      return last;
+    }
+
+    /**
+     * 参照 DSH scrollToTurn 的对齐方式：把目标轮节点滚到滚动区顶部下方 offset 处，
+     * 只计算当前滚动容器，不触碰外层页面或其它标签页里的同名节点。
+     */
+    function turnScrollTarget(el, node, offset) {
+      if (!el || !node || typeof el !== 'object' || typeof node !== 'object') return null;
+      const gap = typeof offset === 'number' && Number.isFinite(offset) ? offset : 24;
+      const current = Number(el.scrollTop) || 0;
+      const maxScroll = () => {
+        const scrollHeight = Number(el.scrollHeight);
+        const clientHeight = Number(el.clientHeight);
+        if (!Number.isFinite(scrollHeight) || !Number.isFinite(clientHeight)) return null;
+        return Math.max(0, scrollHeight - clientHeight);
+      };
+      let target = null;
+      try {
+        if (typeof el.getBoundingClientRect === 'function' && typeof node.getBoundingClientRect === 'function') {
+          const elRect = el.getBoundingClientRect();
+          const nodeRect = node.getBoundingClientRect();
+          const elTop = elRect && Number(elRect.top);
+          const nodeTop = nodeRect && Number(nodeRect.top);
+          if (Number.isFinite(elTop) && Number.isFinite(nodeTop)) {
+            target = Math.max(0, current + (nodeTop - elTop) - gap);
+          }
+        }
+      } catch (_err) { target = null; }
+      if (target === null && typeof node.offsetTop === 'number' && Number.isFinite(node.offsetTop)) {
+        target = Math.max(0, node.offsetTop - gap);
+      }
+      if (target === null) return null;
+      const max = maxScroll();
+      return max !== null ? Math.min(max, target) : target;
     }
 
     /** 短哈希（FNV-1a 变体），给回复签名用，不用于安全用途。 */
@@ -2662,12 +2744,45 @@ window.__ModuleLoader__.load({
 
           // ── 0.3.8：对话滚动定位 ──
 
+          // 0.7.1：仅当滚动区有溢出且用户离开底部（阅读中间）时显示圆形「回到底部」按钮。
+          // 把滚动容器的高度/位置探测收敛到这一处，onScroll、内容更新、跳转后都能一致刷新显隐。
+          const syncToBottom = (el) => {
+            const visible = Boolean(el && el.scrollHeight > el.clientHeight + 1 && !isChatAtBottom(el, CHAT_BOTTOM_THRESHOLD));
+            if (showToBottomRef.current === visible) return;
+            showToBottomRef.current = visible;
+            setShowToBottom(visible);
+          };
+
+          const returnToBottom = () => {
+            const el = chatBodyRef.current;
+            chatStickRef.current = true;
+            chatForceRef.current = false;
+            if (el) {
+              el.scrollTop = el.scrollHeight;
+              syncToBottom(el);
+            } else {
+              showToBottomRef.current = false;
+              setShowToBottom(false);
+            }
+            const latest = lastTurnFromScroll(el || null);
+            if (latest) {
+              activeTurnRef.current = latest;
+              setActiveTurn(latest);
+            }
+          };
+
           const scrollChatToBottom = () => {
             const el = chatBodyRef.current;
             chatStickRef.current = true;
             if (el) {
               el.scrollTop = el.scrollHeight;
               chatForceRef.current = false;
+            }
+            syncToBottom(el || null);
+            const latest = lastTurnFromScroll(el || null);
+            if (latest) {
+              activeTurnRef.current = latest;
+              setActiveTurn(latest);
             }
           };
 
@@ -2676,9 +2791,11 @@ window.__ModuleLoader__.load({
             if (!el) return;
             // 用户自己滚动时更新「是否在底部」；管家新回复只在 stick=true 时跟随下滚
             chatStickRef.current = isChatAtBottom(el, CHAT_BOTTOM_THRESHOLD);
+            syncToBottom(el);
             // 0.3.10：轮次定位索引随滚动高亮当前轮，不再固定在点击时选中的那一轮
             if(el.scrollTop<=2 && el.scrollHeight>el.clientHeight && !detailLoading && hasMoreTurns && !chatOlderRef.current && !chatForceRef.current) loadMoreTurns();
-            const activeKey = activeTurnFromScroll(el, 24);
+            // 参照 DSH：跟尾（贴底）时高亮最新一轮；离开底部后用阅读线定位当前轮
+            const activeKey = chatStickRef.current ? lastTurnFromScroll(el) : activeTurnFromScroll(el, chatReadingThreshold(el));
             if (activeKey && activeKey !== activeTurnRef.current) {
               activeTurnRef.current = activeKey;
               setActiveTurn(activeKey);
@@ -2979,11 +3096,14 @@ window.__ModuleLoader__.load({
             // 0.3.8：切换会话后对话滚动到底部（跳过了中间阅读位置）
             chatForceRef.current = true;
             chatStickRef.current = true;
+            showToBottomRef.current = false;
+            setShowToBottom(false);
             setTab('chat');
             if (selectedRef.current === sessionId) {
               // 点的就是当前选中的会话：仍在看管家对话 → 标记已读、熄灭红点
               const snap = snapshotRef.current || snapshot;
               if (snap && snap.stewardId === sessionId) markStewardSeen();
+              scrollChatToBottom();
               return;
             }
             setInterrupt(false); setSearchModel('');
@@ -2993,6 +3113,8 @@ window.__ModuleLoader__.load({
             if (snapNow && snapNow.stewardId === sessionId) markStewardSeen();
             activeTurnRef.current = '';
             setActiveTurn('');
+            showToBottomRef.current = false;
+            setShowToBottom(false);
             detailSeqRef.current += 1;
             detailQueryRef.current = { turns: 30, includeTools: false };
             setDetail(null);
@@ -3016,6 +3138,8 @@ window.__ModuleLoader__.load({
             setTab('list');
             activeTurnRef.current = '';
             setActiveTurn('');
+            showToBottomRef.current = false;
+            setShowToBottom(false);
             setDetail(null);
             setDetailError(null);
             setDetailLoading(false);
@@ -3781,6 +3905,7 @@ window.__ModuleLoader__.load({
             chatStickRef.current = false;
             chatForceRef.current = false;
             setDetailTurns(next);
+            syncToBottom(chatBodyRef.current);
             const sid = selectedRef.current;
             if (sid !== null) void loadDetail(sid, { turns: next, includeTools: showTools });
           };
@@ -3957,6 +4082,7 @@ window.__ModuleLoader__.load({
             const el = chatBodyRef.current;
             if (!el) return;
             if (chatAutoScroll(chatStickRef.current, chatForceRef.current)) scrollChatToBottom();
+            syncToBottom(el);
           }, [selected, tab, activeDetail, optimistic, visibleTurns.length, showTools]);
 
           // 0.3.10：顶部「加载更多之前的上下文」回来后，把视口锚定在原来看的那一轮
@@ -3967,13 +4093,20 @@ window.__ModuleLoader__.load({
             if (!el) return;
             chatOlderRef.current = null;
             el.scrollTop = Math.max(0, el.scrollHeight - pending.height + pending.top);
+            syncToBottom(el);
           }, [activeDetail]);
 
           React.useEffect(()=>{
             const rail=chatBodyRef.current?.querySelector?.('.stw-turn-rail');
             const dot=rail?.querySelector?.('[aria-pressed=true]');
-            if(dot && (dot.offsetTop<rail.scrollTop || dot.offsetTop+dot.offsetHeight>rail.scrollTop+rail.clientHeight))
-              rail.scrollTop=Math.max(0,dot.offsetTop-rail.clientHeight/2);
+            // 参照 DSH：仅在 active 刻度越过两端 24px 淡出带时把它滚回轨道中央。
+            if(!dot || typeof rail.scrollTop !== 'number') return;
+            if(!(Number(rail.clientHeight) > 0)) return;
+            const center = Number(dot.offsetTop) + Number(dot.offsetHeight) / 2;
+            const topFade = Number(rail.scrollTop) + 24;
+            const bottomFade = Number(rail.scrollTop) + Number(rail.clientHeight) - 24;
+            if (center < topFade || center > bottomFade)
+              rail.scrollTop=Math.max(0,center - Number(rail.clientHeight)/2);
           },[activeTurn,visibleTurns.length]);
           // ───────────── 渲染：小组件（普通函数，不是新组件类型，不会丢状态） ─────────────
 
@@ -4682,46 +4815,100 @@ window.__ModuleLoader__.load({
           const jumpToTurn = (key) => {
             activeTurnRef.current = key;
             setActiveTurn(key);
-            if (typeof document === 'undefined' || !document.querySelectorAll) return;
-            let nodes;
-            try { nodes = document.querySelectorAll('[data-turn-key]'); } catch (_err) { return; }
-            for (const node of nodes) {
-              if (node && node.getAttribute && node.getAttribute('data-turn-key') === key) {
-                try { node.scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (_err) { node.scrollIntoView(); }
+            chatForceRef.current = false;
+            const el = chatBodyRef.current;
+            if (!el || typeof el.querySelectorAll !== 'function') return;
+            let targetNode = null;
+            let nodes = null;
+            try { nodes = el.querySelectorAll('[data-turn-key]'); } catch (_err) { return; }
+            if (!nodes) return;
+            for (const node of Array.isArray(nodes) ? nodes : Array.from(nodes)) {
+              if (node && typeof node.getAttribute === 'function' && node.getAttribute('data-turn-key') === key) {
+                targetNode = node;
                 break;
               }
+            }
+            if (!targetNode) return;
+            // 参照 DSH：只按当前滚动容器计算目标位置，不调用全局 scrollIntoView 滚外层页面。
+            const targetTop = turnScrollTarget(el, targetNode, 24);
+            if (targetTop !== null) el.scrollTop = targetTop;
+            const atBottom = isChatAtBottom(el, CHAT_BOTTOM_THRESHOLD);
+            chatStickRef.current = atBottom;
+            syncToBottom(el);
+            // 对齐参照 DSH acceptNavigation：高亮落在实际滚到的轮次（底部被夹紧时 → 最新轮），
+            // 但跳转本身不抢走跟尾（followingTail 由是否贴底决定）。
+            const landed = atBottom ? lastTurnFromScroll(el) : activeTurnFromScroll(el, chatReadingThreshold(el));
+            if (landed) {
+              activeTurnRef.current = landed;
+              setActiveTurn(landed);
             }
           };
 
           const renderTurnRail = () => {
-            if (visibleTurns.length === 0) return null;
+            // 与 DSH 原生 TurnNavigator 一致：少于两轮不显示导航轨道。
+            if (visibleTurns.length < 2) return null;
             // 用户发起的轮次标红：用解析后的原始轮次判断（简洁/详细模式都不影响）
             const userTurnKeys = new Set();
             for (const turn of visibleTurns) {
               const hasUser = (Array.isArray(turn.blocks) ? turn.blocks : []).some((block) => block && block.kind === 'user');
               if (hasUser) userTurnKeys.add(turn.turn === null || turn.turn === undefined ? 'raw' : turn.turn);
             }
-            // 0.3.10：滚动高亮时 activeTurn 为空或已不在当前可见轮里，就默认高亮第一个可见轮
+            // 0.3.10：滚动高亮时 activeTurn 为空或已不在当前可见轮里，默认高亮最新一轮（DSH 初始落点）。
             const visibleKeys = visibleTurns.map((turn, ti) => turnKeyOf(turn, ti));
             let effectiveActive = activeTurn;
-            if (!visibleKeys.includes(effectiveActive) && visibleKeys.length > 0) effectiveActive = visibleKeys[0];
-            return h('div', { className: 'stw-turn-rail', role: 'navigation', 'aria-label': t('turnRail') },
-              visibleTurns.map((turn, ti) => {
+            if (!visibleKeys.includes(effectiveActive) && visibleKeys.length > 0) effectiveActive = visibleKeys[visibleKeys.length - 1];
+            // 预览气泡对齐到被悬停/聚焦的刻度：按钮 offsetTop 已含轨道内边距，再减去轨道自身的滚动量。
+            const previewCenterOf = (event, ti) => {
+              const btn = event && event.currentTarget;
+              const host = btn && btn.parentElement;
+              const base = btn && typeof btn.offsetTop === 'number'
+                ? Number(btn.offsetTop) + (Number(btn.offsetHeight) || 10) / 2
+                : 6 + ti * 10 + 5;
+              const scroll = host && typeof host.scrollTop === 'number' ? Number(host.scrollTop) || 0 : 0;
+              return base - scroll;
+            };
+            const railNodes = visibleTurns.map((turn, ti) => {
                 const key = turnKeyOf(turn, ti);
                 const tid = turn.turn === null || turn.turn === undefined ? 'raw' : turn.turn;
                 const isUser = userTurnKeys.has(tid);
                 const active = effectiveActive === key;
+                const turnNumber = String(turn.turn ?? ti + 1);
+                const preview = (turn.blocks.find(b=>b.kind==='user')?.text || '');
+                const assistantText = (turn.blocks.find(b=>b.kind==='assistant')?.text || '').replace(/\s+/g, ' ').trim();
                 return h('button', {
                   key: 'dot-' + key,
                   type: 'button',
                   className: 'stw-turn-dot' + (isUser ? ' stw-turn-dot-user' : '') + (active ? ' stw-turn-dot-active' : ''),
-                  'aria-label': t('turnJump') + (isUser ? ' · ' + t('turnUserMark') : ''),
+                  'aria-label': fmt(t('turnJump'), { turn: turnNumber }) + (isUser ? ' · ' + t('turnUserMark') : ''),
                   'aria-pressed': active ? 'true' : 'false',
-                  title: (turn.blocks.find(b=>b.kind==='user')?.text || t('turnJump')).slice(0,90),
+                  'aria-current': active ? 'true' : undefined,
+                  title: (fmt(t('turnTitle'), { n: turnNumber }) + (preview ? ' · ' + preview : '')).slice(0,120),
+                  onPointerEnter: (event) => setRailPreview({ index: ti, center: previewCenterOf(event, ti) }),
+                  onPointerLeave: () => setRailPreview((prev) => (prev && prev.index === ti ? null : prev)),
+                  onFocus: (event) => setRailPreview({ index: ti, center: previewCenterOf(event, ti) }),
+                  onBlur: () => setRailPreview((prev) => (prev && prev.index === ti ? null : prev)),
                   onClick: () => jumpToTurn(key),
-                }, h('span', { className: 'stw-turn-dot-inner', 'aria-hidden': true }, String(turn.turn ?? ti + 1)));
-              }),
-            );
+                }, h('span', { className: 'stw-turn-dot-inner', 'aria-hidden': true }, turnNumber));
+              });
+            const previewIndex = railPreview && Number.isInteger(railPreview.index) ? railPreview.index : -1;
+            const previewTurn = previewIndex >= 0 && previewIndex < visibleTurns.length ? visibleTurns[previewIndex] : null;
+            let previewNode = null;
+            if (previewTurn) {
+              const prompt = (previewTurn.blocks.find(b=>b.kind==='user')?.text || '').replace(/\s+/g, ' ').trim();
+              const response = (previewTurn.blocks.find(b=>b.kind==='assistant')?.text || '').replace(/\s+/g, ' ').trim();
+              const promptNode = h('div', { className: 'stw-rail-preview-prompt' },
+                (prompt || fmt(t('turnTitle'), { n: String(previewTurn.turn ?? previewIndex + 1) })).slice(0, 160));
+              previewNode = h('div', {
+                className: 'stw-rail-preview', role: 'tooltip',
+                style: { top: (Number.isFinite(railPreview.center) ? railPreview.center : 6 + previewIndex * 10 + 5) + 'px' },
+              }, promptNode, response ? h('div', { className: 'stw-rail-preview-response' }, response.slice(0, 300)) : null);
+            }
+            return h('div', { className: 'stw-turn-rail-wrap' },
+              h('div', {
+                className: 'stw-turn-rail', role: 'navigation', 'aria-label': t('turnRail'),
+                onPointerLeave: () => setRailPreview(null),
+              }, railNodes),
+              previewNode);
           };
 
           // 0.3.5：子会话往来挂在「触发它的管家气泡」上，而不是单独成块。
@@ -5177,14 +5364,26 @@ window.__ModuleLoader__.load({
                   isSteward ? h('span', { className: 'stw-badge', style: { color: 'var(--dsw-alias-brand-primary)' } }, t('stewardBadge')) : null,
                   h('span', { className: 'stw-space' }),
                   h('button', { type: 'button', className: 'stw-btn', disabled: busy || refreshing, onClick: () => { void refresh({ force: true }); } }, t('refresh')))),
-              h('div', { className: 'stw-detail-body', ref: chatBodyRef, onScroll: onChatScroll },
-                detailError !== null ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' },
-                  h('div', null, t('detailLoadFail') + String(detailError)),
-                  h('div', { className: 'stw-row', style: { marginTop: '6px' } },
-                    h('button', { type: 'button', className: 'stw-btn', onClick: retryDetail }, t('retry')))) : null,
-                detailLoading && !detailIsForSelected ? h('div', { className: 'stw-note', role: 'status' }, t('loadingDetail')) : null,
-                renderAttention(),
-                transcriptBlock),
+              h('div', { className: 'stw-chat-stage' },
+                h('div', { className: 'stw-detail-body', ref: chatBodyRef, onScroll: onChatScroll },
+                  detailError !== null ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' },
+                    h('div', null, t('detailLoadFail') + String(detailError)),
+                    h('div', { className: 'stw-row', style: { marginTop: '6px' } },
+                      h('button', { type: 'button', className: 'stw-btn', onClick: retryDetail }, t('retry')))) : null,
+                  detailLoading && !detailIsForSelected ? h('div', { className: 'stw-note', role: 'status' }, t('loadingDetail')) : null,
+                  renderAttention(),
+                  transcriptBlock),
+                showToBottom ? h('div', { className: 'stw-to-bottom-slot' },
+                  h('button', {
+                    type: 'button', className: 'stw-to-bottom',
+                    'aria-label': t('toBottom'), title: t('toBottom'),
+                    onClick: returnToBottom,
+                  }, h('svg', {
+                    width: 16, height: 16, viewBox: '0 0 16 16', 'aria-hidden': true, focusable: 'false',
+                  }, h('path', {
+                    d: 'M3.5 6l4.5 4.5L12.5 6',
+                    fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round',
+                  })))) : null),
               composer);
           };
 
@@ -5348,6 +5547,11 @@ window.__ModuleLoader__.load({
             try { return JSON.parse(globalThis.localStorage.getItem('stw.rates') || '{}') || {}; }
             catch { return {}; }
           });
+          // 0.7.1：对话页新增状态必须追加在所有既有 hooks 之后，避免移动测试依赖的固定槽位。
+          const [showToBottom, setShowToBottom] = React.useState(false);
+          const showToBottomRef = React.useRef(false);
+          showToBottomRef.current = showToBottom;
+          const [railPreview, setRailPreview] = React.useState(null);
           const renderUsage = (usage) => {
             if (!usage?.length) return h('span',{className:'stw-hint'},'暂无用量记录');
             const data = usage.map(row => {
@@ -5941,7 +6145,7 @@ window.__ModuleLoader__.load({
           flattenTree, questionKey, modelOptionsFromCatalog,
           mergeSnapshot, pickNextSelected, turnsOfDetail, formatDiagnostic, isReadOnlyAccess,
           isChatAtBottom, chatDistanceToBottom, chatAutoScroll, lastAssistantSignature, stewardUnreadState, CHAT_BOTTOM_THRESHOLD,
-          activeTurnFromScroll,
+          activeTurnFromScroll, chatReadingThreshold, lastTurnFromScroll, turnScrollTarget,
           matchOutlineHeading, parseOutlineSections, OUTLINE_SECTION_DEFS,
           refreshSidebarUnread, SidebarTrailing, iconUnread, sidebarView, sidebarCheck,
           autoStewardSelection,
