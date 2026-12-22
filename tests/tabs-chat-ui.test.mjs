@@ -250,7 +250,7 @@ test('0.3.4 客户端：聊天式气泡——用户靠右、管家靠左带头�
   assert.equal(userRows.length, 2)
   assert.equal(assistantRows.length, 3)
   assert.equal(byClass(tree, (c) => c.includes('stw-msg-who')).length, 0, '不应再显示「用户 / 助手」昵称行')
-  assert.equal(texts(tree).some((line) => line.includes('👤') || line.includes('助手 ·')), false, '聊天区不显示昵称')
+  assert.equal(texts([...userRows,...assistantRows]).some((line) => line.includes('👤') || line.includes('助手 ·')), false, '聊天区不显示昵称')
   // 管家消息旁有头像（本测试头像是图片地址）
   const avatarImgs = byClass(tree, (c) => c.includes('stw-msg-avatar')).map((node) => byType(node, 'img')[0]).filter(Boolean)
   assert.equal(avatarImgs.length, 3, '三条管家消息都应带头像')

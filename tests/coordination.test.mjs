@@ -180,3 +180,74 @@ test('强制汇总使用未落盘的主会话及子代理可见文字',async()=>
   assert.match(material,/主会话进行中/)
   assert.match(material,/子代理构建中/)
 })
+
+import {recentChat} from '../dsh-steward/lib/observe.js'
+import {renderDetailParts} from '../dsh-steward/lib/feishu.js'
+import {createTools} from '../dsh-steward/lib/tools.js'
+
+test('旧式 waterfall 和定时等待直接返回，原生端先回答也会清理队列和待办',async()=>{
+  const {inbox,ops,answered}=fixture()
+  const req={agent:{id:'a'},questions:[question],wait:{callId:'legacy'}}
+  const waiting=inbox.waterfall(req,()=>new Promise(()=>{}))
+  await settle()
+  const snap=await ops.snapshot()
+  assert.equal(snap.rows.find(r=>r.sessionId==='a').status,'needs-you')
+  assert.equal(snap.memos.filter(m=>m.dynamic).length,1)
+  assert.match(snap.stewardOutline,/选择布局/)
+  assert.match(snap.summary.rows[0].decisions,/选择布局/)
+  const answers=[{id:'q',selected:[],custom:'分栏'}]
+  await ops.handle('answer',{sessionId:'a',callId:'legacy',answers})
+  assert.deepEqual(await waiting,{answers})
+  assert.equal(answered.length,0)
+  assert.equal((await ops.snapshot()).memos.length,0)
+  const native=await inbox.waterfall({...req,wait:{callId:'other',timed:true}},async()=>({answers}))
+  assert.deepEqual(native,{answers})
+  assert.equal(inbox.current().length,0)
+  const outside=await inbox.waterfall({...req,agent:{id:'outside'}},async()=>42)
+  assert.equal(outside,42)
+})
+
+test('活跃定时巡查与运行中后台进程按时间排序，不把无主进程算到当前会话',async()=>{
+  const {services,ops}=fixture()
+  services.sessionController.list=async()=>({items:[{sessionId:'a',updatedAt:200},{sessionId:'b',updatedAt:300}]})
+  services.jobs={list:async()=>[{owner:'a',status:'running'},{status:'running'}]}
+  services.schedule={catalog:async()=>[{status:'active',kind:'every',target:{sessionId:'b'}}]}
+  const rows=(await ops.snapshot()).rows
+  assert.deepEqual(rows.map(r=>[r.sessionId,r.status,r.background]),[['b','working','定时监控'],['a','working','后台进程']])
+  services.schedule.catalog=async()=>[]
+  assert.deepEqual((await ops.snapshot()).rows.map(r=>r.status),['working','idle'])
+})
+
+test('飞书回看只按最近五个 AI 气泡计数，排除定时提示、工具与推理',()=>{
+  const events=[]
+  for(let i=0;i<7;i++) {
+    events.push({type:'user/message',data:{content:'用户任务'+i}},
+      {type:'user/message',data:{content:'reminders_json: [{"reminder_prompt":"内部指令"}]'}},
+      {type:'tool/result',data:{message:{content:'内部工具'}}},
+      {type:'assistant/message',data:{message:{content:[{type:'thinking',text:'内部推理'},{type:'text',text:'正文'+i}]}}})
+  }
+  const parts=renderDetailParts({transcript:recentChat(events)})
+  assert.equal(parts.length,6)
+  assert.match(parts[1],/用户任务6.*\n.*\n.*正文6/)
+  assert.doesNotMatch(parts.join(''),/内部|reminders_json|正文1|用户任务0/)
+  assert.match(parts.at(-1),/用户任务2/)
+})
+
+test('创建会话须明确给出工作目录并由用户确认，确认单不可复用',async()=>{
+  const {deps,services,ledger}=fixture()
+  const requests=new Map(),defs=[],created=[]
+  const ctx=deps.getCtx()
+  ctx.tools={register(def){defs.push(def);return ()=>{}}}
+  services.sessionController.create=async request=>{created.push(request);return {sessionId:'new'}}
+  createTools({...deps,getCtx:()=>ctx,requests})
+  const create=defs.find(d=>d.name==='steward_create_session')
+  await assert.rejects(create.execute({title:'无目录'}))
+  await create.execute({cwd:process.cwd(),title:'助手',assistant:true})
+  assert.equal(created.length,0)
+  const ops=createOps({...deps,requests})
+  const id=[...requests.keys()][0]
+  assert.equal((await ops.handle('session.confirm',{id,accept:true})).ok,true)
+  assert.equal((await ops.handle('session.confirm',{id,accept:true})).ok,false)
+  assert.equal(ledger.state.watch.new.tag,'管家助手')
+  assert.equal(created.length,1)
+})

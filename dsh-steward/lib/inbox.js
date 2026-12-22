@@ -26,6 +26,7 @@ export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
   const owner=()=>state().settings.stewardId
   const current=()=> (state().questions||[]).filter(q=>q.owner===owner() && (q.root===owner() || Object.hasOwn(state().watch,q.root)))
   const find=(sid,cid)=>current().find(q=>q.key===key(sid,cid))
+  const waits=new Map()
   const deciding=new Set(), sending=new Set(), candidates=new Map()
   let timer, scanTimer, scanning=false, stopped=false, pushing=false
   const warn=err=>logger?.warn?.('管家提问：'+err.message)
@@ -63,7 +64,11 @@ export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
     sending.add(item.key)
     try {
       let result
-      if(item.delegated) {
+      const wait=waits.get(item.key)
+      if(wait) {
+        if(!wait.resolve({answers})) return {status:'stale',message:'原提问已关闭'}
+        result={status:'answered',message:'已交还给正在等待的会话'}
+      } else if(item.delegated) {
         const content=[{type:'text',text:'[总管家转交 · '+source+'回答] '+item.text+'\n'+JSON.stringify(answers)}]
         await ctx.get('subagents').prompt({requestId:item.token,childSessionId:item.sessionId,delivery:'queue',content},NO_ABORT_SIGNAL)
         result={status:'answered',message:'已转交子代理'}
@@ -90,7 +95,7 @@ export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
     } finally {sending.delete(item.key)}
   }
   async function decide(item) {
-    if(stopped || !owner() || !state().settings.autoDecision || item.pending || deciding.has(item.key) ||
+    if(item.questions.some(q=>q.intent?.kind==='approval') || stopped || !owner() || !state().settings.autoDecision || item.pending || deciding.has(item.key) ||
        now()-item.at<HOUR || item.state!=='continued' || item.retryAt>now()) return
     deciding.add(item.key)
     try {
@@ -131,7 +136,7 @@ export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
     const ctx=getCtx(),sid=row.sessionId,chief=owner()
     const {questions,settled,available}=await readDecisionProjections(ctx,sid)
     for(const item of current().filter(q=>q.sessionId===sid && !q.delegated)) {
-      if(sending.has(item.key)) continue
+      if(sending.has(item.key) || waits.has(item.key)) continue
       const active=questions.find(q=>q.callId===item.callId)
       if(settled.includes(item.callId) || (available && !active && now()-item.at>30000)) {
         await finish(item,{status:'stale'},[],'宿主','问题已关闭')
@@ -149,6 +154,7 @@ export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
       if(chief!==owner() || stopped) return
       await ledger.mutate(s=>{
         s.questions||=[]
+        if(find(sid,hit.callId)) return
         s.questions.push({...hit,token:randomUUID(),owner:chief,root:row.root,key:id,sessionId:sid,name,context,
           at:candidate?.at || hit.at || now()})
         s.questions.sort((a,b)=>a.at-b.at)
@@ -193,11 +199,108 @@ export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
     } else return
     if(!scanTimer) scanTimer=setTimeout(()=>{scanTimer=null;void scan().catch(warn)},300)
   }
+  // 同时保留宿主的原生交互。首个回答获胜，只取消本次请求的另一个等待方。
+  async function waterfall(req,next) {
+    const sid=req?.agent?.session?.id || req?.agent?.id
+    const questions=req?.questions
+    if(stopped || !sid || !Array.isArray(questions) || !questions.length || questions.some(q=>!q.id || !q.question || q.intent?.kind==='approval')) return next()
+    const s=state()
+    const root=sid===owner() || Object.hasOwn(s.watch,sid) ? sid : null
+    if(!root) return next()
+    const match=[...candidates.values()].find(c=>c.sessionId===sid && !waits.has(key(sid,c.callId)) &&
+      c.questions[0]?.question===questions[0].question)
+    const callId=req.wait?.callId || req.callId || match?.callId || req.timeout?.id || randomUUID()
+    const id=key(sid,callId)
+    if(waits.has(id)) return next()
+    const signal=req.signal
+    if(signal?.aborted) throw signal.reason
+    const native=new AbortController()
+    const at=match?.at || now()
+    let done=false,resolve,reject
+    const response=new Promise((ok,fail)=>{resolve=ok;reject=fail})
+    const claim=value=>{if(done)return false;done=true;resolve(value);return true}
+    const cancel=err=>{if(!done){done=true;reject(err)}}
+    const abort=()=>cancel(signal.reason || new Error('问题已取消'))
+    signal?.addEventListener('abort',abort,{once:true})
+    waits.set(id,{resolve:claim,cancel})
+    let item=find(sid,callId)
+    const row=s.watch[sid]
+    const content={owner:owner(),sessionId:sid,key:id,root,questions,kind:'question',callId,
+      name:tagged(row?.tag,row?.alias || req.agent?.session?.title || sid),at,state:'continued',waterfall:true,
+      text:questions.map(q=>q.question).join(' / '),context:questions.map(q=>q.detail).filter(Boolean).join('\n')}
+    if(!item) item={...content,token:randomUUID()}
+    const entry=item
+    const saved=ledger.mutate(db=>{
+      db.questions||=[]
+      Object.assign(entry,content)
+      if(!db.questions.includes(entry)) db.questions.push(entry)
+      db.questions.sort((a,b)=>a.at-b.at)
+    })
+    const present=async()=>{
+      await saved
+      const detail=entry.context?null:await buildDetail(getCtx(),sid,{turns:2})
+      const title=row?.alias || await readTitle(getCtx(),sid,sid)
+      if(done) return
+      await ledger.mutate(()=>{
+        entry.name=tagged(row?.tag,title)
+        entry.context ||= detail.transcript.flatMap(t=>t.blocks).filter(b=>['user','assistant'].includes(b.kind)).map(b=>b.text).join('\n').slice(-600)
+      })
+      if(req.timeout?.id) try {getCtx().get('userQuestions')?.holdTimeout?.(req.agent,req.timeout.id)} catch(err) {warn(err)}
+      void pushHead()
+      if(entry.pending) void submit(entry,entry.pending).catch(warn)
+    }
+    void present().catch(warn)
+    try {
+      // Cordis 传递相同的请求对象。合并取消信号，让面板作答后原生卡片也能关闭。
+      try {req.signal=signal ? AbortSignal.any([signal,native.signal]) : native.signal} catch {}
+      Promise.resolve().then(next).then(value=>{if(value?.answers)claim(value)},err=>{
+        if(err?.code!=='NO_PROVIDER') cancel(err)
+      })
+      const value=await response
+      if(!sending.has(id) && current().includes(entry)) await finish(entry,{status:'answered'},value.answers,'用户','DSH 原生回答')
+      return value
+    } finally {
+      waits.delete(id)
+      candidates.delete(id)
+      signal?.removeEventListener('abort',abort)
+      native.abort()
+      try {req.signal=signal} catch {}
+      if(!sending.has(id) && current().includes(entry)) {
+        if(req.wait?.timed && signal?.aborted) await ledger.mutate(()=>{entry.waterfall=false;entry.state='open'})
+        else await finish(entry,{status:'stale'},[],'宿主','原始提问已结束')
+      }
+    }
+  }
+
+  function install(ctx) {
+    const off=ctx.on('user-questions/request',waterfall,{global:true,prepend:true})
+    let restore
+    function legacy(service) {
+      if(restore || !service?.ask || service.askTimed) return
+      const original=service.ask
+      const descriptor=Object.getOwnPropertyDescriptor(service,'ask')
+      function ask(req) {
+        const next=()=>original.call(this,req)
+        return req?.timeoutMs!==undefined ? next() : waterfall(req,next)
+      }
+      try {service.ask=ask} catch {return}
+      restore=()=>{
+        if(service.ask!==ask) return
+        if(descriptor) Object.defineProperty(service,'ask',descriptor)
+        else delete service.ask
+      }
+    }
+    try {legacy(ctx.get('userQuestions',false))} catch {}
+    const unwatch=ctx.on('internal/service',(name,service)=>{if(name==='userQuestions')legacy(service)},{global:true})
+    return ()=>{off?.();unwatch?.();restore?.();for(const wait of waits.values()) wait.cancel(new Error('管家插件已卸载'))}
+  }
+
   function start() {
+    for(const q of current()) if(q.waterfall && !waits.has(q.key)) { q.waterfall=false; q.state='open' }
     void scan().catch(warn)
     timer=setInterval(()=>void scan().catch(warn),15000)
     timer.unref?.()
     return ()=>{stopped=true;clearInterval(timer);clearTimeout(scanTimer)}
   }
-  return {start,event,current,find,submit,scan,decide}
+  return {start,event,current,find,submit,scan,decide,waterfall,install}
 }

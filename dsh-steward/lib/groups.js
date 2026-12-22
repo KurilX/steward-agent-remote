@@ -12,9 +12,10 @@ function validTag(name) {
 
 export async function changeGroups(ledger,input) {
   await ledger.mutate(s=>{
-    const tags = new Set(s.settings.tags || [])
+    const tags = new Set(['管家助手',...(s.settings.tags || [])])
     if (input.action==='create') tags.add(validTag(input.name))
     else if (input.action==='delete') {
+      if (input.name==='管家助手') throw Error('管家助手是固定标签')
       if (!tags.delete(validTag(input.name))) throw Error('找不到标签')
       for (const item of s.memos||[]) if(item.tag===input.name) item.tag=''
       for (const row of Object.values(s.watch)) if (row.tag===input.name) row.tag=''
@@ -49,7 +50,7 @@ export async function suggestGroups(ctx,ledger) {
       const detail=await buildDetail(ctx,e.sessionId,{turns:2})
       data.push({index:data.length,name:name.slice(0,100),tag:e.tag,excerpt:detail.text.slice(-320)})
     }
-    const tags=[...new Set([...(settings.tags || []),...suggestions.map(x=>x.tag)])]
+    const tags=[...new Set([...(settings.tags || []),...suggestions.map(x=>x.tag)])].filter(t=>t!=='管家助手')
     let raw=''
     for await(const chunk of meteredStream(resolveLlmService(ctx),{
       ...route,maxTokens:1800,signal:AbortSignal.timeout(60000),
@@ -59,7 +60,7 @@ export async function suggestGroups(ctx,ledger) {
     const parsed=JSON.parse(raw.replace(/^`{3}(json)?|\s*`{3}$/gi,'').trim())
     for(const item of parsed) {
       const row=Number.isInteger(item?.index) && batch[item.index]
-      if(!row || !item.tag || suggestions.some(s=>s.sessionId===row.sessionId)) continue
+      if(!row || row.tag==='管家助手' || !item.tag || item.tag.trim()==='管家助手' || suggestions.some(s=>s.sessionId===row.sessionId)) continue
       suggestions.push({sessionId:row.sessionId,tag:validTag(item.tag),reason:String(item.reason||'').slice(0,150)})
     }
   }

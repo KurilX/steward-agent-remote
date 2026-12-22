@@ -12,6 +12,7 @@
 
 import { buildRows, NO_ABORT_SIGNAL } from './observe.js'
 import { generationConfig } from './generation.js'
+import { liveRows } from './activity.js'
 import { generateOutline } from './outline.js'
 import { generateSessionSummaries } from './summary.js'
 
@@ -139,7 +140,9 @@ export function createAutoDigest({ getCtx, ledger, logger, debounceMs = AUTO_DIG
       const entries = Object.values(ledger.snapshot().watch ?? {}).filter(e => e.sessionId !== stewardId)
       if (entries.length > 0) {
         const rows = await buildRows(ctx, entries)
+        liveRows(rows,state)
         const targets = rows.map((row) => ({
+          pendingSummary:row.pendingSummary,
           sessionId: row.sessionId,
           display: row.display || row.sessionId,
           status: row.status,

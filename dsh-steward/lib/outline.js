@@ -5,7 +5,8 @@
 
 import { generationConfig } from './generation.js'
 import { meteredStream } from './usage.js'
-import { buildDetail, detectAttention, readTitle, clip, readModelCatalog, NO_ABORT_SIGNAL } from './observe.js'
+import { liveRows } from './activity.js'
+import { buildRows, buildDetail, detectAttention, readTitle, clip, readModelCatalog, NO_ABORT_SIGNAL } from './observe.js'
 
 const OUTLINE_TIMEOUT_MS = 60_000
 const OUTLINE_SYSTEM_PROMPT = [
@@ -211,13 +212,15 @@ export async function outlineInput(ctx, sessionId, state) {
   }
   const entries = Object.values(state.watch || {}).filter(e => e.sessionId !== sessionId).sort((a,b)=>(a.tag||'').localeCompare(b.tag||''))
   if (!entries.length) throw new Error('请先添加需要整理提纲的常用会话')
+  const ordered=liveRows(await buildRows(ctx,entries),state)
   const budget = Math.floor(6000 / entries.length)
   const parts = []
-  for (const entry of entries) {
-    const name = entry.alias || await readTitle(ctx, entry.sessionId, entry.sessionId)
+  for (const entry of ordered) {
+    const name=entry.display
     const detail = await buildDetail(ctx, entry.sessionId, { turns: 4 })
     const prefix = '【' + (entry.tag ? entry.tag+' / ' : '') + name.slice(0, Math.min(60, Math.floor(budget / 3))) + '】'
-    parts.push(prefix + detail.text.slice(-Math.max(1, budget - prefix.length - 1)))
+    const status=entry.status+' '+entry.pendingSummary.join(' / ').slice(0,Math.floor(budget/3))
+    parts.push(prefix+status+detail.text.slice(-Math.max(1,budget-prefix.length-status.length-1)))
   }
   const hint = entries.some(e=>e.tag) ? '各节内按标签归类，保留【标签 / 项目名】并将同标签项目相邻排列。\n' : ''
   return { detail: { text: hint+parts.join('\n').slice(0,6000-hint.length), turns: [] }, attention: [] }

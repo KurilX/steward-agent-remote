@@ -282,7 +282,7 @@ test('0.3.13 自动生成：生成期间用户手动生成了汇总 → 不覆�
 test('0.3.13 设置 op：settings.autoDigest 切换开关并写审计，快照返回已落库的 summary', async () => {
   const ledger = createLedgerStub({
     settings: { stewardId: STEWARD },
-    watch: { [STEWARD]: { sessionId: STEWARD, order: 0, pinned: true } },
+    watch: { [STEWARD]: { sessionId: STEWARD, order: 0, pinned: true },[CHILD]:{sessionId:CHILD} },
     digest: { summary: { rows: [{ sessionId: STEWARD, situation: '管家内容' }, { sessionId: CHILD, situation: '已存汇总' }], generatedAt: '2026-12-17T10:00:00.000Z', generatedBy: 'auto' } },
   })
   const ops = createOps({

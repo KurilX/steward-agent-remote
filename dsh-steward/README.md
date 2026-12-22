@@ -77,7 +77,7 @@
 
 **从仓库安装**：仓库根目录已有 DSH bundle 清单，在 DSH 插件页「添加插件」输入 `github:KurilX/steward-agent-remote` 即可，不需要再写 `#path:/dsh-steward`。也可以使用 `git+https://github.com/KurilX/steward-agent-remote.git` 或 `https://github.com/KurilX/steward-agent-remote`。旧的子目录写法 `github:KurilX/steward-agent-remote#path:/dsh-steward` 仍可用。
 
-当前版本 **0.6.1**，适配 **DSH 0.3.0-rc.2**（`package.json` 的 `engines.dsh` 为 `^0.3.0-rc.2`；另外导出 `./client`、`./locale/*.json`、`./icon`）。
+当前版本 **0.7.0**，适配 **DSH 0.3.0-rc.2**（`package.json` 的 `engines.dsh` 为 `^0.3.0-rc.2`；另外导出 `./client`、`./locale/*.json`、`./icon`）。
 
 > **0.3.5 更新**：面板改成五个并行标签页——左侧「摘要 / 列表 / 对话」，右侧「更多 / 设置」；顶栏的「更多」折叠区移除，改为固定的「更多」页（导出总览图 / 现有分享链接 / 建议 / 手动添加会话）。对话页只留聊天与发送框：会话操作、元信息、头像、提纲、模型切换都搬到「设置」页；待答区只在真有提问 / 行动卡时出现。标签改为细下划线样式，气泡去边框（用户浅色靠右、管家透明纯文本靠左带头像）。子会话往来不再单独成块，追加到触发它的那一轮管家气泡里（仍只显示最新一轮的触发）。子会话完成后自动通知总管家（`turn/end` + `subagent/end`，合并窗口 / 冷却 / 去重 / 防循环，可用 `settings.autoNotify.enabled=false` 关闭）。提纲生成改为真实模型调用（`ctx.llm.stream`；优先会话当前模型，其次默认模型，失败给出可读原因）。
 
@@ -250,7 +250,7 @@ steward_outline({ action:'save', outline:'…', turnsCovered:N })
 - 0.4.5：任意自然语言回复在回传前都会排版一遍——GFM 管道表格（`| a | b |` + `|---|`）改写成每行「首列 + `· 列名：内容`」的分条列表（飞书卡片和纯文本都不渲染管道表格）；`[说明](D:\...)`、`[说明](file://...)` 这类指向本机的链接改成「说明（路径）」纯文本，`http(s)` 外链保持可点；含标题 / 列表 / 粗体 / 表格 / 外链的回复改发互动卡片（「总管家回复」），卡片被拒自动回退纯文本。超过 2 万字的回复仍直接发纯文本，避免分卡截断。
 - 所有指令与按钮都走与网页面板同一套 `ops`（`snapshot` / `detail` / `answer` / `decide` / `ask` / `model.set` / `watch.*` / `summary` / `image.render`），写操作照常记审计。
 
-**卡片与回退**：面板按飞书卡片 JSON 约 24KB 预算分卡（飞书单卡超限会被拒），单段过长会截断并注明，最多 6 张，按钮挂在最后一张；卡片被拒时退回纯文本分片发送，不丢内容。总览图走 `im.image.create` 上传发图片消息，拿不到 PNG 时给文件路径。
+**卡片与回退**：按 UTF-8 预算分块并校验完整请求。正文按需翻页，拒卡可续读。看会话只展示最近五条可见 AI 回复和用户消息。
 
 **凭据与依赖**：App Secret 只写入宿主 `credentials` 记录（key `steward/feishu`，`grant` 记录）；宿主没有 credentials 服务时降级写到 `$DSH_HOME/state/dsh-steward/feishu-secret.json`（尽量设为仅本人可读）。Secret 不进台账、不进快照、不进日志与错误消息。飞书 SDK 不是本插件的 package 依赖，运行时用 `createRequire` 从 DSH profile 根目录解析（当前 profile 的 `@larksuiteoapi/node-sdk` 可用）；找不到时面板显示「没有飞书 SDK」且推送按钮禁用。未在真实飞书应用上做端到端验证，第一次接入请按上面的步骤实际绑定后确认。
 
@@ -285,7 +285,7 @@ steward_outline({ action:'save', outline:'…', turnsCovered:N })
 - **子会话往来**保留所查看窗口内每一轮的发送与返回；`latestOnly` 只是显式参数，面板不再只显示最新一轮。回复按「本次发送之后、下一次发送之前」的区间截取；子会话还没回复时卡片显示「暂无回复」。
 - 状态来自会话元数据；实时通道可用时即时推送，降级轮询时最多滞后约 2 秒。
 - **手机上的面板**依赖 Liveshare viewer 是否加载同一份 `client.js` 并渲染插件槽位；这需要真实分享后在手机端确认，本仓库的自动化只做到协议/注册与客户端逻辑的 stub 验证，不等于端到端验收。
-- **轮次**默认读最近 20 轮，对话顶部「加载更多之前的上下文」每次 +20 直到 500 轮（受宿主读取保护上限约束）。
+- **轮次**默认读最近 30 轮，对话顶部「加载更多之前的上下文」每次 +30 直到 500 轮（受宿主读取保护上限约束）。
 - **总览图**：宿主没有 `officeKit.renderImages` 时只能生成 HTML，面板会用警告色说明这是降级，不冒充 PNG。
 - **面板「打开会话」**需要宿主提供 `uiWorkspace.openSession`；手机端通常没有，按钮会禁用并说明。
 - **飞书通道**依赖 profile 里装有 `@larksuiteoapi/node-sdk` 且飞书应用已开启机器人能力与长连接事件订阅；应用被停用、长连接被平台断开或 App Secret 失效时面板状态显示「出错」并带可读原因，不静默失败。飞书卡片按钮回调返回 `{}`，实际执行与结果通过再发消息/卡片反馈，不是即时 toast；同一操作可能因用户连点产生重复反馈，但答题/行动卡本身按宿主 idempotency 与投影状态校验。

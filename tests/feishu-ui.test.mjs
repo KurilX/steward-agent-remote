@@ -393,7 +393,7 @@ test('0.4.2 客户端：更多页扫码区块——等待时展示二维码与�
   const start = byType(tree, 'button').find((node) => texts(node).join('') === '生成扫码二维码')
   assert.equal(start, undefined, '等待中不再显示「生成扫码二维码」')
   // 手动输入折叠在 details 里（降级入口保留）
-  const details = byType(tree, 'details')
+  const details = byType(tree, 'details').filter(node=>texts(node).join('').includes('手动填写 App ID'))
   assert.equal(details.length, 1, '手动输入放在折叠块里')
   assert.ok(texts(details[0]).some((line) => line.includes('手动填写 App ID / App Secret')))
   // 过期状态：给出重新生成与链接不出现

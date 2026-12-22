@@ -56,6 +56,7 @@ export function formatCompletionNotice(items) {
     const label = item.label && item.label !== item.sessionId ? `${item.label}（${item.sessionId}）` : item.sessionId
     const kind = item.reason && item.reason !== 'completed' ? `，结束原因 ${item.reason}` : ''
     lines.push(`- ${label}${kind}`)
+    if(item.tag==='管家助手') lines.push('助手已交回任务，请立即核验并向用户总结交付结果和下一步。')
   }
   return lines.join('\n')
 }

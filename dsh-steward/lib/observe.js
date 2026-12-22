@@ -2,6 +2,8 @@
 // 只读观察层：把宿主的一堆服务拼成「一行会话摘要」和「一段会话细节」。
 // 全部走只读 API（sessionQuery / sessionController 的读方法），绝不唤醒冷会话。
 
+import {activityOrder,backgroundReason,scheduleTargets} from './activity.js'
+
 const MAX_TEXT = 300
 const DEFAULT_DETAIL_BUDGET = 12000
 
@@ -14,6 +16,8 @@ const INJECTION_RE = new RegExp(`<(${INJECTION_TAGS})[^>]*>[\\s\\S]*?<\\/\\1>`, 
 // 旧时间线中可能只保存了注入的前半截，缺失闭标签时丢弃余下部分。
 export function cleanVisibleText(text) {
   return String(text ?? '').replace(INJECTION_RE, '')
+    .replace(/(?:^|\n)\s*(?:reminders_json|system_reminders_json)\s*[:：]\s*[\[{][^]*/i,'')
+    .replace(/<(think|thinking|reasoning)\b[^>]*>[^]*?(?:<\/\1>|$)/gi,'')
     .replace(/<system-reminder\b[^]*$/i, '').trim()
 }
 
@@ -158,6 +162,25 @@ export async function setSessionModel(ctx, sessionId, selection) {
   return { ok: true, kind: 'session', selected: result?.selected ?? body, note: '宿主同时更新了全局默认模型。' }
 }
 
+// 从末尾读到第五条可见 AI 气泡及其上文即可，不为手机回看构造整份工具历史。
+export function recentChat(events) {
+  const blocks=[]
+  let count=0
+  for(let i=events.length-1;i>=0;i--){
+    const {type,data,time}=events[i]||{}
+    if(type!=='assistant/message' && type!=='user/message') continue
+    const text=cleanVisibleText(textOf(data?.message?.content ?? data?.content ?? data))
+    if(!text || /^(?:<<<)?NO_REPLY(?:>>>)?$/.test(text)) continue
+    if(type==='assistant/message') {
+      if(count===5) break
+      count++
+      blocks.unshift({kind:'assistant',text,at:time})
+    } else if(count && !data?.source?.rpcId?.startsWith?.('steward-auto-') && !text.startsWith('[自动通知]') &&
+      !['system','schedule','reminder','delegation'].includes(data?.source?.kind)) blocks.unshift({kind:'user',text,at:time})
+  }
+  return [{blocks}]
+}
+
 /** 读一份事件的扁平数组，失败返回 [] */
 export async function readEvents(ctx, sessionId) {
   const query = getService(ctx, 'sessionQuery')
@@ -257,6 +280,7 @@ export async function readDecisionProjections(ctx, sessionId) {
           question: q?.question ?? '',
           header: q?.header ?? null,
           detail: q?.detail ?? null,
+          intent:q?.intent,
           multiSelect: q?.multiSelect === true,
           options: Array.isArray(q?.options)
             ? q.options.map((o) => ({ label: o?.label ?? '', description: o?.description ?? null }))
@@ -377,18 +401,20 @@ export async function buildRows(ctx, entries, directory = new Map()) {
     }
   }
 
+  if(!directory.has('scheduled')) directory.set('scheduled',await scheduleTargets(ctx))
   const byId = new Map((directory.get('items') || []).map(item=>[item.sessionId,item]))
   const rows = await mapLimited(entries, async entry => {
     const summary = byId.get(entry.sessionId) ?? null
-    const [state,title,decisions] = await Promise.all([
+    const [state,title,decisions,background] = await Promise.all([
       readState(ctx, entry.sessionId),
       readTitle(ctx, entry.sessionId, summary?.projections?.values?.title),
       readDecisionProjections(ctx, entry.sessionId),
+      backgroundReason(ctx,entry.sessionId,directory.get('scheduled')),
     ])
     const pressure = decisions.pressure ?? null
     const pendingQuestions = decisions.questions.length
     const pendingCards = decisions.cards.length
-    let status = statusOf(summary, state)
+    let status = background?'working':statusOf(summary, state)
     if (pendingQuestions > 0 || pendingCards > 0) status = 'needs-you'
     return {
       sessionId: entry.sessionId,
@@ -417,7 +443,8 @@ export async function buildRows(ctx, entries, directory = new Map()) {
           text: c.text,
         })),
       ],
-      running: summary?.running === true || state?.running === true,
+      background,
+      running: Boolean(background) || summary?.running === true || state?.running === true,
       blank: summary?.blank === true,
       // 0.3.14：子代理会话（origin === 'subagent'）改模型走 subagents.selectModel，面板据此提示
       origin: typeof summary?.origin === 'string' ? summary.origin : null,
@@ -436,6 +463,8 @@ export async function buildRows(ctx, entries, directory = new Map()) {
   })
 
   rows.sort((a, b) => {
+    const ranked=activityOrder(a,b)
+    if(ranked) return ranked
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
     if (a.order !== b.order) return a.order - b.order
     return (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
@@ -588,6 +617,7 @@ export async function buildDetail(ctx, sessionId, { turns = 6, includeTools = fa
         // 本次用户事件内的正文合并成一个块（与原 textOf 语义一致）；注入块按出现位置独立成块。
         let userText = ''
         const flushUser = () => {
+          if (/reminders_json\s*[:：]/i.test(userText)) userText=cleanVisibleText(userText)
           if (userText.trim() === '') { userText = ''; return }
           const isAutoNotify = autoNotifySource || userText.trimStart().startsWith('[自动通知]')
           turnBlocks.push(block(isAutoNotify ? 'auto-notify' : 'user', userText))

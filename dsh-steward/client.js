@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
     // 0.3：轮询降级时 ≤2s 一次，且走增量游标（cursor + items/removed），不整表替换。
     const REFRESH_MS = 2000;
     const STREAM_RETRY_MS = 3000;
-    // 0.3.10：默认最近 20 轮，顶部可继续加载更早上下文；上限只做保护，不再锁死在 20。
+    // 0.3.10：默认最近 30 轮，顶部可继续加载更早上下文；上限只做保护，不再锁死在 20。
     const MAX_TURNS = 500;
     const TURN_STEP = 30;
     const MAX_TTL = 10080;
@@ -1417,6 +1417,8 @@ window.__ModuleLoader__.load({
       }
       const removed = new Set(Array.isArray(value.removed) ? value.removed : []);
       const nextRows = removed.size === 0 ? rows : rows.filter((row) => !removed.has(row && row.sessionId));
+      const rank=r=>({working:0,'needs-you':1,queued:2}[r.status]??3);
+      nextRows.sort((a,b)=>rank(a)-rank(b)||(b.updatedAt||0)-(a.updatedAt||0));
       const next = { ...base, ...value, rows: nextRows };
       delete next.items;
       delete next.removed;
@@ -5409,7 +5411,10 @@ window.__ModuleLoader__.load({
               });
             };
             const groups = list => renderGrouped(list, sessions);
-            const line = m => h('label',{key:m.id,className:'stw-memo-line'},
+            const line = m => m.dynamic ? h('button',{key:m.id,className:'stw-btn',onClick:()=>{
+              if(inbox.some(q=>q.sessionId===m.sessionId && q.callId===m.callId)) setDecisionOpen(true);
+              else selectSession(m.sessionId);
+            }},'待拍板 · '+m.text) : h('label',{key:m.id,className:'stw-memo-line'},
               h('input',{type:'checkbox',checked:Boolean(m.doneAt),disabled,
                 'aria-label':(m.doneAt?'恢复':review?'验收':'完成')+' '+m.text,
                 onChange:()=>updateMemo({action:'check',id:m.id,kind,done:!m.doneAt})}),
@@ -5576,7 +5581,7 @@ window.__ModuleLoader__.load({
                 (snapshot && Array.isArray(snapshot.suggestPool) ? snapshot.suggestPool : []).map((item) => h('option', { key: item.sessionId, value: item.sessionId }, String(item.title || item.sessionId))))));
           };
 
-          const tags=snapshot?.settings?.tags||[];
+          const tags=Array.from(new Set(['管家助手',...(snapshot?.settings?.tags||[])]));
           const writeTags=async input=>{
             if(access.readOnly) return;
             const result=await run(()=>call('tags',input),input.action==='suggest'?'建议已生成，请勾选后应用':'分组已更新');
@@ -5589,11 +5594,11 @@ window.__ModuleLoader__.load({
             }
           };
           const renderGrouped=(items,render,drop=false)=>{
-            const names=drop?tags:Array.from(new Set(items.map(m=>m.tag).filter(Boolean)));
+            const names=Array.from(new Set([...items.map(m=>m.tag).filter(Boolean),...(drop?tags:[])]));
             if(!names.length) return render(items);
             return [...names,''].map(name=>{
               const group=items.filter(m=>(m.tag||'')===name);
-              if(!drop && !group.length) return null;
+              if(!group.length && (!drop || !name)) return null;
               return h('details',{key:name,className:'stw-tag-section',open:true,
                 onDragOver:e=>{if(drop&&!access.readOnly)e.preventDefault();},
                 onDrop:e=>{
@@ -5603,7 +5608,7 @@ window.__ModuleLoader__.load({
                   if(id) void writeTags({action:'assign',changes:[{sessionId:id,tag:name}]});
                 }},
                 h('summary',null,(name||'未分组')+' · '+group.length),
-                drop&&name&&!access.readOnly?h('button',{type:'button',className:'stw-btn',disabled:busy,onClick:()=>writeTags({action:'delete',name})},'移除标签，保留会话'):null,
+                drop&&name&&name!=='管家助手'&&!access.readOnly?h('button',{type:'button',className:'stw-btn',disabled:busy,onClick:()=>writeTags({action:'delete',name})},'移除标签，保留会话'):null,
                 render(group));
             });
           };
@@ -5612,7 +5617,7 @@ window.__ModuleLoader__.load({
               h('input',{className:'stw-input',value:tagName,maxLength:32,placeholder:'新标签名称',onChange:e=>setTagName(e.target.value)}),
               h('button',{type:'submit',className:'stw-btn',disabled:busy||!tagName.trim()},'新建标签'),
               h('button',{type:'button',className:'stw-btn',disabled:busy,onClick:()=>writeTags({action:'suggest'})},'AI 建议分组')),
-            h('small',{className:'stw-hint'},'拖动会话到标签，或下拉选择。AI 将使用汇总模型读取名称和最近两轮摘录，勾选后才应用。'),
+            h('small',{className:'stw-hint'},'管家助手可接收耗时任务。拖动会话到标签，或下拉选择。AI 将使用汇总模型读取名称和最近两轮摘录，勾选后才应用。'),
             suggested.map((s,i)=>{
               const row=rows.find(r=>r.sessionId===s.sessionId);
               const edit=patch=>setSuggested(prev=>prev.map((x,j)=>j===i?{...x,...patch}:x));
@@ -5625,10 +5630,17 @@ window.__ModuleLoader__.load({
               h('button',{className:'stw-btn stw-btn-primary',disabled:busy||!suggested.some(s=>s.checked),onClick:()=>writeTags({action:'assign',changes:suggested.filter(s=>s.checked)})},'应用勾选项'),
               h('button',{className:'stw-btn',onClick:()=>setSuggested([])},'放弃建议')):null);
           const inbox=snapshot?.inbox||[];
+          const decisionCount=inbox.length+(snapshot?.requests?.length||0);
           const reviewDecisions=()=>!decisionOpen?null:h('div',{className:'stw-overlay'},
             h('div',{className:'stw-dialog',role:'dialog','aria-modal':true,'aria-label':'管家决策',style:{width:'min(720px,100%)'}},
               h('div',{className:'stw-row'},h('strong',null,'管家决策 · 待答 '+inbox.length),
                 h('span',{className:'stw-space'}),h('button',{className:'stw-btn',onClick:()=>setDecisionOpen(false)},'关闭')),
+              (snapshot?.requests||[]).map(p=>h('div',{key:p.id,className:'stw-section'},
+                h('strong',null,'确认新建会话 · '+p.title),h('code',null,p.cwd),
+                h('p',null,p.assistant?'加入管家助手':'加入常用会话'),
+                [true,false].map(accept=>h('button',{key:String(accept),className:'stw-btn',disabled:busy||access.readOnly,onClick:()=>run(async()=>{
+                  await call('session.confirm',{id:p.id,accept});await refresh({force:true});
+                },accept?'已创建':'已拒绝')},accept?'确认创建':'拒绝')))),
               inbox.map((q,i)=>h('details',{key:q.key,open:i===0,className:'stw-tag-section'},
                 h('summary',null,(i+1)+' · '+q.name+' · '+q.text),
                 h('small',null,'提问时间 '+new Date(q.at).toLocaleString()+(snapshot.settings?.autoDecision?' · 代答时间 '+new Date(q.at+3600000).toLocaleString():'')),
@@ -5710,7 +5722,7 @@ window.__ModuleLoader__.load({
                       const pend = pendingSummary(row);
                       const sub = pend.length > 0
                         ? pend.join(' · ')
-                        : (row.outlineFirstLine ? String(row.outlineFirstLine) : (modelLabelOf(row) || String(row.sessionId)));
+                        : row.background || (row.outlineFirstLine ? String(row.outlineFirstLine) : (modelLabelOf(row) || String(row.sessionId)));
                       const isStewardRow = Boolean(stewardId && row.sessionId === stewardId);
                       const showUnread = isStewardRow && unreadSteward;
                       return h('div',{className:'stw-side-entry',key:'side-'+row.sessionId},
@@ -5740,7 +5752,7 @@ window.__ModuleLoader__.load({
                     h('div', { className: 'stw-row' },
                       sideCollapsed ? h('button',{type:'button',className:'stw-btn','aria-expanded':false,onClick:()=>setSideCollapsed(false)},'展开会话栏') : null,
                       h('h2', { className: 'stw-title', style: { margin: '0', flex: '1 1 120px' } }, selectedRow ? String(selectedRow.display || selectedRow.alias || selectedRow.title || selectedRow.sessionId) : t('panel')),
-                      h('button',{className:'stw-btn'+(inbox.length?' stw-btn-primary':''),onClick:()=>setDecisionOpen(true)},'管家决策'+(inbox.length?' · '+inbox.length:'')),
+                      h('button',{className:'stw-btn'+(decisionCount?' stw-btn-primary':''),onClick:()=>setDecisionOpen(true)},'管家决策'+(decisionCount?' · '+decisionCount:'')),
                       selectedRow && selectedRow.status ? statusBadge(selectedRow.status) : null,
                       h('span', { className: 'stw-conn' + (conn === 'live' ? '' : ' stw-conn-warn'), role: 'status' }, connLabel()),
                       h('span', { className: 'stw-space' }),

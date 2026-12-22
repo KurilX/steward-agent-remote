@@ -1,17 +1,19 @@
-import { byTag, tagged } from './groups.js'
+import { liveRows,decisionTodos } from './activity.js'
+import { tagged } from './groups.js'
 import { agenda } from './planner.js'
 import { memos } from './memo.js'
 
 export async function collectBoard(ctx, state, rows) {
-  rows.sort(byTag)
+  liveRows(rows,state)
   const summary = state.digest?.summary
   const byId = new Map((summary?.rows || []).map(row => [row.sessionId,row]))
   for (const row of rows) {
     row.outline = state.outline?.[row.sessionId]?.outline || row.outline || ''
     row.brief = byId.get(row.sessionId)
+    if(row.pendingSummary?.length) row.outline+='\n待回答：'+row.pendingSummary.join(' / ')
     row.lastLine = row.brief?.situation || row.outline || row.model?.label || ''
   }
-  return { jobs:agenda(state), memos:memos(state).map(m=>({...m,project:tagged(m.tag || state.watch[m.sessionId]?.tag,m.project||'')})).sort((a,b)=>a.project.localeCompare(b.project)), summaryTime:summary?.generatedAt }
+  return { jobs:agenda(state), memos:decisionTodos(rows).concat(memos(state)).map(m=>({...m,project:tagged(m.tag || state.watch[m.sessionId]?.tag,m.project||'')})).sort((a,b)=>a.project.localeCompare(b.project)), summaryTime:summary?.generatedAt }
 }
 
 export function timeline(rows, jobs = []) {

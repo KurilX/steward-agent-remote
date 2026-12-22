@@ -4,7 +4,8 @@
 // 只有表格排版（把结构化行拼成 Markdown 表格）是确定性的。
 
 import { meteredStream } from './usage.js'
-import { byTag, tagged } from './groups.js'
+import {activityOrder} from './activity.js'
+import { tagged } from './groups.js'
 import { createHash } from 'node:crypto'
 import { buildDetail, detectAttention, readEvents, cleanVisibleText, attachDescendants, mapLimited } from './observe.js'
 import { resolveOutlineModel, resolveLlmService } from './outline.js'
@@ -68,6 +69,7 @@ export function buildSummaryMaterial(items) {
     if (item.status) lines.push(`状态: ${item.status}`)
     if (item.updatedAt !== undefined && item.updatedAt !== null) lines.push(`最近活跃: ${formatActiveAt(item.updatedAt)}`)
     if (item.modelLabel) lines.push(`模型: ${item.modelLabel.slice(0, 100)}`)
+    if(item.pendingSummary?.length) lines.push('待拍板：'+item.pendingSummary.join(' / ').slice(0,600))
     if (Number(item.pendingQuestions) > 0) lines.push(`待答提问数: ${item.pendingQuestions}`)
     if (Number(item.pendingCards) > 0) lines.push(`待处理行动卡数: ${item.pendingCards}`)
     if (Number(item.queueCount) > 0) lines.push(`排队消息数: ${item.queueCount}`)
@@ -192,7 +194,7 @@ export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, le
       status: item.status || '',
       updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : null,
       situation: cellText(hit.situation ?? hit['大致情况'] ?? ''),
-      decisions: cellText(hit.decisions ?? hit['待拍板'] ?? ''),
+      decisions: item.pendingSummary?.join(' / ') || cellText(hit.decisions ?? hit['待拍板'] ?? ''),
       acceptance: cellText(hit.acceptance ?? hit['待验收'] ?? ''),
     }
   })
@@ -277,7 +279,7 @@ export async function generateSessionSummaries(ctx, targets, options = {}) {
     const batch = await summarizeSessionsWithModel(ctx, anchorSessionId, materialItems.slice(i, i + 6), options.ledger, selection)
     for (const row of batch.rows) completed.set(row.sessionId, { ...row, materialKey: keys.get(row.sessionId) })
   }
-  result.rows = list.map(item => completed.get(item.sessionId)).sort(byTag)
+  result.rows = list.map(item => completed.get(item.sessionId)).sort(activityOrder)
   if (options.force) result.forced = true
   result.markdown = summaryTableMarkdown(result.rows)
   return {

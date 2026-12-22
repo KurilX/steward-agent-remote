@@ -3,12 +3,13 @@
 // 走 ctx.connection.fetch.register —— 信任与鉴权由宿主 Connection 统一处理，
 // 所以面板拿到的请求已经是「已认证的 owner」请求。
 
-import { buildRows, buildDetail, detectAttention, attachDescendants, readEvents, readTitle, collectInteractions, readQuestionState, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
+import { recentChat, buildRows, buildDetail, detectAttention, attachDescendants, readEvents, readTitle, collectInteractions, readQuestionState, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
 import { editMemo, memos } from './memo.js'
 import { collectBoard } from './board.js'
 import { agenda } from './planner.js'
 import { generateOutline } from './outline.js'
-import { byTag, changeGroups, suggestGroups, diagnostics } from './groups.js'
+import { liveRows,liveSummary,decisionTodos,pendingOutline } from './activity.js'
+import { changeGroups, suggestGroups, diagnostics } from './groups.js'
 import { saveGeneration } from './generation.js'
 import { sessionUsage } from './usage.js'
 import { generateSessionSummaries, summaryTableMarkdown } from './summary.js'
@@ -189,7 +190,7 @@ export function createOps(deps) {
     const directory = new Map()
     const rows = await withChildren(ctx, await buildRows(ctx, await entries(), directory), directory)
 
-    rows.sort(byTag)
+    liveRows(rows,state)
     // 提纲首行：总览表格里给它一列，但只读一行，别把整段提纲塞进快照
     for (const row of rows) {
       row.pendingModel = state.switches?.find(p=>p.sessionId===row.sessionId)?.selection
@@ -244,22 +245,16 @@ export function createOps(deps) {
       shareCapability = { available: false, stage: 'service-error', message: sharesError }
     }
 
-    let summary = state.digest?.summary ?? null
-    if (summary?.rows) {
-      const names = new Map(rows.map(r => [r.sessionId, r.display]))
-      const visible = summary.rows.filter(r => r.sessionId !== state.settings.stewardId)
-        .map(r => ({ ...r, tag:state.watch[r.sessionId]?.tag || '', display: names.get(r.sessionId) || r.display })).sort(byTag)
-      summary = visible.length ? { ...summary, rows: visible, count: visible.length, markdown: summaryTableMarkdown(visible) } : null
-    }
+    const summary=liveSummary(state.digest?.summary,rows,state)
+    if(summary) summary.markdown=summaryTableMarkdown(summary.rows)
     return {
+      requests:[...(deps.requests?.values()||[])].filter(r=>r.owner===state.settings.stewardId && r.expires>Date.now()),
       inbox:deps.inbox?.current() || [],
       decisions:(state.decisions||[]).filter(d=>d.owner===state.settings.stewardId).slice(0,100),
       stewardId: state.settings.stewardId,
       settings: state.settings,
       // 0.3.3：摘要条直接显示总管家自己的提纲全文（其它行的提纲仍只给首行，别整表都塞长文本）
-      stewardOutline: state.settings.stewardId && state.outline[state.settings.stewardId]
-        ? String(state.outline[state.settings.stewardId].outline ?? '')
-        : null,
+      stewardOutline: pendingOutline(state.outline[state.settings.stewardId]?.outline||null,rows),
       rows,
       suggestions,
       suggestPool: Object.values(state.suggest ?? {}),
@@ -267,9 +262,9 @@ export function createOps(deps) {
       sharesError,
       shareCapability,
       // 0.3.13：常用会话汇总落库（自动生成与手动生成共用），刷新页面/重连后仍能看到最近一次结果。
-      memos: memos(state).map(item => ({
+      memos: decisionTodos(rows).concat(memos(state).map(item => ({
         ...item, ownTag:item.tag||'', tag:item.tag || state.watch[item.sessionId]?.tag || '', project: rows.find(row => row.sessionId === item.sessionId)?.display || item.project,
-      })),
+      }))),
       jobs: agenda(state),
       summary,
       outlineAuto: state.settings.outlineAuto,
@@ -300,7 +295,7 @@ export function createOps(deps) {
       outlineAuto: value.outlineAuto,
       sharesError: value.sharesError,
     }))
-    map.set('questions',JSON.stringify([value.inbox,value.decisions]))
+    map.set('questions',JSON.stringify([value.inbox,value.decisions,value.requests]))
     map.set('so', JSON.stringify(value.stewardOutline ?? null))
     map.set('memos', JSON.stringify(value.memos))
     map.set('jobs', JSON.stringify(value.jobs))
@@ -424,7 +419,7 @@ export function createOps(deps) {
       items,
       removed,
       ...(metaChanged ? { stewardId: value.stewardId, settings: value.settings, outlineAuto: value.outlineAuto } : {}),
-      ...(base.fingerprints.get('questions')!==next.get('questions')?{inbox:value.inbox,decisions:value.decisions}:{}),
+      ...(base.fingerprints.get('questions')!==next.get('questions')?{inbox:value.inbox,decisions:value.decisions,requests:value.requests}:{}),
       ...(outlineChanged ? { stewardOutline: value.stewardOutline } : {}),
       ...(base.fingerprints.get('memos') !== next.get('memos') ? { memos: value.memos } : {}),
       ...(base.fingerprints.get('jobs') !== next.get('jobs') ? { jobs: value.jobs } : {}),
@@ -449,6 +444,20 @@ export function createOps(deps) {
         }
         return pass(await snapshotWithCursor(input.since))
 
+      case 'question.test': {
+        const id=getStewardId()
+        if(!id || !deps.inbox) return fail('请先指定总管家')
+        if(deps.inbox.current().length) return fail('当前有真实提问等待回答，暂不插入自检')
+        const signal=AbortSignal.timeout(180000)
+        const req={agent:{id},signal,callId:'test-'+Date.now(),questions:[{
+          id:'test',question:'请选择一种验收方式',detail:'管家自检，不涉及真实任务。可选择选项或输入任意文字。',options:[{label:'收到测试'}],
+        }]}
+        void deps.inbox.waterfall(req,()=>new Promise(()=>{})).then(result=>{
+          const a=result.answers[0]
+          return feishu?.pushTestReceipt?.(a.custom || a.selected.join('、'))
+        }).catch(err=>deps.logger?.warn?.('提问自检结束 '+err.message))
+        return pass({message:'请查看自检卡片，三分钟内有效。'})
+      }
       case 'settings.decision':
         await ledger.mutate(s=>{
           s.settings.autoDecision=input.enabled===true
@@ -517,6 +526,24 @@ export function createOps(deps) {
         return pass(await snapshot())
       }
 
+      case 'session.confirm': {
+        const proposal=deps.requests?.get(input.id)
+        if(!proposal || proposal.expires<Date.now() || proposal.owner!==getStewardId()) return fail('创建请求已失效')
+        deps.requests.delete(input.id)
+        if(input.accept!==true) return pass({message:'已取消创建'})
+        const controller=ctx.get('sessionController')
+        try {
+          const {sessionId}=await controller.create({cwd:proposal.cwd})
+          if(!sessionId) throw Error('宿主未返回会话编号')
+          let alias=null
+          try {await controller.rename({sessionId,title:proposal.title})} catch {alias=proposal.title}
+          await ledger.mutate(s=>{
+            s.watch[sessionId]={sessionId,alias,tag:proposal.assistant?'管家助手':'',order:Object.keys(s.watch).length,addedBy:'manual'}
+          })
+          await ledger.audit({action:'session.create',target:sessionId,confirmation:'twice'})
+          return pass({sessionId,message:'已创建 '+proposal.title+(alias?'（原生改名失败，暂用别名）':'')})
+        } catch(err){ return fail(err.message,'steward/create') }
+      }
       case 'session.rename': {
         const sessionId = String(input.sessionId ?? '').trim()
         const title = String(input.title ?? '').trim()
@@ -614,6 +641,7 @@ export function createOps(deps) {
           Math.floor(Date.now()/10000)])
         if(revision && input.revision===revision) return pass({unchanged:true,revision})
         const events = await readEvents(ctx, sessionId)
+        if (input.recentChat) return pass({sessionId,transcript:recentChat(events)})
         const detail = await buildDetail(ctx, sessionId, {
           turns: typeof body.turns === 'number' ? body.turns : 8,
           includeTools: body.includeTools === true,
@@ -684,12 +712,14 @@ export function createOps(deps) {
         // 0.3.7：按「大致情况 / 待拍板 / 待验收」三列汇总常用会话，内容由真实模型生成。
         const state = ledger.snapshot()
         const rows = await buildRows(ctx, (await entries()).filter(e => e.sessionId !== state.settings.stewardId))
+        liveRows(rows,state)
         // 只汇总顶层常用会话（子会话属于父会话的树，不单独占一行）
         const targets = rows.map((row) => ({
           sessionId: row.sessionId,
           display: row.display || row.sessionId,
           status: row.status,
           modelLabel: row.model ? (row.model.label || [row.model.provider, row.model.model].filter(Boolean).join('/')) : '',
+          pendingSummary:row.pendingSummary,
           pendingQuestions: row.pendingQuestions ?? 0,
           pendingCards: row.pendingCards ?? 0,
           queueCount: row.queueCount ?? 0,

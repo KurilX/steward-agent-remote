@@ -11,6 +11,7 @@
 // App Secret 只进宿主的 credentials 记录（scope=steward，id=feishu）；credentials 不可用时
 // 才降级到 0600 权限的本地文件。任何状态 / 快照 / 卡片 / 日志都不会带出 Secret。
 
+import { activityOrder } from './activity.js'
 import { tagged, byTag } from './groups.js'
 import { cleanVisibleText } from './observe.js'
 import { createRequire } from 'node:module'
@@ -468,12 +469,12 @@ const FEISHU_HELP = [
   '· 插队 <内容> — 打断总管家当前回合，立刻发送这条内容',
   '· 面板 / 刷新 — 推送完整面板（提纲、汇总、常用会话、待你拍板）',
   '· 列表 — 常用会话清单',
-  '· 看 <会话> — 查看某个会话的对话与待答问题；「看 <会话> 详细」带工具调用',
+  '· 看 <会话> — 查看最近五条 AI 正文与对应用户提问',
   '· 汇总 — 最近一次汇总；「生成汇总」重新生成；「强制汇总」检查实时进度和卡点',
   '· 提纲 — 总管家提纲',
   '· 总览图 — 生成并发送总览图',
   '· 问 <会话> <内容> — 给该会话发消息',
-  '· 待答 — 查看队列中的提问，可填写自定义回答',
+  '· 待答 — 查看队列中的提问，可填写自定义回答；自检提问 — 测试回路',
   '· 答 <会话> <callId> <答案> — 回答问题（多个问题用 | 分隔）',
   '· 按 <会话> <callId> [动作名] — 执行行动卡（动作名省略时用卡片自带动作）',
   '· 模型 <会话> <关键词> 搜索模型，选择等待或打断。也可发送 模型 <会话> [打断] provider/model',
@@ -504,15 +505,15 @@ export function parseCommand(rawText) {
   if (['面板', '刷新', 'panel', 'refresh'].includes(lower)) return { cmd: 'panel', args: [] }
   if (['列表', 'list'].includes(lower)) return { cmd: 'list', args: [] }
   if (['汇总', 'summary'].includes(lower)) return { cmd: 'summary', args: [] }
+  if (head==='自检提问') return {cmd:'testQuestion',args:[]}
   if (head==='待答') return {cmd:'inbox',args:[]}
   if (head==='强制汇总') return {cmd:'summary.generate',args:[],force:true}
   if (['生成汇总', '重新汇总', 'summary.generate'].includes(lower)) return { cmd: 'summary.generate', args: [] }
   if (['提纲', 'outline'].includes(lower)) return { cmd: 'outline', args: [] }
   if (['总览图', 'overview'].includes(lower)) return { cmd: 'overview', args: [] }
   if (['看', '查看', 'view'].includes(lower)) {
-    const args = splitRest(1)
-    const full = args.length > 1 && ['详细', 'full', '详细模式'].includes(args[1].toLowerCase())
-    return { cmd: 'view', args: [args[0] ?? ''], full }
+    const full = /\s+(详细|full|详细模式)$/i.test(restText)
+    return {cmd:'view',args:[restText.replace(/\s+(详细|full|详细模式)$/i,'')],full}
   }
   if (['详细', 'full'].includes(lower)) return { cmd: 'view', args: [restText], full: true }
   if (['问', 'ask'].includes(lower)) return { cmd: 'ask', args: splitRest(1) }
@@ -762,18 +763,20 @@ function modelLabelOf(row) {
 }
 
 function workRows(snap) {
-  return (snap.rows || []).filter(row => row.sessionId !== snap.stewardId)
+  return (snap.rows || []).filter(row => row.sessionId !== snap.stewardId).sort(activityOrder)
 }
 
 function rowLine(row, index) {
   const name = row.alias || row.title || (row.display !== row.sessionId && row.display) || ('会话 ' + index)
   const status = STATUS_LABEL[row.status] ?? row.status ?? ''
   const extras = []
+  if(row.background) extras.push(row.background)
+  if(row.updatedAt) extras.push(formatTime(row.updatedAt))
   const model = modelLabelOf(row)
   if (model) extras.push(`模型 ${model}`)
   const pend = pendingText(row)
   if (pend) extras.push(pend)
-  if (row.outlineFirstLine) extras.push(`提纲 ${row.outlineFirstLine}`)
+
   const lines = [`${index}. **${tagged(row.tag,name)}**${status ? ` · ${status}` : ''}${extras.length > 0 ? ` · ${extras.join(' · ')}` : ''}`]
   for (const child of Array.isArray(row.children) ? row.children : []) {
     const childName = child.display || child.label || child.sessionId
@@ -872,37 +875,26 @@ export function buildQuestionCards({ sessionId, sessionName, hit }) {
 }
 
 /** 会话详情卡片：渲染成 markdown 段落 + 按钮。 */
-export function renderDetailParts(detail, { name, outline } = {}) {
-  const parts = []
-  const transcript = Array.isArray(detail?.transcript) ? detail.transcript : []
-  const heading = `**${name || detail?.sessionId || '会话'}** · 最近 ${transcript.length} / ${detail?.totalTurns ?? transcript.length} 轮`
-  parts.push(heading)
-  if (outline) parts.push(`**提纲**\n${String(outline.outline ?? outline).trim()}`)
-  for (const turn of [...transcript].reverse()) {
-    const lines = []
-    for (const block of Array.isArray(turn?.blocks) ? turn.blocks : []) {
-      const text = String(block?.text ?? '').trim()
-      if (text === '') continue
-      const kind = String(block?.kind ?? '')
-      if (kind === 'user') lines.push(`用户：${text}`)
-      else if (kind === 'assistant') lines.push(`助手：${text}`)
-      else if (kind === 'auto-notify') lines.push(`[自动通知] ${text}`)
-      else if (kind === 'note') lines.push(`（${text}）`)
-      else if (kind === 'tool') lines.push(`工具：${text}`)
-      else if (kind === 'result') lines.push(text)
-    }
-    if (lines.length > 0) parts.push(`**第 ${turn.turn ?? '?'} 轮**\n${lines.join('\n')}`)
-  }
-  const attention = Array.isArray(detail?.attention) ? detail.attention : []
-  for (const hit of attention) {
-    if (hit?.kind === 'question') {
-      parts.push(renderQuestionParts({ hit }).join('\n'))
-    } else if (hit?.kind === 'action-card') {
-      parts.push(`**行动卡** · ${hit.callId}\n${hit.text || hit.title || ''}\n动作：${hit.action || '（无）'}\n回复：按 <会话> ${hit.callId}${hit.action ? ` ${hit.action}` : ''}`)
-    } else if (hit?.text) {
-      parts.push(`**需要留意**\n${hit.text}`)
+export function renderDetailParts(detail, {name}={}) {
+  const replies=[]
+  let prompts=[]
+  for(const turn of detail?.transcript || []) {
+    for(const block of turn.blocks||[]) {
+      if(!['user','assistant'].includes(block.kind)) continue
+      const text=cleanVisibleText(block.text)
+      if(!text || /^(?:\[自动通知\]|(?:<<<)?NO_REPLY(?:>>>|$))/.test(text)) continue
+      if(block.kind==='user') {prompts.push(text);continue}
+      replies.push({user:prompts.join('\n'),text,at:block.at})
+      prompts=[]
     }
   }
+  const recent=replies.slice(-5)
+  const parts=['**'+(name||'会话')+'** · 最近 '+recent.length+' 条回复']
+  recent.reverse().forEach((r,i)=>{
+    const label=i===0?'最新回复':'回复 '+(recent.length-i)
+    parts.push('**'+label+'** '+(r.at?formatTime(r.at):'')+'\n'+
+      (r.user?'用户：'+formatReplyText(r.user)+'\n\n':'')+'助手：'+formatReplyText(r.text))
+  })
   return parts
 }
 
@@ -996,7 +988,8 @@ export function createFeishuGateway(deps) {
     if (!text) return
     const client = await withClient()
     if (!client || disposed || settingsOf().boundOpenId !== entry.owner) return
-    const cards = buildCards({ title:'总管家 · 完成总结', template:'green',
+    const assistant=entry.subject.includes('管家助手')
+    const cards = buildCards({ title:assistant?'管家助手 · 核验总结':'总管家 · 完成总结', template:assistant?'purple':'green',
       parts:[entry.subject, ...text.split(/\n\n+/)] })
     await sendCards(client, entry.owner, cards, {receiveIdType:'open_id'})
     await ledger.audit({action:'feishu-report',target:entry.sessionId,after:{requestId:entry.id}})
@@ -1879,10 +1872,14 @@ export function createFeishuGateway(deps) {
       payload.elements.push({tag:'action',actions:buttons})
     }
     try {
-      await sendRaw(client,chatId,'interactive',JSON.stringify(payload),options)
+      const content=JSON.stringify(payload)
+      // 飞书 30 KB 限制计算整个请求体，包含 JSON 二次转义、标题与按钮。
+      const bytes=Buffer.byteLength(JSON.stringify({receive_id:chatId,msg_type:'interactive',content}))
+      if(bytes>MAX_CARD_BYTES) throw Error('卡片超过安全字节预算，改用续读')
+      await sendRaw(client,chatId,'interactive',content,options)
       return {count:1,fallback:false}
     } catch(err) {
-      const text=cardsPlainText(cards)
+      const text=cardsPlainText(cards.slice(index))
       await sendPlainPage(client,chatId,text,options,0)
       return {count:1,fallback:true,error:cleanError(err)}
     }
@@ -1953,6 +1950,11 @@ export function createFeishuGateway(deps) {
       const id = JSON.stringify([m.tag,m.sessionId])
       if (!groups.has(id)) groups.set(id, ['**' + tagged(m.tag,m.project || '未分配会话') + '**'])
       groups.get(id).push(number + '. ' + formatReplyText(m.text) + ' · ' + formatTime(m.doneAt || m.createdAt))
+      if(m.dynamic) {
+        buttons.push({label:'处理 '+number,value:m.source==='待拍板'&&snap.inbox?.some(q=>q.sessionId===m.sessionId && q.callId===m.callId)?
+          {a:'question',s:m.sessionId,c:m.callId}:{a:'pendingDetail',s:m.sessionId}})
+        return
+      }
       buttons.push({label:(closed?'恢复':review?'✓ 验收':'✓ 完成')+' '+number,value:{a:'check',kind,id:m.id,done:!closed}})
     })
     for (const group of groups.values()) parts.push(group.join('\n'))
@@ -2076,14 +2078,15 @@ export function createFeishuGateway(deps) {
     return buildCards({ title: '项目提纲', template: 'blue', parts: [outline !== '' ? outline : '还没有生成项目提纲。'], buttons: [{ label: '刷新面板', value: { a: 'panel' } }] })
   }
 
-  async function renderDetailCards(sessionId, { includeTools = false, turns = 20 } = {}) {
-    const snap = await callOp('snapshot', {})
+  async function renderDetailCards(sessionId, { snapshot } = {}) {
+    const snap = snapshot || await callOp('snapshot', {})
     const rows = Array.isArray(snap.rows) ? snap.rows : []
     const row = flattenRows(rows).find((item) => item.sessionId === sessionId)
-    const detail = await callOp('detail', { sessionId, turns: Math.max(1, Math.min(40, turns)), includeTools: includeTools === true })
+    const detail = await callOp('detail', {sessionId,recentChat:true,includeTools:false})
     const name = [row?.alias,row?.title,row?.display,row?.label].find(v=>v && v!==sessionId) || '未命名会话'
     const parts = renderDetailParts(detail, { name:tagged(row?.tag,name), outline: detail.outline })
-    const buttons = buildDetailButtons({ sessionId, attention: detail.attention })
+    const buttons = buildDetailButtons({ sessionId, attention: [] })
+    if(snap.inbox?.length) buttons.unshift({label:'查看待答',value:{a:'inbox'}})
     return buildCards({ title: `会话：${name}`.slice(0, 60), template: 'blue', parts, buttons })
   }
 
@@ -2240,6 +2243,9 @@ export function createFeishuGateway(deps) {
           await deliverCards(chatId, await agendaCards(head === '时间线'))
           return
         }
+        case 'testQuestion':
+          await callOp('question.test',{})
+          return
         case 'inbox':
           await processAction({a:'inbox'},ctx)
           return
@@ -2275,7 +2281,7 @@ export function createFeishuGateway(deps) {
             await reply('找不到这个会话。发送「列表」看序号，或用会话 id。')
             return
           }
-          await deliverCards(chatId, await renderDetailCards(row.sessionId, { includeTools: parsed.full === true }))
+          await deliverCards(chatId, await renderDetailCards(row.sessionId, {snapshot:snap}))
           return
         }
         case 'ask': {
@@ -2458,6 +2464,17 @@ export function createFeishuGateway(deps) {
         case 'overview':
           await sendOverview(chatId)
           return
+        case 'pendingDetail': {
+          const detail=await callOp('detail',{sessionId:value.s,turns:1})
+          await deliverCards(chatId,buildCards({title:'待拍板',parts:detail.attention.map(h=>h.text||h.title),buttons:buildDetailButtons({sessionId:value.s,attention:detail.attention})}))
+          return
+        }
+        case 'question': {
+          const q=(await callOp('snapshot',{})).inbox?.find(q=>q.sessionId===value.s && q.callId===value.c)
+          if(q) await pushQuestion(q)
+          else await sendText(chatId,'该问题已关闭')
+          return
+        }
         case 'inbox': {
           const q=(await callOp('snapshot',{})).inbox?.find(item=>!item.pending)
           if(q) await pushQuestion(q)
@@ -2467,6 +2484,11 @@ export function createFeishuGateway(deps) {
         case 'force':
           await runCommand({cmd:'summary.generate',force:true,args:[]},{...ctx,chatId})
           return
+        case 'createSession': {
+          const result=await callOp('session.confirm',{id:value.id,accept:value.accept===true})
+          await sendText(chatId,result.message)
+          return
+        }
         case 'switch':
         case 'search': {
           const row=flattenRows(workRows(await callOp('snapshot',{}))).find(r=>r.sessionId===value.s)
@@ -2590,6 +2612,15 @@ export function createFeishuGateway(deps) {
     return { sent: 1 }
   }
 
+  async function pushCreation(req) {
+    const cfg=settingsOf()
+    if(!cfg.enabled || !cfg.boundOpenId) return
+    const client=await withClient()
+    if(!client || cfg.boundOpenId!==settingsOf().boundOpenId) return
+    await sendCards(client,cfg.boundOpenId,buildCards({title:'确认新建会话',parts:[req.title,req.cwd,req.assistant?'加入管家助手':'加入常用会话'],
+      buttons:[true,false].map(accept=>({label:accept?'确认创建':'取消',value:{a:'createSession',id:req.id,accept}}))}),{receiveIdType:'open_id'})
+  }
+
   async function pushQuestion(hit) {
     const owner=settingsOf().boundOpenId
     const client=await withClient()
@@ -2598,6 +2629,11 @@ export function createFeishuGateway(deps) {
   }
 
   async function pushCompletions(items) {
+    const assistants=items.filter(i=>i.tag==='管家助手')
+    if(assistants.length && assistants.length!==items.length) {
+      await Promise.all([pushCompletions(assistants),pushCompletions(items.filter(i=>i.tag!=='管家助手'))])
+      return
+    }
     const cfg = settingsOf()
     if (disposed || !cfg.enabled || !cfg.boundOpenId || !items.length) return
     const client = await withClient()
@@ -2611,7 +2647,7 @@ export function createFeishuGateway(deps) {
     })
     // 扫码完成但未主动私聊时也可以通过 open_id 直接通知本人。
     await sendCards(client, cfg.boundOpenId, buildCards({
-      title: items.length + ' 个会话结束本轮', template: 'green', parts, buttons,
+      title: assistants.length?'管家助手 · 任务交回':items.length + ' 个会话结束本轮', template: assistants.length?'purple':'green', parts, buttons,
     }), { receiveIdType: 'open_id' })
   }
 
@@ -2637,6 +2673,11 @@ export function createFeishuGateway(deps) {
     connect,
     disconnect,
     push,
+    async pushTestReceipt(answer) {
+      const owner=settingsOf().boundOpenId
+      if (owner) await sendRaw(await withClient(),owner,'text',JSON.stringify({text:'自检通过 · 收到回答「'+answer+'」'}),{receiveIdType:'open_id'})
+    },
+    pushCreation,
     pushQuestion,
     pushCompletions,
     pushOverview,

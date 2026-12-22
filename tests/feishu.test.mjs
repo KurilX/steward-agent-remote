@@ -152,7 +152,7 @@ test('0.4.0 飞书：cardsPlainText 提取卡片正文用于纯文本回退', ()
   assert.ok(plain.includes('正文二'))
 })
 
-test('0.4.0 飞书：renderDetailParts 展示对话、待答问题与行动卡', () => {
+test('0.4.0 飞书：renderDetailParts 仅展示用户和 AI 正文', () => {
   const parts = renderDetailParts({
     sessionId: 's-1',
     totalTurns: 5,
@@ -172,17 +172,12 @@ test('0.4.0 飞书：renderDetailParts 展示对话、待答问题与行动卡',
   }, { name: '总管家', outline: { outline: '目标：完成' } })
   const all = parts.join('\n')
   assert.ok(all.includes('总管家'))
-  assert.ok(all.includes('最近 2 / 5 轮'))
+  assert.ok(all.includes('最近 1 条回复'))
   assert.ok(all.includes('用户：问题'))
   assert.ok(all.includes('助手：回答'))
   assert.ok(!all.includes('系统注入'))
-  assert.ok(all.includes('待你回答'))
-  assert.ok(all.includes('1. A（甲）'))
-  assert.ok(all.includes('答 <会话> call-1'))
-  assert.ok(all.includes('行动卡'))
-  assert.ok(all.includes('approve'))
-  assert.ok(all.includes('提纲'))
-  assert.ok(all.includes('目标：完成'))
+  assert.doesNotMatch(all,/待你回答|行动卡|approve|提纲|call-1/)
+  assert.ok(!all.includes('目标：完成'))
 })
 
 test('0.4.0 飞书：按钮构建包含待答选项与行动卡，且有上限', () => {
@@ -529,7 +524,7 @@ test('0.4.0 飞书：文本指令「看」「问」「答」「按」「模型�
   assert.ok(ops.find((item) => item.op === 'detail' && item.body.sessionId === 's-2'))
   await run(fake, gateway, '看 s-2 详细')
   const detailOp = ops.findLast((item) => item.op === 'detail' && item.body.sessionId === 's-2')
-  assert.ok(detailOp && detailOp.body.includeTools === true)
+  assert.ok(detailOp && detailOp.body.includeTools === false && detailOp.body.recentChat)
   await run(fake, gateway, '问 1 帮我检查一下')
   const askOp = ops.find((item) => item.op === 'ask')
   assert.deepEqual(askOp.body, { sessionId: 's-2', text: '帮我检查一下', mode: 'queue' })
@@ -677,8 +672,8 @@ test('0.4.0 飞书：push 支持推送当前会话详情；没有绑定聊天时
   const body = cards.map((item) => item.content).join('\n')
   assert.ok(body.includes('会话：总管家'))
   assert.ok(body.includes('用户：问题'))
-  assert.ok(body.includes('待你回答'))
-  assert.ok(body.includes('答 A'))
+  assert.doesNotMatch(body,/待你回答|答 A/)
+  assert.match(body,/助手：回答/)
 })
 
 test('0.4.0 飞书：disconnect / reset / unbind 清掉对应状态与凭据', async () => {

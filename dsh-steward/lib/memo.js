@@ -43,7 +43,7 @@ export async function editMemo(ledger, input, source = '面板') {
   let result
   await ledger.mutate(s => {
     const tag=input.tag||''
-    if(tag && !s.settings.tags?.includes(tag)) throw Error('标签无效')
+    if(tag && tag!=='管家助手' && !s.settings.tags?.includes(tag)) throw Error('标签无效')
     if(action==='tag' && source==='面板') {
       const item=memos(s).find(m=>m.id===id)
       if(!item) throw Error('事项已失效')

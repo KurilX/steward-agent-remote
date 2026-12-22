@@ -5,6 +5,11 @@
 // - 读工具直接执行；写工具里 ask/answer/decide 属于「一次执行类」直接执行；
 //   model/share/adopt 属于「二次确认类」，不带 confirmToken 时只回计划 + 口令。
 
+import { randomUUID } from 'node:crypto'
+import path from 'node:path'
+import fs from 'node:fs'
+import { liveRows } from './activity.js'
+import { tagged } from './groups.js'
 import { editMemo } from './memo.js'
 import { collectBoard } from './board.js'
 import { attachDescendants, clip, buildRows, buildDetail, detectAttention, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
@@ -79,6 +84,7 @@ export function createTools(deps) {
   async function rowsFor(only) {
     const entries = await watchedEntries()
     const rows = await buildRows(getCtx(), entries.filter(e => e.sessionId !== getStewardId()))
+    liveRows(rows,ledger.snapshot())
     if (only === 'attention') {
       return rows.filter((row) => row.status === 'needs-you' || row.pendingInput.length > 0)
     }
@@ -113,6 +119,29 @@ export function createTools(deps) {
     if (typeof sessionId !== 'string' || sessionId === '' || ids.has(sessionId)) return ''
     return `${toolName}：会话 ${sessionId} 不在常用会话范围内（总管家只能查看/操作常用名单及其子会话）。如认为值得盯，先用 steward_watch 的 suggest 动作记一条建议，等用户在面板批准。`
   }
+
+  register({
+    name:'steward_create_session',
+    description:'仅当用户明确要求在指定工作区创建会话时提交创建申请。等待用户在管家决策或飞书确认，不可自行批准。',
+    parameters:{
+      cwd:{type:'string',required:true,description:'用户指定的绝对工作目录'},
+      title:{type:'string',required:true,description:'会话标题'},
+      assistant:{type:'boolean',description:'用户指定为管家助手时为 true'},
+    },
+    output:{...ok({message:{type:'string',required:true}}),render:(_args,value)=>textBlocks(value.message)},
+    timeoutMs:READ_TIMEOUT,isConcurrencySafe:()=>false,
+    async execute(args) {
+      const owner=getStewardId()
+      const cwd=String(args.cwd||'').trim(),title=String(args.title||'').trim()
+      if(!owner || !deps.requests || !title || !path.isAbsolute(cwd)) throw Error('请指定管家、会话名和工作区绝对路径')
+      if(!fs.statSync(cwd).isDirectory()) throw Error('工作区必须是目录')
+      for(const [id,r] of deps.requests) if(r.expires<Date.now()) deps.requests.delete(id)
+      const request={id:randomUUID(),owner,title,cwd,assistant:args.assistant===true,expires:Date.now()+600000}
+      deps.requests.set(request.id,request)
+      try {await feishu?.pushCreation?.(request)} catch(err){logger?.warn?.(err.message)}
+      return {message:'待用户在「管家决策」或飞书确认新建 '+title+'，10 分钟有效。'}
+    },
+  })
 
   register({
     name: 'steward_memo',
@@ -170,8 +199,10 @@ export function createTools(deps) {
         }
       }
       const lines = rows.map((row, index) => {
-        const bits = [`${index + 1}. ${row.display}`, row.status]
+        const bits = [`${index + 1}. ${tagged(row.tag,row.display)}`, row.status]
         if (row.model) bits.push(row.model.label)
+        if (row.cwd) bits.push('工作区 '+row.cwd)
+        if (row.background) bits.push(row.background)
         if (row.pendingInput.length > 0) bits.push(`待处理:${row.pendingInput.join('/')}`)
         if (row.queueCount > 0) bits.push(`排队:${row.queueCount}`)
         if (row.pressure?.pressureTokens) bits.push(`压力:${row.pressure.pressureTokens}`)
@@ -212,7 +243,9 @@ export function createTools(deps) {
       const entries = (await watchedEntries()).filter(e => e.sessionId !== getStewardId())
       if (entries.length === 0) throw new Error('常用名单还是空的，没有可汇总的会话')
       const rows = await buildRows(getCtx(), entries)
+      liveRows(rows,ledger.snapshot())
       const targets = rows.map((row) => ({
+        pendingSummary:row.pendingSummary,
         sessionId: row.sessionId,
         display: row.display || row.sessionId,
         status: row.status,
