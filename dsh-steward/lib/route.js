@@ -1,3 +1,4 @@
+import { parseReport } from './report-delivery.js'
 import { createExportReview } from './export-review.js'
 // dsh-steward / lib/route.js
 // 面板用的 HTTP 端点：POST /api/steward/<op>
@@ -464,6 +465,25 @@ export function createOps(deps) {
           return feishu?.pushTestReceipt?.(a.custom || a.selected.join('、'))
         }).catch(err=>deps.logger?.warn?.('提问自检结束 '+err.message))
         return pass({message:'请查看自检卡片，三分钟内有效。'})
+      }
+      case 'supervisor.models':
+      case 'supervisor.fallback':
+      case 'supervisor.reports':
+        if(!ownerHttp)return fail('仅本机所有者可以操作','steward/owner-only')
+        try {
+          if(op==='supervisor.reports')return pass(await deps.reports.panel(input.action,input.id))
+          if(op==='supervisor.fallback')return pass(await deps.models.configure(String(input.key||'')))
+          return pass(await deps.models.command(String(input.key||'')))
+        }catch(err){return fail(err.message)}
+      case 'owner.ask': {
+        if(!ownerHttp)return fail('仅本机所有者可以操作','steward/owner-only')
+        if(String(input.sessionId)===getStewardId() && /^\/models(?:\s|$)/i.test(String(input.text||'').trim()))return handle('supervisor.models',{key:String(input.text).trim().slice(7).trim()},{ownerHttp:true})
+        try{
+          const q=parseReport(String(input.text||'').trim())
+          const requestId=deps.reports?.issue(input.sessionId,{expected:q.expected})
+          if(q.expected&&!requestId)return fail('报告授权不可用，请检查总管家和常用会话设置')
+          return handle('ask',{...input,text:q.text,requestId},{ownerHttp:true})
+        }catch(err){return fail(err.message)}
       }
       case 'settings.patrol':
         if (!ownerHttp) return fail('仅本机总管家可修改巡查通知设置','steward/owner-only')

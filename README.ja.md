@@ -6,6 +6,8 @@ Steward（`@local/dsh-steward`）は、DeepSeek Harness（DSH）向けのセッ�
 
 Steward は実行中のセッションを追跡します。タスクの分解や割り振りを中心に行う場合は、オーケストレーター（`dsh-orchestrator`）を使います。
 
+子セッションのレポート添付と `/models` による復旧は[レポート転送・モデル切り替えガイド（中国語）](dsh-steward/docs/REPORTS-AND-RECOVERY.md)を参照してください。
+
 ## クイックスタート
 
 **互換性：** リポジトリの DSH バージョン要件は `^0.3.0-rc.2` です。詳細は [bundle マニフェスト](package.json)を参照してください。

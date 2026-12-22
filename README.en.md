@@ -6,6 +6,8 @@ Steward (`@local/dsh-steward`) is a session-management plugin for DeepSeek Harne
 
 Steward follows sessions that are already running. For breaking down and dispatching work, use the orchestrator (`dsh-orchestrator`).
 
+For task-bound report attachments and API-only supervisor model recovery, see the [delivery and fallback guide (Chinese)](dsh-steward/docs/REPORTS-AND-RECOVERY.md).
+
 ## Quick start
 
 **Compatibility:** The repository declares `^0.3.0-rc.2` for DSH. See the [bundle manifest](package.json).

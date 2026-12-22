@@ -219,10 +219,11 @@ function makeFakeSdk(options = {}) {
           const { receive_id, msg_type, content } = payload.data
           created.sent.push({ client, receive_id, msg_type, content, at: Date.now() })
           if (options.rejectCards && msg_type === 'interactive') return { code: 230099, msg: 'card rejected' }
-          return { code: 0, data: { message_id: 'm-' + created.sent.length } }
+          return options.missingReceipt?{code:0}:{ code: 0, data: { message_id: 'm-' + created.sent.length } }
         },
         patch: async () => ({ code: 0 }),
       },
+      file:{create:async payload=>options.uploadFile?options.uploadFile(payload):{data:{file_key:'file-1'}}},
       image: { create: async () => ({ image_key: 'img-1' }) },
     }
   }
@@ -355,6 +356,24 @@ test('完成通知只发给已绑定的私聊，长回复折叠，按钮保留�
 })
 
 const CRED = 'cli_0123456789abcdef'
+
+test('supervisor /models is direct and only accepted from the bound private user',async()=>{
+  const used=[];const {gateway,ledger,fake,ops}=makeGateway({gateway:{models:{command:async key=>{used.push(key);return {message:'model interface ready'}}}}})
+  await gateway.configure({appId:CRED,appSecret:'secret'});await seedBinding(gateway,ledger)
+  await run(fake,gateway,'/models');await run(fake,gateway,'/models test/b')
+  for(const [chat_type,open_id] of [['group','ou_owner'],['p2p','stranger']])await gateway._internal.handleInbound({sender:{sender_id:{open_id},sender_type:'user'},message:{chat_id:'elsewhere',chat_type,message_type:'text',mentions:[{id:{open_id:'ou_bot'}}],content:JSON.stringify({text:'/models x/y'})}})
+  assert.deepEqual(used,['','test/b']);assert.equal(ops.some(x=>x.op==='ask'),false);gateway.dispose()
+})
+test('file delivery validates recipient after upload and needs actual message receipt',async()=>{
+  for(const change of ['none','binding','before','missing']){
+    let uploaded=0;const {gateway,ledger,fake}=makeGateway({missingReceipt:change==='missing',uploadFile:async({data})=>{uploaded++;assert.deepEqual(data,{file_type:'stream',file_name:'r.md',file:Buffer.from('# report')});if(change==='binding')ledger.state.settings.feishu.boundChatId='other';return {data:{file_key:'fk'}}}})
+    await gateway.configure({appId:CRED,appSecret:'secret'});await seedBinding(gateway,ledger);ledger.state.settings.feishu.enabled=true
+    const send=()=>gateway.sendReportFile({openId:'ou_owner',chatId:'oc_chat_1',appId:CRED},'r.md',Buffer.from('# report'),()=>change!=='before')
+    if(change==='none')await send();else await assert.rejects(send)
+    assert.equal(uploaded,change==='before'?0:1);const messages=fake.created.sent.filter(x=>x.msg_type==='file')
+    assert.equal(messages.length,['none','missing'].includes(change)?1:0);if(messages.length){assert.equal(messages[0].receive_id,'ou_owner');assert.deepEqual(JSON.parse(messages[0].content),{file_key:'fk'})}gateway.dispose()
+  }
+})
 
 test('0.4.0 飞书：未配置时状态为 unconfigured，push 返回未绑定', async () => {
   const { gateway } = makeGateway()

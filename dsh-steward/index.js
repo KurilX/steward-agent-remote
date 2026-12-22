@@ -1,6 +1,8 @@
 // dsh-steward / index.js —— 宿主半
 // 只用 node 内置模块，没有第三方依赖（config 目前为空，见 loadSet）。
 
+import { createReports } from './lib/report-delivery.js'
+import { createSupervisorModels } from './lib/supervisor-models.js'
 import { createLedger } from './lib/ledger.js'
 import { createConfirmStore } from './lib/confirm.js'
 import { createTools } from './lib/tools.js'
@@ -74,7 +76,10 @@ export function apply(ctx, config) {
   const requests=new Map()
   const opsRef = { handle: null }
   const planner = createPlanner({ ledger, getCtx, logger, handle: (op, body) => opsRef.handle(op, body) })
+  const reports=createReports({getCtx,ledger,sendFile:(...args)=>feishu.sendReportFile(...args)})
+  const models=createSupervisorModels({getCtx,ledger,switches,notify:(...args)=>feishu.notifyModel(...args)})
   const feishu = createFeishuGateway({
+    reports,models,
     managedQuestions:true,
     getCtx,
     ledger,
@@ -91,6 +96,9 @@ export function apply(ctx, config) {
     // 有配置且上次开启着长连接 → 自动重连（失败只记状态，不影响宿主）
     void feishu.autoConnect().catch(() => {})
     // 0.4.2：飞书自然语言转给总管家后，把对应这一轮的回复发回原飞书聊天
+    const offReportTool=ctx.on('tools/execute',(exec,next)=>reports.aroundTool(exec,next))
+    const offNativeReport=ctx.on('subagent/start',info=>reports.nativeStart(info))
+    const offError=ctx.on('agent/request-error',(payload,next)=>{models.requestError(payload);return next()})
     const offSession = ctx.on('session/event', (session, event) => {
       try {
         const chunk=event.data?.chunk
@@ -105,6 +113,7 @@ export function apply(ctx, config) {
         }
         inbox.event(session,event)
         switches.event(session,event)
+        for(const service of [reports,models]){try{Promise.resolve(service.event(session,event)).catch(()=>logger?.warn?.('steward: control-plane event could not be completed'))}catch{logger?.warn?.('steward: control-plane event unavailable')}}
         feishu.onSessionEvent?.(session, event)
         planner.onEvent(session, event)
       } catch (err) {
@@ -115,6 +124,7 @@ export function apply(ctx, config) {
       if (typeof offSession === 'function') {
         try { offSession() } catch { /* 卸载时忽略 */ }
       }
+      for(const off of [offError,offReportTool,offNativeReport])if(typeof off==='function')off()
       feishu.dispose()
     }
   }, 'steward: feishu gateway')
@@ -133,7 +143,7 @@ export function apply(ctx, config) {
       setStewardId,
       logger,
       feishu,
-      switches,inbox,revisions,liveText,requests,
+      switches,inbox,revisions,liveText,requests,reports,models,
       renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
     })
     return () => {
@@ -153,7 +163,7 @@ export function apply(ctx, config) {
       logger,
       feishu,
       opsRef,
-      switches,inbox,revisions,liveText,requests,
+      switches,inbox,revisions,liveText,requests,reports,models,
       renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
     })
     return register()
@@ -171,7 +181,7 @@ export function apply(ctx, config) {
       getStewardId,
       logger,
       feishu,
-      switches,inbox,revisions,liveText,requests,
+      switches,inbox,revisions,liveText,requests,reports,models,
       renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
     })
     return register()

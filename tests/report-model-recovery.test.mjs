@@ -1,0 +1,111 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import path from 'node:path'
+import os from 'node:os'
+import fs from 'node:fs/promises'
+import {createLedgerStub,createConfirmsStub} from './helpers.mjs'
+import {createReports,parseReport} from '../dsh-steward/lib/report-delivery.js'
+import {createSupervisorModels} from '../dsh-steward/lib/supervisor-models.js'
+import {createOps,createRoute} from '../dsh-steward/lib/route.js'
+
+function fixture(root){
+  let selected={provider:'p',model:'a'}, cwd=root, state={running:false,queue:[],pendingInput:[]}, http, readCatalog=true
+  const ledger=createLedgerStub({settings:{stewardId:'super',feishu:{enabled:true,appId:'app',boundOpenId:'person',boundChatId:'private',boundAt:'one'}},watch:{helper:{sessionId:'helper'}}})
+  const prompts=[],notifications=[],sent=[],agents=new Map()
+  for(const id of ['super','helper'])agents.set(id,{id,session:{id,header:{}},model:{select:v=>{selected=v}}})
+  const services={
+    agents:{get:id=>agents.get(id)},workingDirectory:{get:()=>cwd,host:()=>undefined},
+    llm:{isModelInCatalog:async(p,m)=>p==='p'&&['a','b'].includes(m),resolveCallConfig:async()=>({})},
+    modelController:{catalog:async()=>({groups:readCatalog?[{id:'p',models:[{id:'a'},{id:'b'}]}]:[]})},
+    sessionController:{list:async()=>({items:[{sessionId:'super',projections:{values:{modelSelection:{next:selected}}}}]}),state:async()=>state,prompt:async req=>{prompts.push(req);return {accepted:true}},selectModel(){throw Error('must not change global model')}},
+    connection:{fetch:{register(def){http=def.fetch}}}
+  }
+  const getCtx=()=>({get:key=>services[key]})
+  const deps={getCtx,ledger,confirms:createConfirmsStub(),getStewardId:()=>ledger.state.settings.stewardId}
+  const reports=createReports({...deps,sendFile:async(to,name,bytes,valid)=>{assert.ok(valid());sent.push({to,name,bytes})}})
+  const models=createSupervisorModels({...deps,notify:(...args)=>notifications.push(args)})
+  createRoute({...deps,reports,models})()
+  async function call(op,body){return (await http(new Request('https://test.invalid/api/steward',{method:'POST',body:JSON.stringify({op,body})}))).json()}
+  const emit=(svc,id,type,data)=>svc.event(agents.get(id).session,{type,data})
+  return {remote:createOps({...deps,reports,models}),reports,models,ledger,prompts,sent,services,call,emit,notifications,get:selected=>agents.get(selected),selection:()=>selected,setState:v=>state=v,setCwd:v=>cwd=v,setCatalog:v=>readCatalog=v}
+}
+const from={chatId:'private',openId:'person',appId:'app',boundAt:'one'}
+function enter(f,id,requestId){f.emit(f.reports,id,'turn/start',{turn:2});f.emit(f.reports,id,'user/message',{source:{kind:'user',rpcId:requestId}})}
+const present=(f,file)=>f.emit(f.reports,'helper','deliverables/presented',{turn:2,callId:'call',files:[{path:file}]})
+const finish=f=>f.emit(f.reports,'helper','turn/end',{turn:2,reason:{kind:'completed'}})
+test('owner HTTP prompt → delegated helper → host present → owner chat download; no report bytes in generic RPC',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-reports-'));t.after(()=>fs.rm(root,{recursive:true,force:true}))
+  await fs.writeFile(path.join(root,'report.html'),'<main>Example</main>')
+  const f=fixture(root)
+  assert.equal((await f.call('owner.ask',{sessionId:'super',text:'/report report.html | summarize'})).ok,true)
+  const request=f.prompts[0];assert.match(request.content[0].text,/present/);enter(f,'super',request.requestId)
+  enter(f,'helper',f.reports.delegate('super','helper'));present(f,path.join(root,'report.html'));await finish(f);await finish(f)
+  const out=await f.call('supervisor.reports',{action:'list'});assert.equal(out.value.length,1);assert.equal(out.value[0].status,'ready')
+  for(const op of ['supervisor.reports','supervisor.models','supervisor.fallback','owner.ask'])assert.equal((await f.remote.handle(op,{action:'download',id:out.value[0].id,ownerHttp:true})).error.code,'steward/owner-only')
+  const file=await f.call('supervisor.reports',{action:'download',id:out.value[0].id})
+  assert.equal(Buffer.from(file.value.data,'base64').toString(),'<main>Example</main>');assert.equal(f.sent.length,0)
+})
+test('bound direct origin; undeclared text ignored; unexpected presented file waits for approval, only once',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-reports-'));t.after(()=>fs.rm(root,{recursive:true,force:true}))
+  const file=path.join(root,'summary.md');await fs.writeFile(file,'# ready')
+  const f=fixture(root);enter(f,'helper',f.reports.issue('helper',{to:from}))
+  f.emit(f.reports,'helper','assistant/message',{content:'send '+file});present(f,file);present(f,file);await finish(f)
+  const [r]=await f.reports.panel('list');assert.equal(r.status,'pending');assert.deepEqual(f.sent,[])
+  await Promise.all([f.reports.panel('approve',r.id),f.reports.panel('approve',r.id)]);assert.equal(f.sent.length,1);assert.deepEqual(f.sent[0].to,from)
+})
+test('changed root, changed binding, mixed input, unknown request, untrusted text, secrets never sent',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-reports-'));t.after(()=>fs.rm(root,{recursive:true,force:true}))
+  const file=path.join(root,'r.md');await fs.writeFile(file,'token=example')
+  for(const reason of ['root','binding','mixed','unknown','outside','text','sensitive','move']){
+    const f=fixture(root), key=f.reports.issue('helper',{to:from,expected:'r.md'});enter(f,'helper',reason==='unknown'?'unrelated':key)
+    if(reason==='root')f.emit(f.reports,'helper','workspace-root/change',{cwd:root})
+    if(reason==='move')f.setCwd(path.join(root,'new'))
+    if(reason==='binding')f.ledger.state.settings.feishu.boundAt='rebound'
+    if(reason==='mixed')f.emit(f.reports,'helper','user/message',{source:{kind:'user',rpcId:'another'}})
+    if(reason==='text')f.emit(f.reports,'helper','assistant/message',{content:file});else present(f,reason==='outside'?path.resolve(root,'../r.md'):file)
+    await finish(f);assert.equal(f.sent.length,0,reason);const items=await f.reports.panel('list')
+    assert.equal(items.length,reason==='sensitive'?1:0,reason);if(items.length)assert.equal(items[0].status,'blocked')
+  }
+  const mixed=fixture(root);enter(mixed,'super',mixed.reports.issue('super',{expected:'r.md',to:from}));const child=mixed.reports.delegate('super','helper');enter(mixed,'helper',child);mixed.emit(mixed.reports,'super','user/message',{source:{kind:'user',rpcId:'different'}});present(mixed,file);await finish(mixed);assert.equal((await mixed.reports.panel('list')).length,0)
+  for(const input of ['../r.md','C:/x.md','a.docx','.env.md','CON.md','abc.md:stream'])assert.throws(()=>parseReport('/report '+input+' | do it'))
+})
+test('fresh native subagent is bound through its real tool invocation and first parent message only',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-native-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));const file=path.join(root,'r.md');await fs.writeFile(file,'ready')
+  for(const trusted of [true,false]){
+    const f=fixture(root);enter(f,'super',f.reports.issue('super',{expected:'r.md',to:from}));const s={id:'child',header:{origin:'subagent',parentSession:'super'}}
+    const emit=(type,data)=>f.reports.event(s,{type,data})
+    await f.reports.aroundTool({name:trusted?'subagent':'other',toolStep:{},agent:f.get('super')},async()=>{emit('subagent/descriptor',{version:3});f.reports.nativeStart({id:'child',runId:'run',local:true,parentSessionId:'super'})})
+    emit('turn/start',{turn:1});emit('user/message',{source:{kind:'agent-message',senderSessionId:'super'}});emit('deliverables/presented',{turn:1,callId:'call',files:[{path:file}]});await emit('turn/end',{turn:1,reason:{kind:'completed'}});assert.equal(f.sent.length,trusted?1:0)
+  }
+})
+test('owner model entry point is API only; catalogue validation, session-only selection, independent probe, never replay',async()=>{
+  const f=fixture('unused'),command=text=>f.call('owner.ask',{sessionId:'super',text})
+  assert.match((await command('/models')).value.message,/p\/a/);assert.equal(f.prompts.length,0)
+  assert.equal((await command('/models p/missing')).ok,false);assert.equal(f.prompts.length,0)
+  assert.match((await command('/models p/b')).value.message,/已选择/);assert.equal(f.selection().model,'b');assert.equal(f.prompts.length,1)
+  assert.match(f.prompts[0].content[0].text,/探活/);f.setState({running:false,queue:['prior'],pendingInput:[]})
+  assert.match((await command('/models ping')).value.message,/未发送/);assert.equal(f.prompts.length,1)
+  f.services.sessionController.state=()=>{throw Error('unavailable')};assert.match((await command('/models p/a')).value.message,/已选择.*探活未确认/)
+})
+test('zero-budget recovery and bound Feishu health receipts use structured host signals',async()=>{
+  const f=fixture('unused');await f.models.command('ping',from);const request=f.prompts[0]
+  const event=(t,d)=>f.emit(f.models,'super',t,d)
+  event('turn/start',{turn:1});event('user/message',{source:{kind:'user',rpcId:request.requestId}});event('assistant/message',{turn:1,message:{content:[{type:'text',text:'private content'}]}});await event('turn/end',{turn:1,reason:{kind:'completed'}})
+  assert.equal(f.notifications.length,1);assert.doesNotMatch(f.notifications[0][0],/private content/)
+  await f.models.configure('p/b');event('turn/start',{turn:2});event('step/start',{turn:2,step:1});f.models.requestError({agent:f.get('super'),turn:2,step:1,provider:'p',failure:{code:'UNKNOWN_MODEL'},retryPolicy:{mode:'normal',maxRetries:0}})
+  await event('turn/end',{turn:2,reason:{kind:'error',error:{code:'UNKNOWN_MODEL'}}});assert.equal(f.selection().model,'b');assert.equal(f.notifications.length,2)
+})
+async function retry(f,{code='RATE_LIMIT',count=2,turn=3,step=1,started=true,reason='error',mode='normal'}={}){
+  const event=(type,data)=>f.emit(f.models,'super',type,data)
+  event('turn/start',{turn});event('step/start',{turn,step})
+  event('llm/retry',{turn,step,mode,maxRetries:2,retry:count,provider:'p',failure:{code},retryId:'series'})
+  if(started)event('llm/retry-started',{turn,step,retry:count,retryId:'series'})
+  await event('turn/end',{turn,reason:{kind:reason,error:{code}}})
+}
+test('real retry + started + terminal failure → one fallback, one notification, no replay; state survives duplicate event',async()=>{
+  const f=fixture('unused');await f.call('supervisor.fallback',{key:'p/b'})
+  for(const options of [{count:1},{started:false},{mode:'always'},{reason:'aborted'},{code:'AUTH'},{code:'ACCOUNT_QUOTA'},{code:'QUOTA'},{code:'CONTENT_REFUSED'}])await retry(f,options)
+  assert.equal(f.selection().model,'a');await retry(f);await retry(f);assert.equal(f.selection().model,'b')
+  assert.equal(f.notifications.length,1);assert.equal(f.prompts.length,0);assert.deepEqual(f.notifications[0][1],from)
+  assert.equal(f.ledger.state.modelFailovers.length,1);await f.call('supervisor.fallback',{key:''});assert.equal(f.ledger.state.settings.supervisorFallback,null)
+})

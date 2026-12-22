@@ -1365,7 +1365,7 @@ window.__ModuleLoader__.load({
       const rpc = connection && connection.rpc && typeof connection.rpc.call === 'function' ? connection.rpc : null;
       // 旧记录批量归档只使用宿主 owner-only HTTP，不走 viewer 可见的 Typert Remote。
       const ownerMemoArchive=op==='memo' && ['archive.preview','archive','archive.restore'].includes(body?.action);
-      if (rpc && !ownerMemoArchive && op!=='diagnostics') {
+      if (rpc && !ownerMemoArchive && op!=='diagnostics' && op!=='owner.ask' && !op.startsWith('supervisor.')) {
         let result;
         try {
           result = await rpc.call('/api', 'steward/call', { args: { request } }, signal);
@@ -3824,6 +3824,13 @@ window.__ModuleLoader__.load({
             if (busyRef.current) return;
             busyRef.current = true;
             if (aliveRef.current) setBusy(true);
+            if(sessionId===snapshot?.stewardId && /^\/models(?:\s|$)/i.test(text.trim())){
+              try{if(accessRef.current?.mode!=='owner')throw Error('仅本机所有者可操作');
+                const v=await call('supervisor.models',{key:text.trim().slice(7).trim()});
+                if(aliveRef.current){setModelReply({sessionId,message:v.message});setAskText('');setNotice({tone:'success',text:'模型接口已响应（未向模型发送该命令）'})}
+              }catch(err){if(aliveRef.current)setNotice({tone:'error',text:errorMessage(err)})}
+              finally{busyRef.current=false;if(aliveRef.current)setBusy(false)}return;
+            }
             // 0.3.8：用户发送消息时强制滚到底部（即使之前正在中间阅读）
             chatForceRef.current = true;
             chatStickRef.current = true;
@@ -3838,7 +3845,7 @@ window.__ModuleLoader__.load({
               return { ...prev, [sessionId]: list.map((item) => (item.id === localId ? { ...item, status } : item)) };
             });
             try {
-              const routed=await call('ask', { sessionId, text, mode, requestId:localId });
+              const routed=await call(accessRef.current?.mode==='owner'?'owner.ask':'ask', { sessionId, text, mode, requestId:localId });
               if (!aliveRef.current) return;
               // 服务端已接受：把这条乐观消息转正（保留展示直到下一次 detail 刷新里能读到它）
               mark('sent');
@@ -5366,6 +5373,12 @@ window.__ModuleLoader__.load({
                   'aria-pressed': showTools ? 'true' : 'false', onClick: () => setDetailMode(true),
                 }, t('detailFull'))),
               h('div', { className: 'stw-hint' }, t('detailModeHint')),
+              isSteward&&snapshot?.settings?.lastSupervisorFailover?.sessionId===stewardId?h('small',{role:'status'},'最近一次兜底：'+snapshot.settings.lastSupervisorFailover.from+' → '+snapshot.settings.lastSupervisorFailover.to+'（第 '+snapshot.settings.lastSupervisorFailover.turn+' 轮）'):null,
+              isSteward&&access.mode==='owner'&&modelReply?.sessionId===selected?h('pre',{className:'stw-section',role:'status'},modelReply.message):null,
+              isSteward&&access.mode==='owner'&&reportList.length?h('section',{className:'stw-section'},h('strong',null,'子会话报告'),reportList.map(r=>h('div',{className:'stw-row',key:r.id},
+                h('span',null,r.relative+' · '+({pending:'待你确认',checking:'校验中',ready:'已就绪',sent:'已发至原飞书私聊',blocked:'已拦截，请检查敏感内容或重新交付','delivery-unknown':'飞书未确认，请勿重复发送'}[r.status]||r.status)),
+                r.status==='pending'?h('button',{type:'button',disabled:busy,onClick:()=>reportAction(r.id,'approve')},r.toFeishu?'确认交付至原飞书私聊':'允许读取到本机面板'):null,
+                ['sent','ready','delivery-unknown'].includes(r.status)?h('button',{type:'button',onClick:()=>reportAction(r.id,'download')},'下载附件'):null))):null,
               // 0.3.10：更早的上下文在对话顶部加载（拉到最上面才看得到按钮）
               hasMoreTurns ? h('div', { className: 'stw-row stw-chat-older' },
                 h('button', { type: 'button', className: 'stw-btn', disabled: detailLoading, onClick: loadMoreTurns }, t('loadMore')),
@@ -5616,6 +5629,24 @@ window.__ModuleLoader__.load({
           const [railPreview, setRailPreview] = React.useState(null);
           // 0.7.1：常用列表/侧栏条目的操作子面板（重命名 / 移出常用）。追加在 hooks 末尾，避免打乱既有槽位。
           const [rowMenu, setRowMenu] = React.useState(null);
+          const [modelReply,setModelReply]=React.useState(null);
+          const [reportList,setReportList]=React.useState([]);
+          const [modelList,setModelList]=React.useState([]);
+          const [fallbackKey,setFallbackKey]=React.useState('');
+          const localReports=()=>call('supervisor.reports',{action:'list'});
+          React.useEffect(()=>{
+            let alive=true;
+            setReportList([]);
+            if(tab!=='chat'||access.mode!=='owner'||!stewardId||selected!==stewardId)return;
+            const refreshReports=()=>localReports().then(items=>{if(alive)setReportList(items)}).catch(()=>{if(alive)setReportList([])});
+            refreshReports();const timer=setInterval(refreshReports,5000);return()=>{alive=false;clearInterval(timer)};
+          },[tab,access.mode,stewardId,selected]);
+          const reportAction=(id,action)=>run(async()=>{
+            const v=await call('supervisor.reports',{id,action});
+            if(action==='download'){const bytes=Uint8Array.from(atob(v.data),x=>x.charCodeAt(0));const u=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
+              const a=document.createElement('a');a.href=u;a.download=v.name;a.click();setTimeout(()=>URL.revokeObjectURL(u),2000)}
+            setReportList(await localReports());
+          });
           const [exportView,setExportView]=React.useState(null);
           const [maskTerm,setMaskTerm]=React.useState('');
           const [reviewArchive, setReviewArchive] = React.useState(null);
@@ -5847,6 +5878,11 @@ window.__ModuleLoader__.load({
             const lastOverviewPath = lastOverview && typeof lastOverview.path === 'string' ? lastOverview.path : '';
             return h('div', { className: 'stw-more-page' },
             access.mode==='owner'?h('div',{className:'stw-section'},
+              h('strong',null,'总管家模型兜底'),
+              h('p',null,'当前兜底：'+(snapshot?.settings?.supervisorFallback?.sessionId===stewardId && snapshot?.settings?.supervisorFallback?.model?snapshot.settings.supervisorFallback.provider+'/'+snapshot.settings.supervisorFallback.model:'关闭')+'。仅在宿主重试耗尽后切换；不改变宿主全局默认。'),
+              h('button',{type:'button',disabled:busy||!stewardId,onClick:()=>run(async()=>{const m=await call('supervisor.models',{});setModelList(m.choices);setFallbackKey(m.fallback?m.fallback.provider+'/'+m.fallback.model:'')})},'读取已配置模型'),
+              modelList.length?h('select',{value:fallbackKey,onChange:e=>setFallbackKey(e.target.value),'aria-label':'兜底模型'},h('option',{value:''},'关闭兜底'),modelList.map(m=>h('option',{key:JSON.stringify(m),value:m.provider+'/'+m.model},m.provider+'/'+m.model))):null,
+              modelList.length?h('button',{type:'button',disabled:busy,onClick:()=>run(async()=>{await call('supervisor.fallback',{key:fallbackKey});await refresh({force:true,silent:true})},'兜底设置已保存')},'保存兜底'):null,
               h('button',{type:'button',className:'stw-btn',disabled:busy,onClick:exportRecords},'导出日志和交互记录'),
               h('small',null,'先在本机脱敏，再预览、审查和下载。请勿未经核对直接分享。'),
               exportView?h('div',{className:'stw-section'},
