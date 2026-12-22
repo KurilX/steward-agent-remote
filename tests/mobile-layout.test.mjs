@@ -120,3 +120,48 @@ test('0.4.1 手机适配：汇总表每个单元格带 data-label（窄屏卡片
   assert.ok(labels.includes('大致情况'), '应有大致情况列名')
   assert.ok(labels.includes('待验收'), '应有待验收列名')
 })
+
+test('grouped sidebar: long names never cover menu hit targets in wide or docked panels', async t => {
+  const { tmpdir } = await import('node:os')
+  const { spawnSync } = await import('node:child_process')
+  const { pathToFileURL } = await import('node:url')
+  const edge = process.env.STEWARD_TEST_BROWSER || (process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], 'Microsoft/Edge/Application/msedge.exe'))
+  if (!edge || !fs.existsSync(edge)) return t.skip('set STEWARD_TEST_BROWSER to a Chromium executable')
+  const app = loadClient()
+  const long = 'session-'.repeat(70)
+  app.render()
+  app.set(0, { rows:[{sessionId:STEWARD,display:long,tag:'管家助手',pinned:true},{sessionId:long,display:long,tag:long}], stewardId:STEWARD, settings:{}, suggestions:[], suggestPool:[], shares:[], shareCapability:{available:true} })
+  const tree = app.render()
+  const side = byClass(tree,c => c.split(' ').includes('stw-side'))[0]
+  const esc = x => String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;')
+  function html(n) {
+    if (Array.isArray(n)) return n.map(html).join('')
+    if (n == null || typeof n === 'boolean') return ''
+    if (typeof n !== 'object') return esc(n)
+    const kids = html(n.children)
+    if (typeof n.type !== 'string') return kids
+    return '<'+n.type+' class="'+esc(n.props.className||'')+'"'+(n.props.open?' open':'')+'>'+kids+'</'+n.type+'>'
+  }
+  assert.ok(side)
+  const dir = fs.mkdtempSync(path.join(tmpdir(),'steward-layout-'))
+  try {
+    const file = path.join(dir,'layout.html')
+    fs.writeFileSync(file, '<!doctype html><meta charset=utf-8><style>'+app.internals.CSS+'</style><div class="stw-page" style="height:650px"><div class="stw-shell">'+html(side)+'<main class="stw-shell-main"></main></div></div><output></output><script>'+String(function measure() {
+      const page=document.querySelector('.stw-page'), list=document.querySelector('.stw-side-list')
+      for(const w of [1000,520,320]) {
+        page.style.width=w+'px'
+        if((getComputedStyle(list).flexDirection==='row')!==(w<=720)) throw Error('breakpoint '+w)
+        const menus=[...list.querySelectorAll('.stw-edit-title')]
+        if(menus.length!==2) throw Error('missing controls')
+        for(const menu of menus) {
+          menu.scrollIntoView({block:'nearest',inline:'nearest'})
+          const r=menu.getBoundingClientRect(), h=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)
+          if(h!==menu || r.width<28) throw Error('menu not clickable '+w)
+        }
+      }
+      document.querySelector('output').textContent='PASS'
+    }).replace(/^function measure/,'(function measure')+')()</script>')
+    const result=spawnSync(edge,['--headless','--disable-gpu','--disable-extensions','--no-first-run','--user-data-dir='+path.join(dir,'profile'),'--window-size=1400,900','--dump-dom',pathToFileURL(file).href],{timeout:30000,encoding:'utf8',windowsHide:true})
+    assert.ok(result.stdout?.includes('<output>PASS</output>'),result.error?.message||result.stderr?.slice(-1500)||'failed DOM hit test')
+  } finally { fs.rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:200}) }
+})

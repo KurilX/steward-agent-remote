@@ -485,7 +485,8 @@ test('0.4.0 飞书：绑定用户的「面板」指令把完整面板推成卡�
   assert.ok(action.actions.some((btn) => btn.value.a === 'panel'))
   assert.match(bodyText, /collapsible_panel/)
   assert.match(bodyText, /看 小程序/)
-  assert.doesNotMatch(bodyText, /看总管家|看 s-2/)
+  assert.match(bodyText, /看总管家/)
+  assert.doesNotMatch(bodyText, /看 s-2/)
 })
 
 test('0.4.0 飞书：未绑定用户的卡片按钮回调被忽略；绑定用户的按钮可答题与按行动卡', async () => {
@@ -1221,6 +1222,16 @@ test('原生面板支持菜单、备忘、验收与派单，无需网页分享',
   await wait(20)
   const content = fake.created.sent.at(-1).content
   for(const label of ['总览图','待办','待验收','派单','检查报表']) assert.ok(content.includes(label),label)
+  const main = JSON.parse(content)
+  const visible = main.elements.filter(e => e.tag === 'action').flatMap(e => e.actions).map(b => b.text.content)
+  assert.deepEqual(visible, ['待答', '刷新', '看总管家', '常用列表', '汇总', '强制汇总'])
+  assert.equal(main.elements[1].tag, 'action', '高频操作紧跟状态摘要')
+  const more = main.elements.find(e => e.tag === 'collapsible_panel' && e.header.title.content === '更多操作与会话')
+  const dispatch = more.elements.flatMap(e => e.actions).find(b => b.text.content === '派单')
+  assert.ok(dispatch && dispatch.type !== 'primary')
+  assert.equal(dispatch.value.ui, 'panel')
+  await gateway._internal.handleCardAction({operator:{open_id:'other'},action:{value:dispatch.value}})
+  assert.ok(!ledger.snapshot().audit.some(x => x.action === 'feishu-panel-click'))
   await run(fake,gateway,'待办 整理图表')
   assert.ok(ops.some(x=>x.op==='memo' && x.body.text==='整理图表'))
   const click=async(value,form_value)=>{
@@ -1231,7 +1242,11 @@ test('原生面板支持菜单、备忘、验收与派单，无需网页分享',
   const check=JSON.parse(fake.created.sent.at(-1).content).elements.find(e=>e.tag==='action').actions[0].value
   await click(check)
   assert.ok(ops.some(x=>x.op==='memo' && x.body.id==='r' && x.body.done===true))
-  await click({a:'compose',kind:'chat'})
+  await click(dispatch.value)
+  const clicks = ledger.snapshot().audit.filter(x => x.action === 'feishu-panel-click')
+  assert.equal(clicks.length, 1)
+  assert.equal(clicks[0].target, 'dispatch')
+  assert.equal(clicks[0].after, undefined)
   const value=JSON.parse(fake.created.sent.at(-1).content).body.elements[1].elements[1].behaviors[0].value
   await click(value,{instruction:'请整理进度'})
   await click(value,{instruction:'请整理进度'})

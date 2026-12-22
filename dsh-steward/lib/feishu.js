@@ -329,6 +329,8 @@ export function compactCard(card) {
   })
   // 0.7.1：提问卡片首屏必须能看到完整选项，不折叠正文。
   const keepOpen = card?._kind === 'question'
+  const isPanel = card?._kind === 'panel'
+  const visibleRows = isPanel ? 3 : 2
   const actions = card.elements.filter(e => e.tag === 'action')
   let sections = 0
   for (const el of card.elements) {
@@ -341,11 +343,13 @@ export function compactCard(card) {
       elements.push(panel(heading || '查看详情', [{ tag: 'markdown', content }]))
     } else elements.push(el)
   }
-  elements.push(...actions.slice(0, 2))
+  // 面板的高频入口放在状态摘要之后，避免被长正文和折叠内容淹没。
+  if (isPanel) elements.splice(Math.min(1, elements.length), 0, ...actions.slice(0, visibleRows))
+  else elements.push(...actions.slice(0, visibleRows))
   // 提问卡片的选项按钮超过两行时也保持展开，避免长选项按钮藏进折叠面板。
-  if (actions.length > 2) {
-    if (keepOpen) elements.push(...actions.slice(2))
-    else elements.push(panel('更多操作与会话', actions.slice(2)))
+  if (actions.length > visibleRows) {
+    if (keepOpen) elements.push(...actions.slice(visibleRows))
+    else elements.push(panel('更多操作与会话', actions.slice(visibleRows)))
   }
   const out = { ...card, elements }
   delete out._kind
@@ -964,28 +968,38 @@ export function buildDetailButtons({ sessionId, attention }) {
 }
 
 /** 面板卡片按钮 */
-export function buildPanelButtons(sessionIds, stewardId) {
+export function buildPanelButtons(sessionIds, stewardId, pendingCount = 0) {
+  // 高优先级：待答、直接看总管家、看常用会话和报告。派单可直接发自然语言，保留在更多操作。
   const buttons = [
-    { label: '刷新', style: 'primary', value: { a: 'panel' } },
-    { label:'派单',style:'primary',value:{a:'compose',kind:'chat'} },
-    { label:'总览图',value:{a:'overview'} },
-    { label:'待办',value:{a:'memo',kind:'todo'} },
-    { label:'待验收',value:{a:'memo',kind:'review'} },
+    { label: pendingCount ? '回答提问 · ' + pendingCount : '待答', style: pendingCount ? 'primary' : 'default', value: { a: 'inbox' } },
+    { label: '刷新', value: { a: 'panel' } },
+    { label: '常用列表', style: 'primary', value: { a: 'list' } },
+    { label: '汇总', value: { a: 'summary' } },
+    { label: '强制汇总', value: { a: 'force' } },
+    { label: '总览图', value: { a: 'overview' } },
+    { label: '待办', value: { a: 'memo', kind: 'todo' } },
+    { label: '待验收', value: { a: 'memo', kind: 'review' } },
     { label: '排班表', value: { a: 'agenda' } },
     { label: '时间线', value: { a: 'history' } },
     { label: '提纲', value: { a: 'outline' } },
-    { label: '常用列表', value: { a: 'list' } },
-    { label: '汇总', value: { a: 'summary' } },
-    { label: '强制汇总', value: { a: 'force' } },
+    { label: '派单', value: { a: 'compose', kind: 'chat' } },
   ]
-  if (stewardId) buttons.splice(1, 0, { label: '看总管家', value: { a: 'view', s: stewardId } })
+  if (stewardId) buttons.splice(2, 0, { label: '看总管家', style: 'primary', value: { a: 'view', s: stewardId } })
   for (const row of (Array.isArray(sessionIds) ? sessionIds : []).slice(0, 6)) {
     const id = row.sessionId || row
     if (id === stewardId) continue
     const name = [row.alias, row.title, row.display].find(v => v && v !== id) || '会话 ' + (sessionIds.indexOf(row) + 1)
     buttons.push({ label: '看 ' + name, value: { a: 'view', s: String(id) } })
   }
-  return buttons
+  return buttons.map(button => ({ ...button, value: { ...button.value, ui: 'panel' } }))
+}
+
+// 仅记录操作类别，不记录会话ID、消息、表单、用户身份等内容。
+function panelActionCategory(value) {
+  if (value?.ui !== 'panel') return null
+  if (value.a === 'memo') return ['todo', 'review'].includes(value.kind) ? 'memo-' + value.kind : null
+  if (value.a === 'compose') return value.kind === 'chat' ? 'dispatch' : null
+  return ['inbox', 'view', 'list', 'summary', 'force', 'panel', 'overview', 'agenda', 'history', 'outline'].includes(value.a) ? value.a : null
 }
 
 export function createFeishuGateway(deps) {
@@ -2158,7 +2172,7 @@ export function createFeishuGateway(deps) {
     const rows = workRows(snap)
     const working = rows.filter(row => row.status === 'working').length
     const needsYou = rows.filter(row => row.status === 'needs-you').length
-    const parts = ['**在跑 ' + working + '　待拍板 ' + needsYou + '　常用 ' + rows.length + '**']
+    const parts = ['**在跑 ' + working + '　待拍板 ' + needsYou + '　常用 ' + rows.length + '**\n直接发消息即可与总管家对话。']
     for (const kind of ['todo','review']) {
       const open = (snap.memos || []).filter(m=>m.kind===kind && !m.doneAt).sort(byTag)
       parts.push('**'+(kind==='todo'?'待办':'待验收')+' · '+open.length+'**\n'+
@@ -2184,9 +2198,8 @@ export function createFeishuGateway(deps) {
       }
     }
     parts.splice(1, 0, pending.length > 0 ? `**待你拍板**\n${pending.join('\n')}` : '**待你拍板**\n暂无')
-    parts.push('发送「帮助」查看全部指令；点按钮可直接操作。')
-    const buttons = buildPanelButtons(rows, null)
-    if(snap.inbox?.length) buttons.unshift({label:'回答提问 · '+snap.inbox.length,value:{a:'inbox'},style:'primary'})
+    parts.push('发送「帮助」查看全部指令。')
+    const buttons = buildPanelButtons(rows, snap.stewardId, (snap.inbox || []).filter(q => !q.pending).length)
     const cards = buildCards({ title: '总管家面板', subtitle: null, template: 'blue', parts, buttons })
     const last = cards.at(-1)
     const actions = last.elements.filter(e=>e.tag==='action').flatMap(e=>e.actions)
@@ -2194,7 +2207,7 @@ export function createFeishuGateway(deps) {
       last.elements = last.elements.filter(e=>e.tag!=='action')
       cards.push(...buildCards({title:'管家操作',parts:['选择下方操作'],buttons}))
     }
-    return cards
+    return cards.map(card => ({ ...card, _kind: 'panel' }))
   }
 
   function pageOf(rows, offset, a) {
@@ -2585,6 +2598,9 @@ export function createFeishuGateway(deps) {
       received.set(key,Date.now()+600000)
       value = {...value,text}
     }
+    const category = panelActionCategory(value)
+    // 只统计通过绑定校验的主面板点击；统计失败不影响操作。
+    if (category) void ledger.audit({ action: 'feishu-panel-click', target: category }).catch(() => {})
     void processAction(value, { chatId, openId, ctxName }).catch((err) => {
       logger?.warn?.(`[dsh-steward] 飞书按钮操作失败：${cleanError(err)}`)
     })

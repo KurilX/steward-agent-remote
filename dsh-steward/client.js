@@ -1101,6 +1101,10 @@ window.__ModuleLoader__.load({
       '.stw-shell-side-hidden .stw-side{display:none}',
       '.stw-btn-ghost{min-height:32px;padding:4px 8px;border-color:transparent;background:transparent;color:var(--dsw-alias-label-secondary)}',
       '@media (max-width:720px){.stw-shell{flex-direction:column}.stw-side{width:auto;max-width:none;max-height:34vh;border-right:0;border-bottom:1px solid var(--stw-border-soft)}.stw-side-list{flex-direction:row;overflow-x:auto;overflow-y:hidden}.stw-side-item{flex:0 0 auto;width:190px;border-bottom:0}.stw-side-item-active{box-shadow:inset 0 2px 0 var(--dsw-alias-brand-primary)}}',
+      '.stw-page{container:steward-panel / inline-size}',
+      '.stw-side-list>.stw-tag-section{grid-template-columns:minmax(0,1fr);min-width:0}.stw-side-list>.stw-tag-section>summary{overflow-wrap:anywhere}',
+      '.stw-side-entry{display:grid;grid-template-columns:minmax(0,1fr) auto}.stw-side-entry>.stw-side-item{min-width:0;width:100%}.stw-side-entry>.stw-edit-title{justify-self:end}',
+      '@container steward-panel (max-width:720px){.stw-shell{flex-direction:column}.stw-side{width:100%;max-width:100%;max-height:34vh;border-right:0;border-bottom:1px solid var(--stw-border-soft)}.stw-side-list{flex-direction:row;overflow-x:auto;overflow-y:hidden}.stw-side-list>.stw-tag-section,.stw-side-list>.stw-side-entry{flex:0 0 min(230px,85cqw);max-width:85cqw}.stw-side-list>.stw-tag-section{max-height:24vh;overflow-y:auto}.stw-side-item-active{box-shadow:inset 0 2px 0 var(--dsw-alias-brand-primary)}}',
       '.stw-md-strong{font-weight:650}',
       '.stw-md-em{font-style:italic}',
       '.stw-md-del{text-decoration:line-through;color:var(--dsw-alias-label-secondary)}',
@@ -5588,6 +5592,7 @@ window.__ModuleLoader__.load({
           const [tagName,setTagName]=React.useState('');
           const [suggested,setSuggested]=React.useState([]);
           const [preference,setPreference]=React.useState(null);
+          const [decisionWait,setDecisionWait]=React.useState(null);
           const [memoTargets, setMemoTargets] = React.useState({});
           const [editTitle, setEditTitle] = React.useState(null);
           const [rates, setRates] = React.useState(() => {
@@ -5934,21 +5939,23 @@ window.__ModuleLoader__.load({
                 },accept?'已创建':'已拒绝')},accept?'确认创建':'拒绝')))),
               inbox.map((q,i)=>h('details',{key:q.key,open:i===0,className:'stw-tag-section'},
                 h('summary',null,(i+1)+' · '+q.name+' · '+q.text),
-                h('small',null,'提问时间 '+new Date(q.at).toLocaleString()+(snapshot.settings?.autoDecision?' · 代答时间 '+new Date(q.at+3600000).toLocaleString():'')),
+                h('small',null,'提问时间 '+new Date(q.at).toLocaleString()+(snapshot.settings?.autoDecision&&!q.deferred&&!q.pending?' · 最早代答 '+new Date(q.at+(snapshot.settings.decisionWaitMinutes||60)*60000).toLocaleString():'')),
                 h('p',null,q.context||'暂无更多背景'),q.error?h('p',null,q.error):null,
                 q.pending?h('p',null,'已暂存回答，等待宿主接收'):renderQuestion(q,i))),
               h('strong',null,'自动拍板'),
-              h('small',null,'每题独立计时一小时。开启后，管家模型会参考偏好和近期人工答案，自动提交决定。需要本人确认的事项仍会保留。'),
+              h('small',null,'每题独立计时。仅识别为可逆本地偏好且可取得干净 Git 回滚点时自动提交；审批、外部操作、高风险及不明确事项仍须本人确认。'),
+              h('label',{className:'stw-row'},'等待时间（分钟）',h('input',{type:'number',className:'stw-input',min:1,max:10080,step:1,disabled:access.readOnly,value:decisionWait??snapshot?.settings?.decisionWaitMinutes??60,onChange:e=>setDecisionWait(e.target.value)})),
               h('textarea',{className:'stw-textarea',placeholder:'填写你的决策偏好和不可代答的事项',maxLength:2000,disabled:access.readOnly,
                 value:preference??snapshot?.settings?.decisionPreferences??'',onChange:e=>setPreference(e.target.value)}),
               h('div',{className:'stw-row'},[true,false].map(enabled=>h('button',{key:String(enabled),className:'stw-btn'+(enabled===Boolean(snapshot?.settings?.autoDecision)?' stw-btn-primary':''),disabled:busy||access.readOnly,
-                onClick:()=>run(async()=>applySnapshot(await call('settings.decision',{enabled,preferences:preference??snapshot?.settings?.decisionPreferences??''})),enabled?'自动拍板已开启':'自动拍板已关闭')},
+                onClick:()=>run(async()=>applySnapshot(await call('settings.decision',{enabled,waitMinutes:Number(decisionWait??snapshot?.settings?.decisionWaitMinutes??60),preferences:preference??snapshot?.settings?.decisionPreferences??''})),enabled?'自动拍板已开启':'自动拍板已关闭')},
                 (enabled?'开启':'关闭')+'并保存'+(enabled===Boolean(snapshot?.settings?.autoDecision)?'（当前）':'')))),
               h('strong',null,'决策记录'),
               (snapshot?.decisions||[]).map(d=>h('details',{key:d.sessionId+d.callId+d.at+d.status,className:'stw-tag-section'},
                 h('summary',null,d.source+' · '+d.name+' · '+new Date(d.at).toLocaleString()),
                 h('p',null,d.question),h('p',null,d.context),
                 h('p',null,d.answers.map(a=>[...a.selected,a.custom].filter(Boolean).join('、')).join(' / ')),
+                d.autoAttempt?h('div',null,h('p',null,'代答依据：'+d.autoAttempt.evidence+' · 等待 '+d.autoAttempt.waitMinutes+' 分钟'),h('p',null,d.autoAttempt.impact),h('p',null,'回滚基线（拍板前干净提交）：'),h('code',null,d.autoAttempt.rollback?.repository+' @ '+d.autoAttempt.rollback?.commit),h('small',null,'如需撤销，仅核对并 revert 本次决策产生的后续提交，切勿重置或丢弃无关修改。')):null,
                 h('small',null,({answered:'已提交',stale:'已关闭',queued:'已排队',deferred:'待本人确认'}[d.status]||d.status)+' · '+d.reason)))));
           const exportRecords=()=>run(async()=>{
             const data=await call('diagnostics',{});

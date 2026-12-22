@@ -1,11 +1,11 @@
-import {randomUUID} from 'node:crypto'
+import {randomUUID,createHash} from 'node:crypto'
 import {attachDescendants,buildDetail,readTitle,readDecisionProjections,readQuestionState,mapLimited,NO_ABORT_SIGNAL} from './observe.js'
 import {answerQuestion} from './act.js'
 import {resolveOutlineModel,resolveLlmService} from './outline.js'
 import {meteredStream} from './usage.js'
 import {tagged} from './groups.js'
 
-const HOUR=3600000
+import {captureDecisionCheckpoint,decisionWaitMinutes,locallyReversible} from './decision.js'
 const key=(sid,cid)=>JSON.stringify([sid,cid])
 const final=new Set(['answered','stale','queued'])
 
@@ -21,7 +21,7 @@ function validate(item,answers) {
   })
 }
 
-export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
+export function createInbox({getCtx,ledger,feishu,logger,now=Date.now,checkpoint=captureDecisionCheckpoint}) {
   const state=()=>ledger.snapshot()
   const owner=()=>state().settings.stewardId
   const current=()=> (state().questions||[]).filter(q=>q.owner===owner() && (q.root===owner() || Object.hasOwn(state().watch,q.root)))
@@ -45,35 +45,60 @@ export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
       if(!current().includes(head)) void pushHead()
     }
   }
+  const decisionSettingsVersion=()=>createHash('sha256').update(JSON.stringify([state().settings.decisionPreferences,decisionWaitMinutes(state().settings)])).digest('hex')
+  function due(item){return !stopped&&owner()&&current().includes(item)&&state().settings.autoDecision&&!item.pending&&!item.deferred&&now()-item.at>=decisionWaitMinutes(state().settings)*60000&&item.state==='continued'}
+  async function defer(item,reason){
+    if(!due(item)||sending.has(item.key))return
+    await ledger.mutate(s=>{
+      item.error='保留给用户：'+reason;item.deferred=true;item.retryAt=Number.MAX_SAFE_INTEGER
+      s.decisions||=[]
+      s.decisions.unshift({owner:item.owner,sessionId:item.sessionId,callId:item.callId,name:item.name,question:item.text,context:item.context,askedAt:item.at,at:now(),source:'管家',answers:[],reason:item.error,status:'deferred',...(item.autoAttempt?{autoAttempt:item.autoAttempt}:{})})
+      s.decisions.length=Math.min(s.decisions.length,300)
+    })
+    void pushHead()
+  }
   async function finish(item,result,answers,source,reason) {
     await ledger.mutate(s=>{
       s.questions=s.questions.filter(q=>q!==item)
       s.decisions||=[]
       s.decisions.unshift({owner:item.owner,sessionId:item.sessionId,callId:item.callId,name:item.name,
-        question:item.text,context:item.context,askedAt:item.at,at:now(),source,answers,reason,status:result.status})
+        question:item.text,context:item.context,askedAt:item.at,at:now(),source,answers,reason,status:result.status,...(item.autoAttempt?{autoAttempt:item.autoAttempt}:{})})
       s.decisions.length=Math.min(s.decisions.length,300)
     })
-    await ledger.audit({action:'question-'+source,target:item.sessionId,after:{callId:item.callId,status:result.status}})
+    await ledger.audit({action:'question-'+source,target:item.sessionId,after:{callId:item.callId,status:result.status,...(item.autoAttempt?{autoAttempt:item.autoAttempt}:{})}})
     void pushHead()
   }
-  async function submit(item,raw,source='用户',reason='') {
+  async function submit(item,raw,source='用户',reason='',attempt=null) {
     if(!current().includes(item)) return {status:'stale',message:'提问已失效'}
     if(sending.has(item.key)) return {status:'busy',message:'正在提交答案'}
+    if(source==='管家'&&(!attempt||!due(item)||!locallyReversible(item)||item.autoAttempt))return {status:'stale'}
     const answers=validate(item,raw)
     const ctx=getCtx()
     sending.add(item.key)
     try {
       let result
+      // Record before dispatch. An uncertain delivery is never retried after restart.
+      if(source==='管家'){
+        await ledger.mutate(()=>{item.autoAttempt=attempt})
+        if(!due(item)||!locallyReversible(item)||attempt.settingsVersion!==decisionSettingsVersion())return {status:'stale'}
+      }
       const wait=waits.get(item.key)
+      if(source==='管家'&&item.waterfall&&!wait)return {status:'stale'}
       if(wait) {
-        if(!wait.resolve({answers})) return {status:'stale',message:'原提问已关闭'}
+        if(!wait.resolve({answers},source)) return {status:'stale',message:'原提问已关闭'}
         result={status:'answered',message:'已交还给正在等待的会话'}
       } else if(item.delegated) {
         const content=[{type:'text',text:'[总管家转交 · '+source+'回答] '+item.text+'\n'+JSON.stringify(answers)}]
         await ctx.get('subagents').prompt({requestId:item.token,childSessionId:item.sessionId,delivery:'queue',content},NO_ABORT_SIGNAL)
         result={status:'answered',message:'已转交子代理'}
       } else {
-        const status=await readQuestionState(ctx,item.sessionId,item.callId)
+        let status
+        if(source==='管家'){
+          const live=(await readDecisionProjections(ctx,item.sessionId)).questions.find(q=>q.callId===item.callId)
+          if(!live||!locallyReversible({...item,questions:live.questions}))return {status:'stale'}
+          if(JSON.stringify(live.questions.map(q=>[q.id,q.question,q.options.map(o=>o.label)]))!==JSON.stringify(item.questions.map(q=>[q.id,q.question,q.options.map(o=>o.label)])))return {status:'stale'}
+          status=live.state
+        }else status=await readQuestionState(ctx,item.sessionId,item.callId)
         if(status==='open') {
           if(source==='用户') {
             await ledger.mutate(()=>{item.pending=answers})
@@ -85,7 +110,7 @@ export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
         if(status!=='continued') result={status:'stale',message:'问题已关闭'}
         else {
           const target=await ctx.get('sessionController').resolveAgent(item.sessionId)
-          if(!current().includes(item) || (source==='管家' && (!state().settings.autoDecision || item.pending))) return {status:'stale'}
+          if(!current().includes(item) || (source==='管家' && (!due(item) || !locallyReversible(item) || attempt.settingsVersion!==decisionSettingsVersion()))) return {status:'stale'}
           result=await answerQuestion(ctx,target?.agent||target?.error?target:{agent:target},item.callId,answers)
         }
       }
@@ -95,11 +120,14 @@ export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
     } finally {sending.delete(item.key)}
   }
   async function decide(item) {
-    if(item.questions.some(q=>q.intent?.kind==='approval') || stopped || !owner() || !state().settings.autoDecision || item.pending || deciding.has(item.key) ||
-       now()-item.at<HOUR || item.state!=='continued' || item.retryAt>now()) return
+    if(!due(item)||deciding.has(item.key)||sending.has(item.key)||item.retryAt>now())return
+    if(item.autoAttempt){await defer(item,'上次代答提交状态不确定，请人工核对，避免重复提交');return}
+    if(!locallyReversible(item)){await defer(item,'不属于可识别的可逆本地偏好，或涉及审批/风险');return}
     deciding.add(item.key)
     try {
       const ctx=getCtx()
+      const settingsVersion=decisionSettingsVersion()
+      const unchanged=()=>settingsVersion===decisionSettingsVersion()
       const model=await resolveOutlineModel(ctx,owner(),ledger,'decision')
       const history=(state().decisions||[]).filter(d=>d.owner===owner() && d.source==='用户' && d.status==='answered').slice(0,6)
         .map(d=>({question:d.question,answers:d.answers}))
@@ -112,8 +140,9 @@ export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
         messages:[{role:'user',content:[{type:'text',text:JSON.stringify(data)}]}],
       },ledger,owner(),'管家决策')) if(chunk.type==='text-delta') text+=chunk.text
       const parsed=JSON.parse(text.replace(/^`{3}(json)?|\s*`{3}$/gi,'').trim())
-      if(stopped || !current().includes(item) || !state().settings.autoDecision || item.pending) return
+      if(!due(item)||sending.has(item.key)||!unchanged())return
       if(parsed.defer) {
+        if(!due(item)||sending.has(item.key))return
         await ledger.mutate(s=>{
           item.error='保留给用户：'+String(parsed.reason||'需确认')
           item.deferred=true
@@ -126,10 +155,16 @@ export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
         void pushHead()
         return
       }
-      await submit(item,parsed.answers,'管家',String(parsed.reason||'').slice(0,500))
+      const answers=validate(item,parsed.answers)
+      if(answers.some(a=>a.custom||!a.selected.length)){await defer(item,'自动代答只能从原有安全选项中选择');return}
+      let rollback
+      try{rollback=await checkpoint(ctx,item)}catch(err){await defer(item,'无法建立 Git 回滚点：'+err.message);return}
+      if(!due(item)||sending.has(item.key)||!unchanged())return
+      const reason=String(parsed.reason||'').slice(0,500)
+      await submit(item,answers,'管家',reason,{at:now(),waitMinutes:decisionWaitMinutes(state().settings),reason,settingsVersion,evidence:'当前题目、用户偏好、近期人工答案',impact:'仅提交可逆本地偏好；不授予额外操作权限',answers,rollback})
     } catch(err) {
       warn(err)
-      await ledger.mutate(()=>{item.retryAt=now()+300000;item.error=err.message})
+      if(current().includes(item))await ledger.mutate(()=>{item.retryAt=now()+300000;item.error=err.message})
     } finally {deciding.delete(item.key)}
   }
   async function inspect(row) {
@@ -216,9 +251,9 @@ export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
     if(signal?.aborted) throw signal.reason
     const native=new AbortController()
     const at=match?.at || now()
-    let done=false,resolve,reject
+    let done=false,resolve,reject,winner
     const response=new Promise((ok,fail)=>{resolve=ok;reject=fail})
-    const claim=value=>{if(done)return false;done=true;resolve(value);return true}
+    const claim=(value,source='native')=>{if(done)return false;done=true;winner=source;resolve(value);return true}
     const cancel=err=>{if(!done){done=true;reject(err)}}
     const abort=()=>cancel(signal.reason || new Error('问题已取消'))
     signal?.addEventListener('abort',abort,{once:true})
@@ -257,7 +292,7 @@ export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
         if(err?.code!=='NO_PROVIDER') cancel(err)
       })
       const value=await response
-      if(!sending.has(id) && current().includes(entry)) await finish(entry,{status:'answered'},value.answers,'用户','DSH 原生回答')
+      if(winner==='native' && current().includes(entry)) await finish(entry,{status:'answered'},value.answers,'用户','DSH 原生回答')
       return value
     } finally {
       waits.delete(id)
@@ -265,7 +300,7 @@ export function createInbox({getCtx,ledger,feishu,logger,now=Date.now}) {
       signal?.removeEventListener('abort',abort)
       native.abort()
       try {req.signal=signal} catch {}
-      if(!sending.has(id) && current().includes(entry)) {
+      if(!sending.has(id) && current().includes(entry) && !winner) {
         if(req.wait?.timed && signal?.aborted) await ledger.mutate(()=>{entry.waterfall=false;entry.state='open'})
         else await finish(entry,{status:'stale'},[],'宿主','原始提问已结束')
       }

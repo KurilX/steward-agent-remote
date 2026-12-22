@@ -12,7 +12,7 @@ import {buildDetail} from '../dsh-steward/lib/observe.js'
 import {editMemo} from '../dsh-steward/lib/memo.js'
 
 const question={id:'q',question:'选择布局',options:[{label:'紧凑'},{label:'宽松'}]}
-function fixture(){
+function fixture(checkpoint=async()=>({repository:'fixture',commit:'a'.repeat(40),kind:'clean-git-head',capturedAt:1})){
   let clock=10000
   const pushed=[],answered=[],models=[],switched=[],pending=new Map()
   const services={
@@ -45,7 +45,7 @@ function fixture(){
   const ledger=createLedgerStub({settings:{stewardId:'chief',feishu:{enabled:true,boundOpenId:'o'},decisionPreferences:'紧凑优先'},
     watch:{a:{sessionId:'a'},b:{sessionId:'b'}}})
   const getCtx=()=>createCtxStub(services)
-  const deps={ledger,getCtx,feishu:{pushQuestion:async q=>pushed.push(q),status:()=>({})},now:()=>clock,
+  const deps={ledger,getCtx,checkpoint,feishu:{pushQuestion:async q=>pushed.push(q),status:()=>({})},now:()=>clock,
     getStewardId:()=> 'chief',confirms:createConfirmsStub(),revisions:new Map()}
   const inbox=createInbox(deps)
   const ops=createOps({...deps,inbox})
@@ -89,7 +89,7 @@ test('独立超时并发代答，不重复提交，关闭时不调用模型',asy
   assert.equal(answered.length,2)
   assert.match(JSON.stringify(models[0]),/紧凑优先/)
   assert.equal(ledger.state.decisions.length,2)
-  assert.ok(ledger.state.decisions.every(d=>d.source==='管家'&&d.reason==='符合偏好'))
+  assert.ok(ledger.state.decisions.every(d=>d.source==='管家'&&d.reason==='符合偏好'&&d.autoAttempt.rollback.commit==='a'.repeat(40)))
 })
 
 test('受托子代理无法原生提问时通过独立消息路由回答',async()=>{
@@ -250,4 +250,42 @@ test('创建会话须明确给出工作目录并由用户确认，确认单不�
   assert.equal((await ops.handle('session.confirm',{id,accept:true})).ok,false)
   assert.equal(ledger.state.watch.new.tag,'管家助手')
   assert.equal(created.length,1)
+})
+
+test('配置等待时间生效，审批问题不被自动提交',async()=>{
+  const {inbox,pending,advance,ledger,models,answered,ops}=fixture()
+  assert.equal((await ops.handle('settings.decision',{enabled:true,waitMinutes:0})).ok,false)
+  assert.equal((await ops.handle('settings.decision',{enabled:true,waitMinutes:2})).ok,true)
+  assert.equal(ledger.state.settings.decisionWaitMinutes,2)
+  pending.set('a',[{callId:'safe',state:'continued',questions:[question]},{callId:'approval',state:'continued',questions:[{...question,intent:{kind:'approval'}}]}])
+  await inbox.scan();advance(119999);await inbox.scan();await settle();assert.equal(models.length,0)
+  advance(1);await inbox.scan();await settle();assert.equal(models.length,1);assert.equal(answered.length,1)
+  assert.equal(ledger.state.decisions.find(d=>d.callId==='approval').status,'deferred')
+  assert.equal(ledger.state.decisions.find(d=>d.callId==='safe').autoAttempt.waitMinutes,2)
+})
+test('无法建立回滚点不自动回答',async()=>{
+ const {inbox,pending,advance,ledger,answered}=fixture(async()=>{throw Error('dirty')})
+ ledger.state.settings.autoDecision=true;ledger.state.settings.decisionWaitMinutes=1
+ pending.set('a',[{callId:'safe',state:'continued',questions:[question]}])
+ await inbox.scan();advance(60000);await inbox.scan();await settle();assert.equal(answered.length,0)
+ assert.equal(ledger.state.decisions[0].status,'deferred');assert.match(ledger.state.decisions[0].reason,/dirty/)
+})
+test('建立回滚点期间人工答复优先，自动答案不重复投递',async()=>{
+ let release;const gate=new Promise(r=>release=r)
+ const {inbox,pending,advance,ledger,answered}=fixture(()=>gate)
+ ledger.state.settings.autoDecision=true;ledger.state.settings.decisionWaitMinutes=1
+ pending.set('a',[{callId:'race',state:'continued',questions:[question]}])
+ await inbox.scan();advance(60000);await inbox.scan();await settle()
+ await inbox.submit(inbox.current()[0],[{id:'q',selected:['宽松']}])
+ release({repository:'fixture',commit:'a'.repeat(40)});await settle()
+ assert.equal(answered.length,1);assert.equal(ledger.state.decisions[0].source,'用户')
+})
+test('重启前的不确定代答不会重新发送',async()=>{
+ const {inbox,pending,advance,ledger,answered,models}=fixture()
+ ledger.state.settings.autoDecision=true;ledger.state.settings.decisionWaitMinutes=1
+ pending.set('a',[{callId:'previous',state:'continued',questions:[question]}])
+ await inbox.scan();inbox.current()[0].autoAttempt={rollback:{commit:'a'.repeat(40)}}
+ advance(60000);await inbox.scan();await settle()
+ assert.equal(answered.length,0);assert.equal(models.length,0)
+ assert.equal(ledger.state.decisions[0].status,'deferred')
 })

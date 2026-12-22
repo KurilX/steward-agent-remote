@@ -5,6 +5,7 @@
 
 import { recentChat, buildRows, buildDetail, detectAttention, attachDescendants, readEvents, readTitle, collectInteractions, readQuestionState, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
 import { editMemo, memos } from './memo.js'
+import { decisionWaitMinutes, validDecisionWait } from './decision.js'
 import { collectBoard } from './board.js'
 import { agenda } from './planner.js'
 import { generateOutline } from './outline.js'
@@ -459,11 +460,13 @@ export function createOps(deps) {
         return pass({message:'请查看自检卡片，三分钟内有效。'})
       }
       case 'settings.decision':
+        if(input.waitMinutes!==undefined && !validDecisionWait(input.waitMinutes)) return fail('等待时间须为 1 至 10080 的整数分钟')
         await ledger.mutate(s=>{
           s.settings.autoDecision=input.enabled===true
+          s.settings.decisionWaitMinutes=input.waitMinutes??decisionWaitMinutes(s.settings)
           s.settings.decisionPreferences=String(input.preferences||'').trim().slice(0,2000)
         })
-        await ledger.audit({action:'auto-decision',target:getStewardId(),after:{enabled:input.enabled===true}})
+        await ledger.audit({action:'auto-decision',target:getStewardId(),after:{enabled:input.enabled===true,waitMinutes:decisionWaitMinutes(ledger.snapshot().settings)}})
         return pass(await snapshot())
       case 'tags':
         try {
