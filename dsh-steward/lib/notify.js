@@ -8,6 +8,7 @@
 //   - 通知通过 sessionController.prompt 以 queue 模式发给总管家会话，由总管家决定是否调工具去看、去总结。
 // 默认开启；台账 settings.autoNotify.enabled === false 时关闭。
 
+import { finishLongQuery } from './long-query.js'
 import { classifyPatrol, patrolMode, recordPatrol, scheduledSource } from './patrol.js'
 import { cleanVisibleText, readTitle, readEvents, NO_ABORT_SIGNAL } from './observe.js'
 
@@ -57,7 +58,8 @@ export function formatCompletionNotice(items) {
     const label = item.label && item.label !== item.sessionId ? `${item.label}（${item.sessionId}）` : item.sessionId
     const kind = item.reason && item.reason !== 'completed' ? `，结束原因 ${item.reason}` : ''
     lines.push(`- ${label}${kind}`)
-    if(item.tag==='管家助手') lines.push('助手已交回任务，请立即核验并向用户总结交付结果和下一步。')
+    if(item.investigation)lines.push('只读调查 '+item.investigation.slice(-8)+' 已结束。核对该助手本轮答复即可；不创建待验收或审批。')
+    else if(item.tag==='管家助手') lines.push('助手已交回任务，请立即核验并向用户总结交付结果和下一步。')
   }
   return lines.join('\n')
 }
@@ -194,7 +196,7 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions, push
         const title=label
         if (tag) label = '【' + tag + '】' + label
         lastNotified.set(sessionId, { turn: info.turn, at: now })
-        items.push({ sessionId, label, target, title, tag, reason: info.reason, reply, schedule:info.schedule, instruction:info.instruction, runId:info.runId, phoneOnly: phoneOnly.has(sessionId) || Boolean(stewardId && info.parent === stewardId) })
+        items.push({ investigation:!info.mixedSource && (ledger.snapshot().longQueries||[]).find(j=>j.id===info.runId && j.helper===sessionId)?.id, sessionId, label, target, title, tag, reason: info.reason, reply, schedule:info.schedule, instruction:info.instruction, runId:info.runId, phoneOnly: phoneOnly.has(sessionId) || Boolean(stewardId && info.parent === stewardId) })
       }
       if (items.length === 0) return
       // 只根据当前回合真实定时来源识别，而不是给整个会话贴永久巡查标签。
@@ -223,7 +225,7 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions, push
       if (stewardId) {
         await ledger.mutate(s=>{
           s.completions||=[]
-          for(const item of items) s.completions.push({
+          for(const item of items.filter(i=>!i.investigation)) s.completions.push({
             id:'completion-'+now+'-'+item.sessionId,sessionId:stewardId,targets:[item.target],at:now,end:now,
             text:item.title, note:cleanVisibleText(item.reply).slice(-600) || item.reason,
             status:item.patrol==='unknown'?'unknown':item.patrol==='anomaly'?'failed':['completed','success','stop'].includes(item.reason)?'done':'failed',
@@ -276,7 +278,9 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions, push
       const incoming=scheduledSource(event.data)
       const previous=turnSource.get(sessionId)
       const schedule=previous && previous.schedule!==incoming ? null : incoming
-      turnSource.set(sessionId,{schedule,sourceKnown:true,instruction:textOfContent(event.data?.message?.content ?? event.data?.content),runId:event.data?.source?.rpcId || event.time || null})
+      const incomingRpc=event.data?.source?.rpcId || event.time || null
+      const mixedSource=Boolean(previous && (previous.mixedSource || previous.runId!==incomingRpc))
+      turnSource.set(sessionId,{schedule,mixedSource,sourceKnown:true,instruction:textOfContent(event.data?.message?.content ?? event.data?.content),runId:incomingRpc})
       lastAssistant.delete(sessionId)
       return
     }
@@ -286,7 +290,9 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions, push
       return
     }
     if (event.type !== 'turn/end') return
-    if (!enabled()) return
+    const rpc=turnSource.get(sessionId)?.mixedSource ? null : turnSource.get(sessionId)?.runId
+    void finishLongQuery(ledger,sessionId,rpc,event.data?.turn??null,reasonKind(event.data?.reason),Boolean(lastAssistant.get(sessionId))).catch(e=>logger?.warn?.(e.message))
+    if (!enabled()) {turnSource.delete(sessionId);lastAssistant.delete(sessionId);return}
     const turn = typeof event.data?.turn === 'number' ? event.data.turn : null
     if (turn !== null && lastTurn.get(sessionId) === turn) return
     if (turn !== null) lastTurn.set(sessionId, turn)

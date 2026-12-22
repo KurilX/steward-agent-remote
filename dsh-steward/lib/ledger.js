@@ -107,6 +107,7 @@ function normalize(raw) {
           : {}),
       },
     },
+    longQueries: Array.isArray(raw.longQueries) ? raw.longQueries : [],
     watch: raw.watch && typeof raw.watch === 'object' ? raw.watch : {},
     suggest: raw.suggest && typeof raw.suggest === 'object' ? raw.suggest : {},
     memos: Array.isArray(raw.memos) ? raw.memos : [],

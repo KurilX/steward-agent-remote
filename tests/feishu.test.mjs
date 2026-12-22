@@ -552,6 +552,15 @@ test('0.4.0 飞书：文本指令「看」「问」「答」「按」「模型�
   assert.deepEqual(ops.find((item) => item.op === 'watch.remove').body, { sessionId: 's-2' })
 })
 
+test('飞书自然语言直接显示调查收据，不声称总管家正在排队',async()=>{
+ const {gateway,ledger,fake}=makeGateway({handle:async(op)=>({ok:true,value:op==='snapshot'?SNAP:{delegation:true,accepted:false,message:'没有空闲助手；请人工选择。'}})})
+ await gateway.configure({appId:CRED,appSecret:'secret'});await seedBinding(gateway,ledger)
+ await run(fake,gateway,'排查 BD 和 APW 的原始日志')
+ const replies=fake.created.sent.map(x=>x.content).join('')
+ assert.match(replies,/没有空闲助手/);assert.doesNotMatch(replies,/总管家正在忙/)
+ gateway.dispose()
+})
+
 test('0.4.2 飞书：自然语言不拦截，自动转给总管家对话（queue），仅指令词开头才执行指令', async () => {
   const { gateway, ledger, fake, ops } = makeGateway()
   await gateway.configure({ appId: CRED, appSecret: 'secret' })

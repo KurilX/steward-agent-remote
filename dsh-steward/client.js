@@ -3838,12 +3838,12 @@ window.__ModuleLoader__.load({
               return { ...prev, [sessionId]: list.map((item) => (item.id === localId ? { ...item, status } : item)) };
             });
             try {
-              await call('ask', { sessionId, text, mode });
+              const routed=await call('ask', { sessionId, text, mode, requestId:localId });
               if (!aliveRef.current) return;
               // 服务端已接受：把这条乐观消息转正（保留展示直到下一次 detail 刷新里能读到它）
               mark('sent');
               if (selectedRef.current === sessionId && askText === text) setAskText('');
-              setNotice({ tone: 'success', text: mode === 'steer' ? t('askSentSteer') : t('askSentQueue') });
+              setNotice({ tone: routed?.delegation&&!routed.accepted?'error':'success', text: routed?.message || (mode === 'steer' ? t('askSentSteer') : t('askSentQueue')) });
               void refresh({ force: false, silent: true });
               if (selectedRef.current === sessionId) reloadDetail(true);
               // 后续刷新读到真实消息后清掉本地占位（避免重复显示）
@@ -3878,7 +3878,8 @@ window.__ModuleLoader__.load({
             });
             mark('pending');
             try {
-              await call('ask', { sessionId, text: item.text, mode: item.mode });
+              const routed=await call('ask', { sessionId, text: item.text, mode: item.mode, requestId:item.id });
+              if(routed?.delegation||routed?.statusReply)setNotice({tone:routed.accepted?'success':'error',text:routed.message});
               if (!aliveRef.current) return;
               mark('sent');
               void refresh({ force: false, silent: true });

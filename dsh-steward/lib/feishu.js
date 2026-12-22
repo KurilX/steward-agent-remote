@@ -2352,11 +2352,12 @@ export function createFeishuGateway(deps) {
       const stewardRow = (Array.isArray(snap?.rows) ? snap.rows : []).find((row) => row.sessionId === stewardId) || null
       const busy = Boolean(stewardRow && (stewardRow.running === true || stewardRow.status === 'working'))
       relayStewardId = stewardId
-      const requestId = `steward-feishu-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+      const requestId = ctx.messageId ? 'steward-feishu-'+ctx.messageId : `steward-feishu-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
       pruneRelays(Date.now())
       replyRelays.set(requestId, { chatId, at: Date.now(), active: false, assistant: '' })
       try {
-        await callOp('ask', { sessionId: stewardId, text: value, mode, requestId })
+        const result=await callOp('ask', { sessionId: stewardId, text: value, mode, requestId })
+        if(result?.delegation||result?.statusReply){replyRelays.delete(requestId);await reply(result.message);return}
       } catch (err) {
         replyRelays.delete(requestId)
         await reply(`发送失败：${cleanError(err)}`)
@@ -2848,11 +2849,11 @@ export function createFeishuGateway(deps) {
     const client = await withClient()
     if (!client || disposed || settingsOf().boundOpenId !== cfg.boundOpenId) return
     const buttons = []
-    const parts = [...items].sort(byTag).map(({ sessionId, label, reply, reason }, i) => {
+    const parts = [...items].sort(byTag).map(({ sessionId, label, reply, reason, investigation }, i) => {
       const name = label && label !== sessionId ? label : '子会话 ' + (i + 1)
       if (i < 4) buttons.push({ label: '看 ' + name, value: { a: 'view', s: sessionId } })
       const status = ['completed', 'success', 'stop'].includes(reason) ? '已完成' : '结束 · ' + reason
-      return '**' + name + '** · ' + status + '\n' + formatReplyText(cleanVisibleText(reply))
+      return '**' + name + '** · ' + status + (investigation?' · 调查 '+investigation.slice(-8):'') + '\n' + formatReplyText(cleanVisibleText(reply))
     })
     // 扫码完成但未主动私聊时也可以通过 open_id 直接通知本人。
     await sendCards(client, cfg.boundOpenId, buildCards({

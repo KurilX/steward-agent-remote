@@ -6,6 +6,7 @@ import { createExportReview } from './export-review.js'
 
 import { recentChat, buildRows, buildDetail, detectAttention, attachDescendants, readEvents, readTitle, collectInteractions, readQuestionState, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
 import { editMemo, memos } from './memo.js'
+import { dispatchLongQuery, statusReply } from './long-query.js'
 import { decisionWaitMinutes, validDecisionWait } from './decision.js'
 import { collectBoard } from './board.js'
 import { agenda } from './planner.js'
@@ -251,6 +252,7 @@ export function createOps(deps) {
     const summary=liveSummary(state.digest?.summary,rows,state)
     if(summary) summary.markdown=summaryTableMarkdown(summary.rows)
     return {
+      longQueries:(state.longQueries||[]).filter(j=>j.owner===state.settings.stewardId).slice(-100),
       requests:[...(deps.requests?.values()||[])].filter(r=>r.owner===state.settings.stewardId && r.expires>Date.now()),
       inbox:deps.inbox?.current() || [],
       decisions:(state.decisions||[]).filter(d=>d.owner===state.settings.stewardId).slice(0,100),
@@ -298,6 +300,7 @@ export function createOps(deps) {
       outlineAuto: value.outlineAuto,
       sharesError: value.sharesError,
     }))
+    map.set('longQueries',JSON.stringify(value.longQueries))
     map.set('questions',JSON.stringify([value.inbox,value.decisions,value.requests]))
     map.set('so', JSON.stringify(value.stewardOutline ?? null))
     map.set('memos', JSON.stringify(value.memos))
@@ -422,6 +425,7 @@ export function createOps(deps) {
       items,
       removed,
       ...(metaChanged ? { stewardId: value.stewardId, settings: value.settings, outlineAuto: value.outlineAuto } : {}),
+      ...(base.fingerprints.get('longQueries')!==next.get('longQueries')?{longQueries:value.longQueries}:{}),
       ...(base.fingerprints.get('questions')!==next.get('questions')?{inbox:value.inbox,decisions:value.decisions,requests:value.requests}:{}),
       ...(outlineChanged ? { stewardOutline: value.stewardOutline } : {}),
       ...(base.fingerprints.get('memos') !== next.get('memos') ? { memos: value.memos } : {}),
@@ -791,6 +795,12 @@ export function createOps(deps) {
         if (text.trim() === '') return fail('消息不能为空')
         // 可选自定义 requestId：飞书转进来的消息用它认领对应轮的回复（普通面板/工具不传，保持原样）
         const customRequestId = typeof body.requestId === 'string' ? body.requestId.trim().slice(0, 120) : ''
+        if (sessionId && sessionId === getStewardId()) {
+          const routed=await dispatchLongQuery({ctx,ledger,owner:sessionId,text,requestId:customRequestId})
+          if(routed)return pass(routed)
+          const answer=await statusReply({ctx,ledger,owner:sessionId,text})
+          if(answer)return pass(answer)
+        }
         const controller = ctx.get('sessionController')
         try {
           await controller.prompt(
