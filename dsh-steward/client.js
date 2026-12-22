@@ -997,7 +997,10 @@ window.__ModuleLoader__.load({
       '@media(max-width:720px){.stw-rail-preview{display:none}}',
       '.stw-turn{display:flex;flex-direction:column;gap:14px;min-width:0;scroll-margin-top:24px}',
       '.stw-tag-section{display:grid;min-width:0;gap:8px;border:1px solid var(--stw-border-soft);border-radius:12px;padding:10px}.stw-tag-section>summary{cursor:pointer;font-weight:600;color:var(--stw-ink)}.stw-tag-section:has(:focus-visible){border-color:var(--stw-ink)}.stw-chat-block{flex-shrink:0}',
+      '.stw-tag-section-pinned{border-color:var(--dsw-alias-brand-primary)}',
       '.stw-side-entry{display:flex;align-items:center;min-width:0;gap:2px}',
+      '.stw-menu-actions{display:flex;flex-direction:column;gap:8px}',
+      '.stw-menu-actions .stw-btn{width:100%;justify-content:flex-start}',
       '.stw-edit-title{background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;border:0;padding:4px;font:18px/1 system-ui;border-radius:8px;min-width:28px;min-height:32px}',
       '.stw-edit-title:hover,.stw-edit-title:focus-visible{background:var(--stw-wash);color:var(--stw-ink)}',
       '.stw-memo-group{border-top:1px solid var(--stw-border-soft);padding:6px 0}',
@@ -1418,6 +1421,16 @@ window.__ModuleLoader__.load({
       return null;
     }
 
+    // 0.7.1：统一的行排序 —— 总管家最前，其次置顶，再按状态与最近活动。
+    function sortStewardRows(rows, stewardId) {
+      const list = Array.isArray(rows) ? rows.slice() : [];
+      const rank = (r) => ({ working: 0, 'needs-you': 1, queued: 2 }[r && r.status] ?? 3);
+      const isSteward = (r) => (r && stewardId && r.sessionId === stewardId ? 0 : 1);
+      const isPinned = (r) => (r && r.pinned === true ? 0 : 1);
+      list.sort((a, b) => isSteward(a) - isSteward(b) || isPinned(a) - isPinned(b) || rank(a) - rank(b) || ((b && b.updatedAt) || 0) - ((a && a.updatedAt) || 0));
+      return list;
+    }
+
     /**
      * 增量快照合并（FR-7 / T9，不整表 replace）：
      * - 带 rows 的全量快照 → 直接替换；
@@ -1426,7 +1439,7 @@ window.__ModuleLoader__.load({
      */
     function mergeSnapshot(prev, value) {
       if (!value || typeof value !== 'object') return prev;
-      if (Array.isArray(value.rows)) return { ...value };
+      if (Array.isArray(value.rows)) return { ...value, rows: sortStewardRows(value.rows, value.stewardId ?? (prev && prev.stewardId)) };
       const base = prev && typeof prev === 'object' ? prev : {};
       const rows = Array.isArray(base.rows) ? base.rows.slice() : [];
       const index = new Map(rows.map((row, i) => [row && row.sessionId, i]));
@@ -1442,9 +1455,8 @@ window.__ModuleLoader__.load({
       }
       const removed = new Set(Array.isArray(value.removed) ? value.removed : []);
       const nextRows = removed.size === 0 ? rows : rows.filter((row) => !removed.has(row && row.sessionId));
-      const rank=r=>({working:0,'needs-you':1,queued:2}[r.status]??3);
-      nextRows.sort((a,b)=>rank(a)-rank(b)||(b.updatedAt||0)-(a.updatedAt||0));
-      const next = { ...base, ...value, rows: nextRows };
+      // 0.7.1：置顶优先、总管家优先，其次才是状态与最近活动。
+      const next = { ...base, ...value, rows: sortStewardRows(nextRows, value.stewardId ?? base.stewardId) };
       delete next.items;
       delete next.removed;
       return next;
@@ -4463,6 +4475,41 @@ window.__ModuleLoader__.load({
               onClick:()=>setEditTitle({sessionId:row.sessionId,title:name === row.sessionId ? '' : name}),
             },compact?'✎':'重命名');
           };
+          // 0.7.1：列表/侧栏条目的重命名入口改为操作子面板，重命名与移出常用放在一起。
+          const rowMenuButton = (row, compact = false) => {
+            if (access.readOnly || !row) return null;
+            const name = row.title || row.alias || row.display || row.label || '';
+            return h('button', {
+              type:'button', className:compact?'stw-edit-title':'stw-btn', disabled:busy,
+              title:'会话操作', 'aria-label':'会话操作 · ' + name, 'aria-haspopup':'dialog',
+              onClick:()=>setRowMenu({
+                sessionId: row.sessionId,
+                display: String(row.display || row.alias || row.title || row.sessionId || ''),
+                title: name === row.sessionId ? '' : name,
+              }),
+            },compact?'⋯':'操作');
+          };
+          const rowMenuDialog = () => {
+            if (!rowMenu) return null;
+            const action = rowMenu;
+            return h('div', { className: 'stw-overlay' },
+              h('div', { className: 'stw-dialog', role: 'dialog', 'aria-modal': true, 'aria-label': '会话操作' },
+                h('div', { className: 'stw-dialog-title' }, '会话操作'),
+                h('div', { className: 'stw-note', style: { background: 'transparent', padding: '0', border: '0' } }, String(action.display || action.sessionId)),
+                h('div', { className: 'stw-menu-actions' },
+                  h('button', {
+                    type: 'button', className: 'stw-btn', disabled: busy,
+                    onClick: () => { setRowMenu(null); setEditTitle({ sessionId: action.sessionId, title: action.title }); },
+                  }, '重命名'),
+                  h('button', {
+                    type: 'button', className: 'stw-btn stw-btn-danger', disabled: busy,
+                    onClick: () => {
+                      setRowMenu(null);
+                      setPendingAction({ kind: 'unwatch', sessionId: action.sessionId, display: String(action.display || action.sessionId) });
+                    },
+                  }, t('unwatch')),
+                  h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => setRowMenu(null) }, t('cancel')))));
+          };
           const titleDialog = () => !editTitle ? null : h('div',{className:'stw-overlay'},
             h('form',{className:'stw-dialog', role:'dialog', 'aria-modal':true,'aria-label':'重命名会话',
               onKeyDown:e=>{ if (!busy && e.key==='Escape') setEditTitle(null); },
@@ -4559,7 +4606,7 @@ window.__ModuleLoader__.load({
                 pend.length > 0 ? h('div', { className: 'stw-pending' }, pend.join(' · ')) : null,
                 lines.map((line, i) => h('div', { key: 'pl-' + i, className: 'stw-chip' }, line)),
                 row.outlineFirstLine ? h('div', { className: 'stw-chip' }, t('colOutline') + ': ' + String(row.outlineFirstLine)) : null),
-              renameButton(row),
+              rowMenuButton(row),
               totalKids > 0 ? h('button', {
                 type: 'button', className: 'stw-btn', 'aria-expanded': isOpen ? 'true' : 'false',
                 onClick: () => setCollapsed((prev) => ({ ...prev, [row.sessionId]: isOpen })),
@@ -5552,6 +5599,8 @@ window.__ModuleLoader__.load({
           const showToBottomRef = React.useRef(false);
           showToBottomRef.current = showToBottom;
           const [railPreview, setRailPreview] = React.useState(null);
+          // 0.7.1：常用列表/侧栏条目的操作子面板（重命名 / 移出常用）。追加在 hooks 末尾，避免打乱既有槽位。
+          const [rowMenu, setRowMenu] = React.useState(null);
           const renderUsage = (usage) => {
             if (!usage?.length) return h('span',{className:'stw-hint'},'暂无用量记录');
             const data = usage.map(row => {
@@ -5816,6 +5865,44 @@ window.__ModuleLoader__.load({
                 render(group));
             });
           };
+          // 0.7.1：常用列表专用分组。总管家与管家助手固定在最顶的置顶分组，
+          // 其余置顶会话排在活跃排序之前；置顶会话不再落进「未分组」。
+          const renderRowGroups = (items, render, drop = false) => {
+            const isAssistant = row => Boolean(stewardId && row.sessionId === stewardId) || row.tag === '管家助手';
+            const stewardGroup = items.filter(isAssistant);
+            const pinnedRest = items.filter(row => !isAssistant(row) && row.pinned === true);
+            const rest = items.filter(row => !isAssistant(row) && row.pinned !== true);
+            const groupCard = (key, title, group, options = {}) => {
+              if (!group.length && !options.keepEmpty) return null;
+              const canDrop = drop && !access.readOnly && options.dropTag !== undefined;
+              return h('details', { key, className: 'stw-tag-section' + (options.pinned ? ' stw-tag-section-pinned' : ''), open: true,
+                onDragOver: e => { if (canDrop) e.preventDefault(); },
+                onDrop: e => {
+                  if (!canDrop) return;
+                  e.preventDefault();
+                  const id = e.dataTransfer.getData('application/x-steward-session');
+                  if (id && id !== stewardId) void writeTags({ action: 'assign', changes: [{ sessionId: id, tag: options.dropTag }] });
+                } },
+                h('summary', null, title + ' · ' + group.length),
+                drop && options.dropTag && options.dropTag !== '管家助手' && !access.readOnly
+                  ? h('button', { type: 'button', className: 'stw-btn', disabled: busy,
+                      onClick: () => writeTags({ action: 'delete', name: options.dropTag }) }, '移除标签，保留会话')
+                  : null,
+                render(group));
+            };
+            const names = Array.from(new Set([
+              ...(drop ? tags.filter(tag => tag !== '管家助手') : []),
+              ...rest.map(m => m.tag).filter(tag => tag && tag !== '管家助手'),
+            ]));
+            const ordinary = names.map(name => groupCard('tag-' + name, name, rest.filter(m => (m.tag || '') === name), { dropTag: name, keepEmpty: drop }));
+            const ungrouped = rest.filter(m => !m.tag);
+            if (ungrouped.length) ordinary.push(groupCard('tag-', '未分组', ungrouped, { dropTag: '' }));
+            return [
+              groupCard('steward-assistants', '总管家及助手', stewardGroup, { pinned: true, dropTag: '管家助手', keepEmpty: Boolean(drop) }),
+              pinnedRest.length ? groupCard('pinned', '置顶', pinnedRest, { pinned: true }) : null,
+              ...ordinary,
+            ];
+          };
           const tagEditor=()=>access.readOnly?null:h('section',{className:'stw-section'},
             h('form',{className:'stw-row',onSubmit:e=>{e.preventDefault();void writeTags({action:'create',name:tagName});}},
               h('input',{className:'stw-input',value:tagName,maxLength:32,placeholder:'新标签名称',onChange:e=>setTagName(e.target.value)}),
@@ -5875,7 +5962,7 @@ window.__ModuleLoader__.load({
             tabPanel('list', 'stw-list-page', h('div', { className: 'stw-list' },
               snapshot === null && error === null ? h('div', { className: 'stw-note', role: 'status' }, t('loading')) : null,
               snapshot !== null && rows.length === 0 ? h('div', { className: 'stw-note' }, t('empty')) : null,
-              tagEditor(), renderGrouped(rows,group=>group.map(renderRowCard),true))),
+              tagEditor(), renderRowGroups(rows,group=>group.map(renderRowCard),true))),
             tabPanel('chat', 'stw-chat-page', selected !== null
               ? renderDetail()
               : h('div', { className: 'stw-tab-empty' },
@@ -5919,7 +6006,7 @@ window.__ModuleLoader__.load({
                   sideCollapsed ? null : h('div', { className: 'stw-side-list' },
                     snapshot === null ? h('div', { className: 'stw-hint' }, t('loading')) : null,
                     snapshot !== null && rows.length === 0 ? h('div', { className: 'stw-hint' }, t('empty')) : null,
-                    renderGrouped(rows,group=>group.map((row) => {
+                    renderRowGroups(rows,group=>group.map((row) => {
                       if (!row || typeof row !== 'object') return null;
                       const isActive = selected === row.sessionId;
                       const display = row.display || row.alias || row.title || row.sessionId;
@@ -5949,7 +6036,7 @@ window.__ModuleLoader__.load({
                               : null,
                             row.pinned ? h('span', { className: 'stw-side-pin' }, t('pinnedTag')) : null,
                             h('span', { className: 'stw-dot', style: { background: (STATUS_META[row.status] || {}).color || 'var(--dsw-alias-label-tertiary)' }, 'aria-hidden': true })),
-                          h('span', { className: 'stw-side-item-sub' }, String(sub)))), renameButton(row,true));
+                          h('span', { className: 'stw-side-item-sub' }, String(sub)))), rowMenuButton(row,true));
                     })))),
                 h('div', { className: 'stw-shell-main' },
                   h('div', { className: 'stw-work-head' },
@@ -5965,6 +6052,7 @@ window.__ModuleLoader__.load({
                   overviewHtml !== null ? renderOverview() : renderTabPages())),
               reviewDecisions(),
               titleDialog(),
+              rowMenuDialog(),
               renderPendingDialog(),
               renderShareOptionsDialog()));
         }

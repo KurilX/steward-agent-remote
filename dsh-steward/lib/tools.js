@@ -122,7 +122,7 @@ export function createTools(deps) {
 
   register({
     name:'steward_create_session',
-    description:'仅当用户明确要求在指定工作区创建会话时提交创建申请。等待用户在管家决策或飞书确认，不可自行批准。',
+    description:'仅当用户明确要求在指定工作区创建会话时提交创建申请。长任务派发没有可用【管家助手】时，先拒绝自己承接并引导用户新建助理助手（assistant=true，需指定工作区目录），不要擅自创建。等待用户在管家决策或飞书确认，不可自行批准。',
     parameters:{
       cwd:{type:'string',required:true,description:'用户指定的绝对工作目录'},
       title:{type:'string',required:true,description:'会话标题'},

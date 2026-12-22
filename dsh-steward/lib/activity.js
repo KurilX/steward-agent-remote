@@ -1,5 +1,8 @@
-// 状态优先，层级相同时按最近活动降序，完全相同则保持原顺序。
+// 置顶优先：置顶会话不参与活跃度排序，始终排在非置顶会话之前；
+// 同一置顶层级内再按状态、最近活动降序，完全相同则保持原顺序。
 export function activityOrder(a,b) {
+  const pin=(a?.pinned===true?0:1)-(b?.pinned===true?0:1)
+  if(pin) return pin
   const rank=row=>row.status==='working'?0:row.status==='needs-you'?1:row.status==='queued'?2:3
   return rank(a)-rank(b) || (b.updatedAt||0)-(a.updatedAt||0)
 }
@@ -60,7 +63,12 @@ export function liveRows(rows,state) {
     } else if(row.status!=='needs-you' && children.some(c=>c.status==='working')) row.status='working'
     for(const c of children) if(c.updatedAt>row.updatedAt) row.updatedAt=c.updatedAt
   }
-  return rows.sort(activityOrder)
+  // 0.7.1：总管家永远在顶层第一行，其余按置顶与活跃度排序。
+  const stewardId=state?.settings?.stewardId
+  const isSteward=row=>stewardId && row?.sessionId===stewardId ? 0 : 1
+  return rows.sort((a,b)=>{
+    return isSteward(a)-isSteward(b) || activityOrder(a,b)
+  })
 }
 
 export function decisionTodos(rows) {

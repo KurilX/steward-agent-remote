@@ -465,7 +465,6 @@ export async function buildRows(ctx, entries, directory = new Map()) {
   rows.sort((a, b) => {
     const ranked=activityOrder(a,b)
     if(ranked) return ranked
-    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
     if (a.order !== b.order) return a.order - b.order
     return (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
   })
