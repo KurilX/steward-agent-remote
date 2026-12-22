@@ -473,7 +473,12 @@ test('侧栏独立重命名，按会话折叠事项，按用量和费率估算�
   assert.ok(texts(tree).some(s=>s.includes('约 ¥2.0000')))
   const groups=byClass(tree,c=>c==='stw-memo-group')
   assert.ok(groups.length>=2 && groups.every(g=>texts(g).includes('小Y 下的常用会话 · 1')))
+  // 0.7.1：铅笔先打开操作子面板（重命名 / 移出常用），再点「重命名」进入重命名弹层。
   byClass(tree,c=>c==='stw-edit-title')[1].props.onClick()
+  let menu=byClass(app.render(),c=>c==='stw-dialog')[0]
+  assert.ok(findByText(byType(menu,'button'),'重命名'), '子面板应有重命名入口')
+  assert.ok(findByText(byType(menu,'button'),'移出常用'), '子面板应有移出常用入口')
+  findByText(byType(menu,'button'),'重命名').props.onClick()
   const dialog=byClass(app.render(),c=>c==='stw-dialog')[0]
   assert.equal(byType(dialog,'input')[0].props.value,'小Y 下的常用会话')
 })

@@ -191,6 +191,16 @@ export function clipText(text, maxChars = MAX_CARD_CHARS) {
   return { text: value.slice(0, Math.max(0, maxChars - 1)) + '…', truncated: true }
 }
 
+/** 0.7.1：按钮文案超长时保留完整文字（最多 30 字）并补省略号，避免静默截断成半个路径。 */
+export function clipButtonText(label, maxChars = 30) {
+  const raw = String(label ?? '').trim()
+  if (raw.length <= maxChars) return raw
+  // 尽量在空格/分隔符处收尾，路径太长时仍保留明确省略号。
+  const cut = raw.slice(0, maxChars - 1)
+  const at = Math.max(cut.lastIndexOf(' '), cut.lastIndexOf('：'), cut.lastIndexOf('/'), cut.lastIndexOf('\\'))
+  return (at >= Math.floor(cut.length / 3) ? cut.slice(0, at) : cut) + '…'
+}
+
 /**
  * 把若干 markdown 段落 + 按钮组拼成一张或多张飞书互动卡片（schema 1.0）。
  * 飞书对卡片 JSON 有体量限制（实测约 30KB 会被拒），这里按 24KB 预算分卡；
@@ -234,7 +244,8 @@ export function buildCards({ title, subtitle, template, parts, buttons, maxBytes
         tag: 'action',
         actions: chunk.map((button) => ({
           tag: 'button',
-          text: { tag: 'plain_text', content: button.label.trim().slice(0, 30) },
+          // 0.7.1：不静默截断按钮文案；超长时加省略号，具体编号/选项见卡片正文。
+          text: { tag: 'plain_text', content: clipButtonText(button.label, 30) },
           type: button.style === 'primary' ? 'primary' : (button.style === 'danger' ? 'danger' : 'default'),
           value: button.value && typeof button.value === 'object' ? button.value : {},
         })),
@@ -316,6 +327,8 @@ export function compactCard(card) {
     tag: 'collapsible_panel', expanded: false,
     header: { title: { tag: 'plain_text', content } }, elements: children,
   })
+  // 0.7.1：提问卡片首屏必须能看到完整选项，不折叠正文。
+  const keepOpen = card?._kind === 'question'
   const actions = card.elements.filter(e => e.tag === 'action')
   let sections = 0
   for (const el of card.elements) {
@@ -323,14 +336,20 @@ export function compactCard(card) {
     if (el.tag !== 'markdown') { elements.push(el); continue }
     const content = el.content
     if (sections++) elements.push({ tag: 'hr' })
-    if (content.length > 360 || sections > 3 || el.fold) {
+    if (!keepOpen && (content.length > 360 || sections > 3 || el.fold)) {
       const heading = content.split('\n')[0].replace(/[*#]/g, '').trim().slice(0, 42)
       elements.push(panel(heading || '查看详情', [{ tag: 'markdown', content }]))
     } else elements.push(el)
   }
   elements.push(...actions.slice(0, 2))
-  if (actions.length > 2) elements.push(panel('更多操作与会话', actions.slice(2)))
-  return { ...card, elements }
+  // 提问卡片的选项按钮超过两行时也保持展开，避免长选项按钮藏进折叠面板。
+  if (actions.length > 2) {
+    if (keepOpen) elements.push(...actions.slice(2))
+    else elements.push(panel('更多操作与会话', actions.slice(2)))
+  }
+  const out = { ...card, elements }
+  delete out._kind
+  return out
 }
 
 /** 从卡片里抽出纯文本（卡片被拒时的纯文本回退用）。 */
@@ -840,17 +859,26 @@ export function renderQuestionParts({ hit, sessionId, sessionName } = {}) {
   return lines
 }
 
+/** 选项按钮文案：短选项保留「答 <标签>」，长选项改用正文序号，完整标签仍随按钮值回传。 */
+function answerOptionLabel(label, index) {
+  const full = `答 ${label}`
+  // 飞书按钮文字上限 30 字；长路径等选项改用正文里的序号，完整标签仍随按钮值回传。
+  return full.length <= 30 ? full : `答 ${index}`
+}
+
 /** 主动推送提问时的按钮：只要该提问的选项按钮；没有选项时只留查看/刷新。 */
 export function buildQuestionButtons(sessionId, hit) {
   const buttons = []
   if(hit?.questions?.length!==1 || hit.questions[0]?.multiSelect) return [{label:'填写回答',style:'primary',value:{a:'custom',s:sessionId,c:hit.callId}}]
   for (const q of Array.isArray(hit?.questions) ? hit.questions : []) {
-    for (const option of Array.isArray(q.options) ? q.options : []) {
+    const options = Array.isArray(q.options) ? q.options : []
+    for (let oi = 0; oi < options.length; oi++) {
+      const option = options[oi]
       const label = String(option?.label ?? '')
       if (label.trim() === '') continue
       if (buttons.length >= 16) break
       buttons.push({
-        label: `答 ${label}`,
+        label: answerOptionLabel(label, oi + 1),
         style: 'primary',
         value: { a: 'ans', s: sessionId, c: hit.callId, q: q.id, v: [label] },
       })
@@ -871,7 +899,7 @@ export function buildQuestionCards({ sessionId, sessionName, hit }) {
     template: 'orange',
     parts,
     buttons: buildQuestionButtons(sessionId, hit),
-  })
+  }).map(card => ({ ...card, _kind: 'question' }))
 }
 
 /** 会话详情卡片：渲染成 markdown 段落 + 按钮。 */
@@ -910,11 +938,13 @@ export function buildDetailButtons({ sessionId, attention }) {
     if (hit?.kind === 'question' && buttons.length < 18) {
       if(hit.token) {buttons.push(...buildQuestionButtons(sessionId,hit).filter(b=>['custom','ans'].includes(b.value.a)));continue}
       for (const q of Array.isArray(hit.questions) ? hit.questions : []) {
-        for (const option of Array.isArray(q.options) ? q.options : []) {
+        const options = Array.isArray(q.options) ? q.options : []
+        for (let oi = 0; oi < options.length; oi++) {
+          const option = options[oi]
           const label = String(option?.label ?? '')
           if (label.trim() === '') continue
           buttons.push({
-            label: `答 ${label}`,
+            label: answerOptionLabel(label, oi + 1),
             style: 'primary',
             value: { a: 'ans', s: sessionId, c: hit.callId, q: q.id, v: [label] },
           })
@@ -2466,7 +2496,8 @@ export function createFeishuGateway(deps) {
           return
         case 'pendingDetail': {
           const detail=await callOp('detail',{sessionId:value.s,turns:1})
-          await deliverCards(chatId,buildCards({title:'待拍板',parts:detail.attention.map(h=>h.text||h.title),buttons:buildDetailButtons({sessionId:value.s,attention:detail.attention})}))
+          const parts=detail.attention.map(h=>h?.kind==='question' ? questionBodyLines(h).join('\n') : (h?.text||h?.title))
+          await deliverCards(chatId,buildCards({title:'待拍板',parts,buttons:buildDetailButtons({sessionId:value.s,attention:detail.attention})}))
           return
         }
         case 'question': {
