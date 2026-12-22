@@ -6,6 +6,8 @@
 
 总管家侧重跟进**已在运行的会话**；如果需要拆解任务和编排派发，则由协调者（`dsh-orchestrator`）负责。
 
+子会话报告回传、飞书私聊 `/models` 和仅本会话的模型兜底：[使用说明与边界](dsh-steward/docs/REPORTS-AND-RECOVERY.md)。
+
 ## 快速开始
 
 **兼容性：**仓库声明的 DSH 版本要求为 `^0.3.0-rc.2`，以 [bundle 清单](package.json) 为准。

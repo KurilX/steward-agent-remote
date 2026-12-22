@@ -107,6 +107,7 @@ function normalize(raw) {
           : {}),
       },
     },
+    modelFailovers: Array.isArray(raw.modelFailovers)?raw.modelFailovers.slice(-200):[],
     longQueries: Array.isArray(raw.longQueries) ? raw.longQueries : [],
     watch: raw.watch && typeof raw.watch === 'object' ? raw.watch : {},
     suggest: raw.suggest && typeof raw.suggest === 'object' ? raw.suggest : {},

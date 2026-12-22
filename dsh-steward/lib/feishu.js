@@ -18,6 +18,7 @@ import { createRequire } from 'node:module'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { parseReport } from './report-delivery.js'
 import { randomBytes } from 'node:crypto'
 import { stateDir } from './ledger.js'
 import { qrSvg } from './qr.js'
@@ -500,6 +501,8 @@ const FEISHU_HELP = [
   '· 待答 — 查看队列中的提问，可填写自定义回答；自检提问 — 测试回路',
   '· 答 <会话> <callId> <答案> — 回答问题（多个问题用 | 分隔）',
   '· 按 <会话> <callId> [动作名] — 执行行动卡（动作名省略时用卡片自带动作）',
+  '· /models 查看总管家模型；/models provider/model 切换；/models ping 独立探活（仅绑定私聊）。',
+  '· /report reports/result.md | 任务：预授权此任务返回该报告。其他正式交付物可在本机面板确认。',
   '· 模型 <会话> <关键词> 搜索模型，选择等待或打断。也可发送 模型 <会话> [打断] provider/model',
   '· 添加 <sessionId> / 移除 <会话> — 加入或移出常用名单',
   '',
@@ -524,6 +527,7 @@ export function parseCommand(rawText) {
     return [...headTokens, ...(tail === '' ? [] : [tail])]
   }
   const lower = head.toLowerCase()
+  if(lower==='/models')return {cmd:'supervisor.models',args:[restText]}
   if (['帮助', 'help', '?', '？', '菜单'].includes(lower)) return { cmd: 'help', args: [] }
   if (['面板', '刷新', 'panel', 'refresh'].includes(lower)) return { cmd: 'panel', args: [] }
   if (['列表', 'list'].includes(lower)) return { cmd: 'list', args: [] }
@@ -2330,7 +2334,8 @@ export function createFeishuGateway(deps) {
       if(!item?.text || item.owner!==openId || item.expires<Date.now()) return sendText(chatId,'续读已过期，请重新请求。')
       return sendPlainPage(await withClient(),openId,item.text,{receiveIdType:'open_id'},item.start)
     }
-    await runCommand(parsed, { openId, chatId, messageId: message.message_id })
+    if(parsed.cmd==='supervisor.models'&&chatType!=='p2p')return
+    await runCommand(parsed, { openId, chatId, chatType, messageId: message.message_id })
   }
 
   async function runCommand(parsed, ctx) {
@@ -2340,6 +2345,8 @@ export function createFeishuGateway(deps) {
         logger?.warn?.(`[dsh-steward] 飞书回复发送失败：${cleanError(err)}`)
       }
     }
+    const privateRecipient=()=>{const c=settingsOf();return ctx.chatType==='p2p'&&ctx.openId===c.boundOpenId&&chatId===c.boundChatId?{openId:c.boundOpenId,chatId,appId:c.appId,boundAt:c.boundAt}:null}
+    const reportRequest=(s,text)=>{const to=privateRecipient();if(!to||!deps.reports)return {text};const q=parseReport(text);const requestId=deps.reports.issue(s,{to,expected:q.expected});if(!requestId&&q.expected)throw Error('不能授权此会话交付报告');return {...q,requestId}}
     const forwardToSteward = async (text, { mode = 'queue' } = {}) => {
       const value = String(text ?? '').trim()
       if (value === '') return
@@ -2352,11 +2359,12 @@ export function createFeishuGateway(deps) {
       const stewardRow = (Array.isArray(snap?.rows) ? snap.rows : []).find((row) => row.sessionId === stewardId) || null
       const busy = Boolean(stewardRow && (stewardRow.running === true || stewardRow.status === 'working'))
       relayStewardId = stewardId
-      const requestId = ctx.messageId ? 'steward-feishu-'+ctx.messageId : `steward-feishu-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+      const delivery=reportRequest(stewardId,value)
+      const requestId = delivery.requestId || (ctx.messageId ? 'steward-feishu-'+ctx.messageId : `steward-feishu-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`)
       pruneRelays(Date.now())
       replyRelays.set(requestId, { chatId, at: Date.now(), active: false, assistant: '' })
       try {
-        const result=await callOp('ask', { sessionId: stewardId, text: value, mode, requestId })
+        const result=await callOp('ask', { sessionId: stewardId, text: delivery.text, mode, requestId })
         if(result?.delegation||result?.statusReply){replyRelays.delete(requestId);await reply(result.message);return}
       } catch (err) {
         replyRelays.delete(requestId)
@@ -2382,6 +2390,10 @@ export function createFeishuGateway(deps) {
     }
     try {
       switch (parsed.cmd) {
+        case 'supervisor.models': {
+          if(!privateRecipient()||!deps.models)return
+          const result=await deps.models.command(parsed.args[0],privateRecipient());await reply(result.message);return
+        }
         case 'chat':
           await forwardToSteward(parsed.args[0] ?? '')
           return
@@ -2459,7 +2471,8 @@ export function createFeishuGateway(deps) {
           const row = resolveSessionArg(workRows(snap), sessionArg)
           if (!row) { await reply('找不到这个会话。格式：问 <会话> <内容>'); return }
           if (!message || message.trim() === '') { await reply('格式：问 <会话> <内容>'); return }
-          await callOp('ask', { sessionId: row.sessionId, text: message, mode: 'queue' })
+          const delivery=reportRequest(row.sessionId,message)
+          await callOp('ask', { sessionId: row.sessionId, text: delivery.text, mode: 'queue', ...(delivery.requestId?{requestId:delivery.requestId}:{}) })
           await reply(`已发送给 ${row.display || row.sessionId}。`)
           return
         }
@@ -2883,6 +2896,20 @@ export function createFeishuGateway(deps) {
     connect,
     disconnect,
     push,
+    async sendReportFile(to,name,data,valid){
+      const same=()=>valid() && settingsOf().enabled && settingsOf().boundOpenId===to.openId && settingsOf().boundChatId===to.chatId && settingsOf().appId===to.appId
+      if(!same())throw Error('绑定已变更')
+      const client=await withClient();if(!same()||!client?.im?.file?.create)throw Error('飞书文件接口不可用')
+      const res=await client.im.file.create({data:{file_type:'stream',file_name:name,file:data}})
+      const key=res?.data?.file_key??res?.file_key
+      if((res?.code!==undefined&&res.code!==0)||typeof key!=='string'||!key||!same())throw Error('文件上传未确认')
+      if(!await sendRaw(client,to.openId,'file',JSON.stringify({file_key:key}),{receiveIdType:'open_id'}))throw Error('发送回执缺少 message_id')
+    },
+    async notifyModel(text,recipient){
+      const c=settingsOf();if(!recipient||!c.enabled||c.boundOpenId!==recipient.openId||c.appId!==recipient.appId||c.boundChatId!==recipient.chatId||c.boundAt!==recipient.boundAt)return
+      const client=await withClient();const latest=settingsOf()
+      if(client&&latest.enabled&&latest.boundOpenId===recipient.openId&&latest.appId===recipient.appId&&latest.boundChatId===recipient.chatId&&latest.boundAt===recipient.boundAt)await sendRaw(client,recipient.openId,'text',JSON.stringify({text}),{receiveIdType:'open_id'})
+    },
     async pushTestReceipt(answer) {
       const owner=settingsOf().boundOpenId
       if (owner) await sendRaw(await withClient(),owner,'text',JSON.stringify({text:'自检通过 · 收到回答「'+answer+'」'}),{receiveIdType:'open_id'})

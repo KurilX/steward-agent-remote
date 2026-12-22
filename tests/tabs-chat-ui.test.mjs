@@ -154,6 +154,15 @@ test('日程可切换排班、时间线并从历史派单', () => {
   assert.ok(byType(app.render(),'textarea').some(n=>n.props.value==='前次任务'))
 })
 
+test('owner chat displays the /models interface receipt without an optimistic LLM dispatch',async()=>{
+  const app=loadClient(),calls=[],old=globalThis.fetch
+  globalThis.fetch=async(_url,options)=>{const req=JSON.parse(options.body);calls.push(req);return {ok:true,json:async()=>({ok:true,value:req.op==='supervisor.models'?{message:'当前模型 · stub/test'}:null})}}
+  try{app.render();app.set(0,SNAPSHOT);let tree=app.render();byClass(tree,c=>c.includes('stw-card-main'))[0].props.onClick();await new Promise(r=>setTimeout(r,5));app.set(6,DETAIL);app.set(15,'/models');tree=app.render();
+    const ta=byType(tree,'textarea').find(n=>String(n.props.className).includes('stw-textarea')||typeof n.props.onKeyDown==='function'&&n.props.value==='/models');ta.props.onKeyDown({key:'Enter',preventDefault(){}});await new Promise(r=>setTimeout(r,5));
+    assert.ok(calls.some(x=>x.op==='supervisor.models'));assert.ok(!calls.some(x=>['ask','owner.ask'].includes(x.op)));assert.ok(texts(app.render()).includes('当前模型 · stub/test'))
+  }finally{globalThis.fetch=old}
+})
+
 function openStewardDetail() {
   const app = loadClient()
   app.render()
@@ -350,20 +359,20 @@ test('0.3.4 客户端：Enter 发送、Shift+Enter 换行、输入法 composing 
     textarea.props.onKeyDown(shift)
     await new Promise((resolve) => setTimeout(resolve, 5))
     assert.equal(shift.prevented, undefined, 'Shift+Enter 不拦默认换行')
-    assert.equal(calls.some((item) => item.op === 'ask'), false, 'Shift+Enter 不发送')
+    assert.equal(calls.some((item) => item.op === 'owner.ask'), false, 'Shift+Enter 不发送')
 
     // 输入法选词中 Enter：不发送
     const composing = { key: 'Enter', shiftKey: false, isComposing: true, preventDefault() { this.prevented = true } }
     textarea.props.onKeyDown(composing)
     await new Promise((resolve) => setTimeout(resolve, 5))
-    assert.equal(calls.some((item) => item.op === 'ask'), false, '输入法 composing 时不发送')
+    assert.equal(calls.some((item) => item.op === 'owner.ask'), false, '输入法 composing 时不发送')
 
     // Enter：拦截并发送
     const plain = { key: 'Enter', shiftKey: false, isComposing: false, preventDefault() { this.prevented = true } }
     textarea.props.onKeyDown(plain)
     await new Promise((resolve) => setTimeout(resolve, 10))
     assert.equal(plain.prevented, true, 'Enter 要 preventDefault（避免换行）')
-    const ask = calls.find((item) => item.op === 'ask')
+    const ask = calls.find((item) => item.op === 'owner.ask')
     assert.ok(ask, 'Enter 应触发 ask 请求')
     assert.equal(ask.body.sessionId, STEWARD)
     assert.equal(ask.body.text, '需要发出去的话')
@@ -373,7 +382,7 @@ test('0.3.4 客户端：Enter 发送、Shift+Enter 换行、输入法 composing 
     const other = { key: 'a', preventDefault() {} }
     textarea.props.onKeyDown(other)
     await new Promise((resolve) => setTimeout(resolve, 5))
-    assert.equal(calls.filter((item) => item.op === 'ask').length, 1, '其他按键不应发送')
+    assert.equal(calls.filter((item) => item.op === 'owner.ask').length, 1, '其他按键不应发送')
   } finally {
     if (previousFetch === undefined) delete globalThis.fetch
     else globalThis.fetch = previousFetch

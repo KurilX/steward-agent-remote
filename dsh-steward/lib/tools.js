@@ -615,7 +615,7 @@ export function createTools(deps) {
       const mode = args.mode === 'steer' ? 'steer' : 'queue'
       if (text.trim() === '') throw new Error('steward_ask 需要非空的 text')
       const controller = getCtx().get('sessionController')
-      const requestId = `steward-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+      const requestId = deps.reports?.delegate(getStewardId(),sessionId) || `steward-${randomUUID()}`
       try {
         // signal 是宿主的必填参数（正文第一行 signal.throwIfAborted()）
         await controller.prompt(
@@ -623,7 +623,7 @@ export function createTools(deps) {
             requestId,
             sessionId,
             mode,
-            content: [{ type: 'text', text }],
+            content: [{ type: 'text', text: requestId.startsWith('steward-report-')?text+'\n如有报告文件，请用宿主 present 正式交付。':text }],
             clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
           },
           NO_ABORT_SIGNAL,
