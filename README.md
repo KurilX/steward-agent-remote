@@ -1,8 +1,8 @@
 # steward-agent-remote
 
-[![Version](https://img.shields.io/badge/version-0.7.1-blue.svg)](dsh-steward/CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.7.2-blue.svg)](dsh-steward/CHANGELOG.md)
 [![DSH Engine](https://img.shields.io/badge/DSH-0.3.0--rc.2-4c1.svg)](package.json)
-[![Tests](https://img.shields.io/badge/tests-302%20passed-brightgreen.svg)](#本地校验)
+[![Tests](https://img.shields.io/badge/tests-308%20passed-brightgreen.svg)](#本地校验)
 
 DeepSeek Harness（DSH）插件 **总管家（`@local/dsh-steward`）** 的源码仓库，包含 Host/Client 实现、文档、静态与可交互设计预览，以及契约与 UI 测试套件。
 
@@ -150,7 +150,7 @@ github:KurilX/steward-agent-remote
 ## 本地校验
 
 ```bash
-# 运行全部契约与 UI 测试（当前 302 / 302 通过）
+# 运行全部契约与 UI 测试（当前 308 / 308 通过）
 node --test "tests/*.test.mjs"
 
 # 校验设计预览页结构、CSS 变量引用与内联脚本语法（预期 ALL OK）
@@ -165,6 +165,7 @@ node tests/validate-preview.mjs
 
 | 版本 | 核心变更 |
 |---|---|
+| **0.7.2** | 飞书自动重连修复：启动时凭据/网络临时就绪失败按退避重试，`start()` 返回不再误报已连接（以 `onReady` 握手为准），握手超时与终止性错误自动重试 |
 | **0.7.1** | 对话页圆形「回到底部」按钮与 DSH 同款轮次刻度导航；操作子面板（重命名 / 移出常用）、置顶与总管家优先排序、总管家及助手固定分组、无助手拒接长任务并引导建助理、飞书长选项序号按钮与提问卡展开 |
 | **0.7.0** | 标签与管家助手、提问队列与人工决策同步、活动排序、强制汇总、飞书五条回看、诊断导出和模型切换时机 |
 | **0.6.1** | 时间线、提纲与汇总支持独立选择模型和自动开关 |

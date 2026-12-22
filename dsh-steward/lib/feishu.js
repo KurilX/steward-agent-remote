@@ -997,12 +997,19 @@ export function createFeishuGateway(deps) {
   // 扫码注册走 HTTP 表单（不走 SDK），测试可注入假 fetch 与关闭自动轮询
   const fetchImpl = typeof deps.fetch === 'function' ? deps.fetch : (...args) => fetch(...args)
   const qrAutoPoll = deps.qrAutoPoll !== false
+  // 自动重连退避：启动阶段 credentials 服务 / 网络可能晚于插件就绪，失败后按指数退避重试。
+  const retryBaseMs = Number.isFinite(deps.autoRetryBaseMs) && deps.autoRetryBaseMs > 0 ? deps.autoRetryBaseMs : 2000
+  const retryMaxMs = Number.isFinite(deps.autoRetryMaxMs) && deps.autoRetryMaxMs >= retryBaseMs ? deps.autoRetryMaxMs : 60 * 1000
+  const maxRetryAttempts = Number.isFinite(deps.autoRetryMaxAttempts) && deps.autoRetryMaxAttempts > 0 ? deps.autoRetryMaxAttempts : 20
+  const handshakeTimeoutMs = Number.isFinite(deps.handshakeTimeoutMs) && deps.handshakeTimeoutMs > 0 ? deps.handshakeTimeoutMs : 30 * 1000
 
   let runtime = null // { ws, client, bot, generation, appId, ready, connecting }
   let generation = 0
   let bindCode = null
   let lastError = null
   let hasSecret = false
+  let retryTimer = null
+  let retryAttempts = 0
   let disposed = false
   let serial = Promise.resolve()
   let qr = null // 设备注册扫码会话（同时只保留一个）
@@ -1040,6 +1047,80 @@ export function createFeishuGateway(deps) {
     const run = serial.then(fn, fn)
     serial = run.then(() => {}, () => {})
     return run
+  }
+
+  // 只有临时性故障值得自动重试：凭据暂时读不到、机器人信息接口网络失败、长连接启动失败。
+  // 配置缺失/格式错误、SDK 缺失、被新连接覆盖等确定性失败不重试，避免无意义循环。
+  const RETRYABLE_CODES = new Set([
+    'steward/feishu-auto-failed',
+    'steward/feishu-no-secret',
+    'steward/feishu-bot-info-failed',
+    'steward/feishu-ws-failed',
+  ])
+
+  function clearRetryTimer() {
+    if (retryTimer) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
+  }
+
+  function clearHandshakeTimer(rt) {
+    if (rt?.handshakeTimer) {
+      clearTimeout(rt.handshakeTimer)
+      rt.handshakeTimer = null
+    }
+  }
+
+  /**
+   * 自动连接失败后的退避重试。只在 appId 已配置且上次处于启用状态时重试，
+   * 避免用户主动断开（enabled=false）或清空配置后又被自动拉起来。
+   */
+  function scheduleRetry() {
+    if (disposed) return
+    if (retryTimer) return
+    const cfg = settingsOf()
+    if (cfg.appId === '' || cfg.enabled !== true) return
+    clearRetryTimer()
+    if (retryAttempts >= maxRetryAttempts) {
+      lastError = `${lastError ? lastError + '；' : ''}自动重连已连续失败 ${retryAttempts} 次，已停止自动重试，请在飞书设置里点「重新连接」`
+      return
+    }
+    retryAttempts += 1
+    const delay = Math.min(retryMaxMs, retryBaseMs * 2 ** Math.min(retryAttempts - 1, 10))
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      if (disposed) return
+      void enqueue(() => autoConnectAttempt()).catch(() => {})
+    }, delay)
+    retryTimer.unref?.()
+  }
+
+  async function autoConnectAttempt() {
+    if (disposed) return
+    const cfg = settingsOf()
+    if (cfg.appId === '' || cfg.enabled !== true) {
+      try { hasSecret = (await secrets.load()) !== '' } catch { hasSecret = false }
+      return
+    }
+    let secret = ''
+    try { secret = await secrets.load() } catch { secret = '' }
+    hasSecret = secret !== ''
+    if (!hasSecret) {
+      lastError = '自动连接失败：暂时读不到飞书凭据（可能尚未就绪），稍后自动重试'
+      scheduleRetry()
+      return
+    }
+    let result
+    try {
+      result = await connectInternal({ autoStart: true })
+    } catch (err) {
+      result = { ok: false, code: 'steward/feishu-auto-failed', message: `自动连接失败：${cleanError(err)}` }
+    }
+    if (result?.ok === true) return
+    if (result?.message) lastError = result.message
+    else if (!lastError) lastError = '自动连接失败，稍后自动重试'
+    if (RETRYABLE_CODES.has(result?.code)) scheduleRetry()
   }
 
   function settingsOf() {
@@ -1273,6 +1354,8 @@ export function createFeishuGateway(deps) {
     if (wsState === 'connected') return 'connected'
     if (wsState === 'connecting' || wsState === 'reconnecting') return 'connecting'
     if (wsState === 'failed') return 'error'
+    if (wsState === 'idle') return runtime.connecting ? 'connecting' : 'stopped'
+    // SDK 不提供连接状态（旧版或测试替身）时才用 runtime.ready 兜底。
     if (runtime.ready) return 'connected'
     if (runtime.connecting) return 'connecting'
     return 'stopped'
@@ -1305,7 +1388,7 @@ export function createFeishuGateway(deps) {
       qr: qrStatus(),
       lastError: lastError || null,
       // 连接状态只给可读时间，不暴露任何凭据
-      connectedAt: runtime?.ready ? new Date(runtime.startedAt ?? Date.now()).toISOString() : null,
+      connectedAt: runtime?.ready ? new Date(runtime.readyAt ?? runtime.startedAt ?? Date.now()).toISOString() : null,
     }
   }
 
@@ -1324,9 +1407,11 @@ export function createFeishuGateway(deps) {
 
   async function stopInternal() {
     generation += 1
+    clearRetryTimer()
     const rt = runtime
     runtime = null
     if (rt) {
+      clearHandshakeTimer(rt)
       clearInterval(rt.avatarTimer)
       try { rt.ws?.close?.({ force: true }) } catch { /* 关闭失败忽略 */ }
     }
@@ -1378,6 +1463,11 @@ export function createFeishuGateway(deps) {
       lastError = message
       return { ok: false, code: 'steward/feishu-bot-info-failed', message }
     }
+    // 用户手动发起连接后即视为「希望保持连接」：之后启动失败/掉线由自动重试接管；
+    // 只有 disconnect / reset 或清空 App ID 才会把 enabled 置回 false。
+    if (!autoStart && settingsOf().enabled !== true) {
+      try { await writeSettings({ enabled: true }) } catch { /* 状态落库失败不阻断本次连接 */ }
+    }
 
     let ws
     let dispatcher
@@ -1402,10 +1492,23 @@ export function createFeishuGateway(deps) {
       ws = new sdk.WSClient({
         ...base,
         onReady: () => {
-          if (runtime && runtime.generation === gen) runtime.ready = true
+          if (!runtime || runtime.generation !== gen) return
+          clearHandshakeTimer(runtime)
+          runtime.ready = true
+          runtime.connecting = false
+          runtime.readyAt = Date.now()
+          retryAttempts = 0
+          lastError = null
         },
         onError: (err) => {
-          if (runtime && runtime.generation === gen) lastError = `长连接错误：${cleanError(err)}`
+          if (!runtime || runtime.generation !== gen) return
+          lastError = `长连接错误：${cleanError(err)}`
+          runtime.ready = false
+          runtime.connecting = false
+          clearHandshakeTimer(runtime)
+          try { runtime.ws?.close?.({ force: true }) } catch { /* 忽略 */ }
+          runtime = null
+          scheduleRetry()
         },
       })
     } catch (err) {
@@ -1414,20 +1517,41 @@ export function createFeishuGateway(deps) {
       return { ok: false, code: 'steward/feishu-ws-failed', message }
     }
 
-    runtime = { ws, client, bot, generation: gen, ready: false, connecting: true, startedAt: Date.now(), appId: cfg.appId }
+    const rt = { ws, client, bot, generation: gen, ready: false, connecting: true, startedAt: Date.now(), readyAt: null, appId: cfg.appId, handshakeTimer: null }
+    runtime = rt
     try {
       await ws.start({ eventDispatcher: dispatcher })
     } catch (err) {
-      runtime = null
+      if (runtime === rt) runtime = null
       lastError = `启动飞书长连接失败：${cleanError(err)}`
       return { ok: false, code: 'steward/feishu-ws-failed', message: lastError }
     }
-    if (runtime && runtime.generation === gen) runtime.connecting = false
-    // 激活成功后把 enabled 记为 true，下次加载自动重连
-    if (!autoStart && settingsOf().enabled !== true) {
-      try { await writeSettings({ enabled: true }) } catch { /* 状态落库失败不影响本次连接 */ }
+    // 连接发起后若 SDK 已经报出终止性错误（onError 会清空 runtime），这里按失败返回，
+    // 由调用方决定是否重试；不要在这之前把 enabled 记成 true。
+    if (runtime !== rt) {
+      if (!lastError) lastError = '启动飞书长连接失败'
+      if (gen === generation) scheduleRetry()
+      return { ok: false, code: 'steward/feishu-ws-failed', message: lastError }
     }
     if (runtime?.generation === gen && !disposed) {
+      // start() 已返回但 SDK 握手可能还没完成：给一次明确的握手超时，超时记为错误并交给自动重试。
+      if (!rt.ready) {
+        rt.handshakeTimer = setTimeout(() => {
+          rt.handshakeTimer = null
+          if (disposed || runtime !== rt) return
+          if (liveConnection() === 'connected') {
+            rt.ready = true
+            rt.connecting = false
+            rt.readyAt = Date.now()
+            return
+          }
+          lastError = '启动飞书长连接超时：等待长连接握手完成超时'
+          try { rt.ws?.close?.({ force: true }) } catch { /* 忽略 */ }
+          if (runtime === rt) runtime = null
+          scheduleRetry()
+        }, handshakeTimeoutMs)
+        rt.handshakeTimer.unref?.()
+      }
       runtime.avatarTimer = setInterval(() => {
         if (runtime?.generation === gen) void refreshAvatar().catch(() => {})
       }, 30 * 60 * 1000)
@@ -1446,12 +1570,17 @@ export function createFeishuGateway(deps) {
 
   function connect() {
     if (disposed) return Promise.resolve({ ok: false, code: 'steward/feishu-disposed', message: '插件已卸载' })
-    return enqueue(() => connectInternal())
+    return enqueue(async () => {
+      const result = await connectInternal()
+      if (!result.ok && RETRYABLE_CODES.has(result.code)) scheduleRetry()
+      return result
+    })
   }
 
   function disconnect() {
     return enqueue(async () => {
       await stopInternal()
+      retryAttempts = 0
       lastError = null
       try { await writeSettings({ enabled: false }) } catch { /* 忽略 */ }
       return { ok: true, status: status() }
@@ -1494,11 +1623,13 @@ export function createFeishuGateway(deps) {
     }
     if (nextAppId === '') {
       await enqueue(() => stopInternal())
+      retryAttempts = 0
       lastError = null
       return { ok: true, status: status(), restarted: false }
     }
     const started = await connect()
     if (!started.ok) return { ok: true, status: status(), restarted: false, connectError: started }
+    retryAttempts = 0
     return { ok: true, status: status(), restarted: true }
   }
 
@@ -1533,6 +1664,7 @@ export function createFeishuGateway(deps) {
       cancelQrInternal()
       qr = null
       await stopInternal()
+      retryAttempts = 0
       lastError = null
       bindCode = null
       await secrets.clear()
@@ -1545,19 +1677,8 @@ export function createFeishuGateway(deps) {
   /** 插件加载时：有配置且 enabled 就尝试重连（失败只记状态，不影响宿主）。 */
   async function autoConnect() {
     if (disposed) return
-    const cfg = settingsOf()
-    if (cfg.appId === '' || !cfg.enabled) {
-      try { hasSecret = (await secrets.load()) !== '' } catch { hasSecret = false }
-      return
-    }
     try {
-      hasSecret = (await secrets.load()) !== ''
-    } catch {
-      hasSecret = false
-    }
-    if (!hasSecret) return
-    try {
-      await enqueue(() => connectInternal({ autoStart: true }))
+      await enqueue(() => autoConnectAttempt())
     } catch (err) {
       lastError = `自动连接失败：${cleanError(err)}`
     }
@@ -1565,6 +1686,7 @@ export function createFeishuGateway(deps) {
 
   function dispose() {
     disposed = true
+    clearRetryTimer()
     bindCode = null
     cancelQrInternal()
     qr = null

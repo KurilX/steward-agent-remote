@@ -77,7 +77,9 @@
 
 **从仓库安装**：仓库根目录已有 DSH bundle 清单，在 DSH 插件页「添加插件」输入 `github:KurilX/steward-agent-remote` 即可，不需要再写 `#path:/dsh-steward`。也可以使用 `git+https://github.com/KurilX/steward-agent-remote.git` 或 `https://github.com/KurilX/steward-agent-remote`。旧的子目录写法 `github:KurilX/steward-agent-remote#path:/dsh-steward` 仍可用。
 
-当前版本 **0.7.1**，适配 **DSH 0.3.0-rc.2**（`package.json` 的 `engines.dsh` 为 `^0.3.0-rc.2`；另外导出 `./client`、`./locale/*.json`、`./icon`）。
+当前版本 **0.7.2**，适配 **DSH 0.3.0-rc.2**（`package.json` 的 `engines.dsh` 为 `^0.3.0-rc.2`；另外导出 `./client`、`./locale/*.json`、`./icon`）。
+
+> **0.7.2 更新**：修复重启 DSH 后飞书机器人提示「当前回调服务未在线」的问题。插件加载时凭据服务或网络尚未就绪不再静默放弃，改为按指数退避自动重连（默认 2s 起、最长 60s、最多 20 次）；长连接状态以 SDK 真正握手完成（`onReady`）为准，`start()` 返回后先显示「连接中」，30s 握手超时或终止性错误记为失败并自动重试；手动连接/保存配置后即保持重连，主动断开或清空 App ID 后不再自动拉起。
 
 > **0.7.1 更新**：对话页新增参照 DSH `ChatView` 的圆形「回到底部」按钮（离开底部才出现，点击置底并恢复跟尾），轮次索引参照 DSH `TurnNavigator` 重做为固定节距短横刻度轨道（吸顶居中、独立滚动、用户/当前/悬停/聚焦状态区分，少于两轮不显示），并修复跳转作用域与阅读线高亮。总管家与管家助手固定归入最顶的「总管家及助手」置顶分组，列表排序改为总管家优先、置顶优先，再按活动状态与最近活动；侧栏「⋯」与列表卡片的「操作」改为操作子面板，把「重命名」和红色的「移出常用」放在一起。总管家收到长任务且无空闲或工作区匹配的【管家助手】时，必须拒绝自行执行并引导用户在面板或飞书新建助理助手。飞书提问卡片的长选项改用「答 1 / 答 2」短按钮（正文完整列出选项），提问卡正文与选项不再折叠。
 

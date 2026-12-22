@@ -233,7 +233,13 @@ function makeFakeSdk(options = {}) {
   class WSClient {
     constructor(params) {
       this.params = params; created.ws.push(this); this.state = 'idle'
-      this.start = async ({ eventDispatcher }) => { this.dispatcher = eventDispatcher; this.state = 'connected'; if (params.onReady) params.onReady() }
+      this.ready = () => { this.state = 'connected'; if (params.onReady) params.onReady() }
+      this.start = async ({ eventDispatcher }) => {
+        this.dispatcher = eventDispatcher
+        if (typeof options.wsStart === 'function') return options.wsStart(this, params)
+        if (options.deferReady) { this.state = 'connecting'; return }
+        this.ready()
+      }
       this.close = () => { this.state = 'closed'; closed.push(this) }
       this.getConnectionStatus = () => ({ state: this.state })
     }
@@ -289,6 +295,7 @@ function makeGateway(options = {}) {
     logger: { warn: () => {} },
     handle,
     loadSdk: () => fake.sdk,
+    ...(options.gateway || {}),
   })
   return { gateway, ledger, credentials, fake, ops, handle }
 }
@@ -729,6 +736,190 @@ test('0.4.0 飞书：autoConnect 在 enabled 且有配置/凭据时自动重连�
   await gateway2.autoConnect()
   assert.equal(fake2.created.ws.length, 0)
   assert.equal(gateway2.status().state, 'stopped')
+})
+
+test('飞书自动重连：启动时凭据服务晚就绪，autoConnect 退避重试后连上长连接', async () => {
+  const records = new Map()
+  let ready = false
+  let reads = 0
+  const credentials = {
+    async readRecord(key) {
+      reads += 1
+      if (!ready) throw new Error('credentials service not ready')
+      return records.get(key)
+    },
+    async modifyRecord(key, mutate) {
+      const next = await mutate(records.get(key))
+      if (next !== undefined) records.set(key, next)
+      return records.get(key)
+    },
+    async deleteRecord(key) { records.delete(key) },
+  }
+  records.set('steward/feishu', { kind: 'grant', payload: { appSecret: 'secret' } })
+  const ledger = createLedgerStub({
+    settings: { feishu: { ...DEFAULT_FEISHU_SETTINGS, appId: CRED, enabled: true } },
+  })
+  const fake = makeFakeSdk()
+  const gateway = createFeishuGateway({
+    getCtx: () => ({ get: (name) => (name === 'credentials' ? credentials : undefined) }),
+    ledger,
+    logger: { warn: () => {} },
+    handle: async () => ({ ok: true, value: {} }),
+    loadSdk: () => fake.sdk,
+    autoRetryBaseMs: 5,
+    autoRetryMaxMs: 20,
+  })
+  try {
+    await gateway.autoConnect()
+    assert.equal(fake.created.ws.length, 0, '凭据未就绪时不应建立长连接')
+    assert.equal(gateway.status().state, 'error')
+    assert.ok(gateway.status().lastError.includes('凭据'), '应留下可读的失败原因')
+    ready = true
+    await wait(120)
+    assert.equal(fake.created.ws.length, 1, '凭据就绪后应自动重试并建立长连接')
+    assert.equal(gateway.status().state, 'connected')
+    assert.equal(gateway.status().lastError, null)
+    assert.ok(reads >= 2, '应重新读取凭据')
+  } finally {
+    gateway.dispose()
+  }
+})
+
+test('飞书自动重连：机器人信息接口临时失败后自动重试连上长连接', async () => {
+  const credentials = makeCredentialService()
+  await credentials.modifyRecord('steward/feishu', async () => ({ kind: 'grant', payload: { appSecret: 'secret' } }))
+  const ledger = createLedgerStub({
+    settings: { feishu: { ...DEFAULT_FEISHU_SETTINGS, appId: CRED, enabled: true } },
+  })
+  const options = { botInfoError: true }
+  const fake = makeFakeSdk(options)
+  const gateway = createFeishuGateway({
+    getCtx: () => ({ get: (name) => (name === 'credentials' ? credentials : undefined) }),
+    ledger,
+    logger: { warn: () => {} },
+    handle: async () => ({ ok: true, value: {} }),
+    loadSdk: () => fake.sdk,
+    autoRetryBaseMs: 5,
+    autoRetryMaxMs: 20,
+  })
+  try {
+    await gateway.autoConnect()
+    assert.equal(fake.created.ws.length, 0)
+    assert.equal(gateway.status().state, 'error')
+    assert.ok(gateway.status().lastError.includes('连接飞书失败'))
+    options.botInfoError = false
+    await wait(120)
+    assert.equal(fake.created.ws.length, 1)
+    assert.equal(gateway.status().state, 'connected')
+  } finally {
+    gateway.dispose()
+  }
+})
+
+test('飞书连接状态：SDK start() 返回但握手未完成时是连接中，onReady 后才是已连接', async () => {
+  const { gateway, fake } = makeGateway({ deferReady: true })
+  try {
+    await gateway.configure({ appId: CRED, appSecret: 'secret' })
+    assert.equal(gateway.status().state, 'connecting')
+    assert.notEqual(gateway.status().connectedAt === null, false)
+    const ws = fake.created.ws[0]
+    ws.ready()
+    assert.equal(gateway.status().state, 'connected')
+    assert.ok(gateway.status().connectedAt, '握手完成后应记录连接时间')
+  } finally {
+    gateway.dispose()
+  }
+})
+
+test('飞书连接状态：长连接启动失败后写入 lastError 并自动重试', async () => {
+  let fail = true
+  const credentials = makeCredentialService()
+  await credentials.modifyRecord('steward/feishu', async () => ({ kind: 'grant', payload: { appSecret: 'secret' } }))
+  const ledger = createLedgerStub({
+    settings: { feishu: { ...DEFAULT_FEISHU_SETTINGS, appId: CRED, enabled: true } },
+  })
+  const fake = makeFakeSdk({
+    wsStart: (ws) => { if (fail) throw new Error('ws handshake refused'); ws.ready() },
+  })
+  const gateway = createFeishuGateway({
+    getCtx: () => ({ get: (name) => (name === 'credentials' ? credentials : undefined) }),
+    ledger,
+    logger: { warn: () => {} },
+    handle: async () => ({ ok: true, value: {} }),
+    loadSdk: () => fake.sdk,
+    autoRetryBaseMs: 5,
+    autoRetryMaxMs: 20,
+  })
+  try {
+    await gateway.autoConnect()
+    assert.equal(gateway.status().state, 'error')
+    assert.ok(gateway.status().lastError.includes('启动飞书长连接失败'))
+    fail = false
+    await wait(120)
+    assert.equal(gateway.status().state, 'connected')
+    assert.ok(fake.created.ws.length >= 2, '应重新创建 WSClient 并连上')
+  } finally {
+    gateway.dispose()
+  }
+})
+
+test('飞书连接状态：握手超时记为错误并自动重试', async () => {
+  const credentials = makeCredentialService()
+  await credentials.modifyRecord('steward/feishu', async () => ({ kind: 'grant', payload: { appSecret: 'secret' } }))
+  const ledger = createLedgerStub({
+    settings: { feishu: { ...DEFAULT_FEISHU_SETTINGS, appId: CRED, enabled: true } },
+  })
+  const fake = makeFakeSdk({ deferReady: true })
+  const gateway = createFeishuGateway({
+    getCtx: () => ({ get: (name) => (name === 'credentials' ? credentials : undefined) }),
+    ledger,
+    logger: { warn: () => {} },
+    handle: async () => ({ ok: true, value: {} }),
+    loadSdk: () => fake.sdk,
+    handshakeTimeoutMs: 10,
+    autoRetryBaseMs: 200,
+    autoRetryMaxMs: 20,
+  })
+  try {
+    await gateway.autoConnect()
+    assert.equal(gateway.status().state, 'connecting')
+    await wait(30)
+    assert.equal(gateway.status().state, 'error')
+    assert.ok(gateway.status().lastError.includes('握手'))
+    await wait(260)
+    assert.ok(fake.created.ws.length >= 2, '握手超时后应自动重试')
+  } finally {
+    gateway.dispose()
+  }
+})
+
+test('飞书连接状态：用户主动断开后自动重试不会重新连接', async () => {
+  const credentials = makeCredentialService()
+  await credentials.modifyRecord('steward/feishu', async () => ({ kind: 'grant', payload: { appSecret: 'secret' } }))
+  const ledger = createLedgerStub({
+    settings: { feishu: { ...DEFAULT_FEISHU_SETTINGS, appId: CRED, enabled: true } },
+  })
+  const fake = makeFakeSdk({ deferReady: true })
+  const gateway = createFeishuGateway({
+    getCtx: () => ({ get: (name) => (name === 'credentials' ? credentials : undefined) }),
+    ledger,
+    logger: { warn: () => {} },
+    handle: async () => ({ ok: true, value: {} }),
+    loadSdk: () => fake.sdk,
+    handshakeTimeoutMs: 10,
+    autoRetryBaseMs: 5,
+    autoRetryMaxMs: 20,
+  })
+  try {
+    await gateway.autoConnect()
+    await gateway.disconnect()
+    await wait(80)
+    assert.equal(fake.created.ws.length, 1)
+    assert.equal(gateway.status().state, 'stopped')
+    assert.equal(ledger.snapshot().settings.feishu.enabled, false)
+  } finally {
+    gateway.dispose()
+  }
 })
 
 // ───────────── 0.4.4 提问主动推送与作答 ─────────────
