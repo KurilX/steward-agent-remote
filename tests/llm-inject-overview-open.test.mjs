@@ -132,7 +132,7 @@ test('0.3.9 汇总：Markdown 表头六列且按程序填状态 / 活跃时间',
     { sessionId: CHILD, display: '小Y', status: 'needs-you', updatedAt: 1730000000000 },
   ])
   assert.ok(result.markdown.includes('| 会话 | 状态 | 活跃时间 | 大致情况 | 待拍板 | 待验收 |'), result.markdown)
-  assert.ok(result.markdown.includes('| 小Y | 等你拍板 | ' + formatActiveAt(1730000000000) + ' | 更新文档 | 要不要提交？ | 等确认 |'), result.markdown)
+  assert.ok(result.markdown.includes('| 小Y | 等你拍板 | ' + formatActiveAt(1730000000000) + ' | 更新文档 | 要不要提交？ | 无 |'), result.markdown)
 })
 
 test('0.3.9 汇总：route summary op 在宿主式 ctx 下成功，行带 status / updatedAt', async () => {

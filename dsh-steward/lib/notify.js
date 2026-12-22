@@ -8,7 +8,8 @@
 //   - 通知通过 sessionController.prompt 以 queue 模式发给总管家会话，由总管家决定是否调工具去看、去总结。
 // 默认开启；台账 settings.autoNotify.enabled === false 时关闭。
 
-import { cleanVisibleText, readTitle, NO_ABORT_SIGNAL } from './observe.js'
+import { classifyPatrol, patrolMode, recordPatrol, scheduledSource } from './patrol.js'
+import { cleanVisibleText, readTitle, readEvents, NO_ABORT_SIGNAL } from './observe.js'
 
 // 合并窗口：等一小会儿把同时完成的会话合并成一条，减少对总管家的打扰
 export const NOTIFY_BATCH_MS = 1200
@@ -61,7 +62,7 @@ export function formatCompletionNotice(items) {
   return lines.join('\n')
 }
 
-export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
+export function createAutoNotify({ getCtx, ledger, logger, pushCompletions, pushPatrol }) {
   let timer = null
   let flushing = false
   let lastPromptAt = 0
@@ -69,6 +70,7 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
   const lastNotified = new Map()
   const lastAssistant = new Map()
   const lastTurn = new Map()
+  const turnSource = new Map()
   let disposed = false
 
   const enabled = () => {
@@ -92,6 +94,7 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
     if (parent === stewardId && !pushCompletions) return
     const reply = textOfContent(info.lastAssistantMessage) || pending.get(id)?.reply || ''
     pending.set(id, {
+      ...pending.get(id),
       sessionId: id,
       turn: pending.get(id)?.turn ?? null,
       reason: reasonKind(info.stopReason),
@@ -160,6 +163,25 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
         if (previous && (previous.turn === null || info.turn === null) && now - previous.at < NOTIFY_COOLDOWN_MS) continue
         // 通知正文不再塞「最后回复」全文（会很长、还带 Markdown 链接，灌进总管家会话里很吵）。
         // 这里不再为回复额外读一份事件流；总管家收到通知后自己用 steward_detail 看细节。
+        // 插件启动或重连时可能错过 user/message。只从确切的同一 turn/end
+        // 回溯来源；若无法对齐，保留普通完成通知，不拿旧巡查结果替代本轮。
+        if (!info.schedule && !info.sourceKnown && info.turn!==null) {
+          const events=await readEvents(ctx,sessionId)
+          const end=events.findLastIndex(e=>e.type==='turn/end' && e.data?.turn===info.turn)
+          if(end>=0) {
+            const from=events.slice(0,end).findLastIndex(e=>e.type==='turn/end')
+            const current=events.slice(from+1,end)
+            const users=current.filter(e=>e.type==='user/message')
+            const user=users.at(-1)
+            const schedule=scheduledSource(user?.data)
+            if(schedule && users.every(e=>scheduledSource(e.data)===schedule)) {
+              info.schedule=schedule
+              info.instruction=textOfContent(user.data?.message?.content??user.data?.content)
+              info.runId=String(user.data?.source?.rpcId??'')+':'+String(events[end].time??info.turn)
+              info.reply=current.filter(e=>e.type==='assistant/message').map(e=>textOfContent(e.data?.message?.content??e.data?.content)).join('\n').slice(-8001)
+            }
+          }
+        }
         const reply = info.reply ?? ''
         const alias = ledger.snapshot().watch?.[sessionId]?.alias
         let label = typeof alias === 'string' && alias.trim() !== '' ? alias.trim() : null
@@ -172,12 +194,31 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
         const title=label
         if (tag) label = '【' + tag + '】' + label
         lastNotified.set(sessionId, { turn: info.turn, at: now })
-        items.push({ sessionId, label, target, title, tag, reason: info.reason, reply, phoneOnly: phoneOnly.has(sessionId) || Boolean(stewardId && info.parent === stewardId) })
+        items.push({ sessionId, label, target, title, tag, reason: info.reason, reply, schedule:info.schedule, instruction:info.instruction, runId:info.runId, phoneOnly: phoneOnly.has(sessionId) || Boolean(stewardId && info.parent === stewardId) })
       }
       if (items.length === 0) return
-      if (pushCompletions && !disposed) {
-        Promise.resolve().then(() => pushCompletions(items)).catch(err =>
+      // 只根据当前回合真实定时来源识别，而不是给整个会话贴永久巡查标签。
+      const notifyItems=[]
+      const patrolItems=[]
+      for (const item of items) {
+        if (!item.schedule || !Object.hasOwn(ledger.snapshot().watch||{},item.sessionId)) {
+          notifyItems.push(item); continue
+        }
+        const signal=await classifyPatrol(ctx,ledger,item)
+        if (!signal) { notifyItems.push(item); continue }
+        if (disposed || ledger.snapshot().settings.stewardId!==stewardId) return
+        const result=await ledger.mutate(s=>recordPatrol(s,item,signal,now))
+        if (!result) { notifyItems.push(item); continue }
+        item.patrol=signal.status
+        if (result.incident && !result.replayed) patrolItems.push(result)
+        if (signal.notifyNormal || !patrolMode(ledger.snapshot().settings)) notifyItems.push(item)
+      }
+      if (pushCompletions && !disposed && notifyItems.length) {
+        Promise.resolve().then(() => pushCompletions(notifyItems)).catch(err =>
           logger?.warn?.('steward: 飞书完成通知失败 ' + err.message))
+      }
+      if (pushPatrol && !disposed && patrolMode(ledger.snapshot().settings)) {
+        for(const result of patrolItems) await pushPatrol(result).catch(err=>logger?.warn?.('steward: 巡查通知失败 '+err.message))
       }
       if (stewardId) {
         await ledger.mutate(s=>{
@@ -185,13 +226,13 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
           for(const item of items) s.completions.push({
             id:'completion-'+now+'-'+item.sessionId,sessionId:stewardId,targets:[item.target],at:now,end:now,
             text:item.title, note:cleanVisibleText(item.reply).slice(-600) || item.reason,
-            status:['completed','success','stop'].includes(item.reason)?'done':'failed',
+            status:item.patrol==='unknown'?'unknown':item.patrol==='anomaly'?'failed':['completed','success','stop'].includes(item.reason)?'done':'failed',
           })
           s.completions=s.completions.slice(-100)
         }).catch(err=>logger?.warn?.(err.message))
       }
       if (!stewardId || !controller?.prompt) return
-      const text = formatCompletionNotice(items.filter(item => !item.phoneOnly))
+      const text = formatCompletionNotice(notifyItems.filter(item => !item.phoneOnly).concat(patrolItems.filter(r=>r.transition && patrolMode(ledger.snapshot().settings)).map(r=>({sessionId:r.incident.sessionId,label:r.incident.title,reason:'定时巡查 '+r.incident.status+' · '+r.incident.detail}))))
       if (text === '') return
       // 两次通知之间留出间隔，避免连续轰炸总管家
       const wait = Math.max(0, lastPromptAt + NOTIFY_GAP_MS - Date.now())
@@ -231,9 +272,17 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
     if (typeof sessionId !== 'string' || sessionId === '') return
     const stewardId = ledger.snapshot().settings.stewardId ?? null
     if (stewardId && sessionId === stewardId) return
+    if (event.type === 'user/message') {
+      const incoming=scheduledSource(event.data)
+      const previous=turnSource.get(sessionId)
+      const schedule=previous && previous.schedule!==incoming ? null : incoming
+      turnSource.set(sessionId,{schedule,sourceKnown:true,instruction:textOfContent(event.data?.message?.content ?? event.data?.content),runId:event.data?.source?.rpcId || event.time || null})
+      lastAssistant.delete(sessionId)
+      return
+    }
     if (event.type === 'assistant/message') {
       const text = textOfContent(event.data?.message?.content ?? event.data?.content)
-      if (text.trim() !== '') recordAssistant(sessionId, text)
+      if (text.trim() !== '') recordAssistant(sessionId, turnSource.get(sessionId)?.schedule ? ((lastAssistant.get(sessionId)||'')+'\n'+text).slice(-8001) : text)
       return
     }
     if (event.type !== 'turn/end') return
@@ -241,9 +290,13 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions }) {
     const turn = typeof event.data?.turn === 'number' ? event.data.turn : null
     if (turn !== null && lastTurn.get(sessionId) === turn) return
     if (turn !== null) lastTurn.set(sessionId, turn)
-    const reply = lastAssistant.get(sessionId) || pending.get(sessionId)?.reply || ''
+    const reply = lastAssistant.get(sessionId) || (!turnSource.has(sessionId) ? pending.get(sessionId)?.reply : '') || ''
     lastAssistant.delete(sessionId)
+    const source=turnSource.get(sessionId)
+    turnSource.delete(sessionId)
+    if (source?.schedule) source.runId=String(source.runId??'')+':'+String(event.time??turn??Date.now())
     pending.set(sessionId, {
+      ...source,
       sessionId,
       parent: pending.get(sessionId)?.parent,
       turn,

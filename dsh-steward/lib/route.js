@@ -433,7 +433,7 @@ export function createOps(deps) {
     }
   }
 
-  async function handle(op, body) {
+  async function handle(op, body, {ownerHttp=false} = {}) {
     const ctx = getCtx()
     const input = body && typeof body === 'object' ? body : {}
 
@@ -459,6 +459,12 @@ export function createOps(deps) {
         }).catch(err=>deps.logger?.warn?.('提问自检结束 '+err.message))
         return pass({message:'请查看自检卡片，三分钟内有效。'})
       }
+      case 'settings.patrol':
+        if (!ownerHttp) return fail('仅本机总管家可修改巡查通知设置','steward/owner-only')
+        if (!['all','exceptions'].includes(input.mode)) return fail('无效巡查通知模式')
+        await ledger.mutate(s=>{s.settings.patrolNotify=input.mode})
+        await ledger.audit({action:'settings.patrol',target:getStewardId(),after:{mode:input.mode}})
+        return pass(await snapshot())
       case 'settings.decision':
         if(input.waitMinutes!==undefined && !validDecisionWait(input.waitMinutes)) return fail('等待时间须为 1 至 10080 的整数分钟')
         await ledger.mutate(s=>{
@@ -478,6 +484,9 @@ export function createOps(deps) {
         try { return pass(await diagnostics(ctx,ledger,input.sessionId,deps.logger)) }
         catch (err) { return fail(err.message,'steward/export') }
       case 'memo':
+        // Typert viewer 没有可信的逐请求写权限上下文；批量归档仅从宿主 owner-only HTTP 路由进入。
+        // 飞书和所有 Remote caller 都不能通过伪造请求字段获得归档权限。
+        if (['archive.preview','archive','archive.restore'].includes(input.action) && !ownerHttp) return fail('请在本机总管家面板操作旧记录归档','steward/owner-only')
         try { return pass(await editMemo(ledger,input)) }
         catch (err) { return fail(err.message,'steward/memo') }
 
@@ -1283,7 +1292,7 @@ export function createRoute(deps) {
           const op = typeof payload?.op === 'string' ? payload.op : ''
           if (op === '') return json(200, fail('缺少 op'))
           const body = payload && typeof payload.body === 'object' && payload.body !== null ? payload.body : {}
-          return json(200, await handle(op, body))
+          return json(200, await handle(op, body, {ownerHttp:true}))
         } catch (err) {
           return json(200, fail(`请求处理失败：${err?.message ?? String(err)}`, 'steward/internal'))
         }

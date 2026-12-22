@@ -1,3 +1,4 @@
+import { patrolAgenda } from './patrol.js'
 import { generationConfig } from './generation.js'
 import { meteredStream } from './usage.js'
 import { cleanVisibleText } from './observe.js'
@@ -11,7 +12,7 @@ export const labels = {
 
 export function agenda(state) {
   const id = state.settings.stewardId
-  return [...(state.jobs||[]),...(state.completions||[])].filter(job => id && job.sessionId === id)
+  return [...(state.jobs||[]),...(state.completions||[]),...patrolAgenda(state)].filter(job => id && job.sessionId === id)
     .sort((a, b) => a.at - b.at)
     .map(job => ({ ...job, tag:[...new Set((job.targets||[]).map(id=>state.watch?.[id]?.tag).filter(Boolean))].join(' / '), text: cleanVisibleText(job.text), note: cleanVisibleText(job.note), label: labels[job.status] }))
     .filter(job => job.text)

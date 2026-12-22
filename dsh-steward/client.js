@@ -1003,8 +1003,8 @@ window.__ModuleLoader__.load({
       '.stw-menu-actions .stw-btn{width:100%;justify-content:flex-start}',
       '.stw-edit-title{background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;border:0;padding:4px;font:18px/1 system-ui;border-radius:8px;min-width:28px;min-height:32px}',
       '.stw-edit-title:hover,.stw-edit-title:focus-visible{background:var(--stw-wash);color:var(--stw-ink)}',
-      '.stw-memo-group{border-top:1px solid var(--stw-border-soft);padding:6px 0}',
-      '.stw-memo-group summary{cursor:pointer;font-size:13px;color:var(--stw-ink);font-weight:600;padding:6px;overflow-wrap:anywhere}',
+      '.stw-memo-group,.stw-memo-archive{border-top:1px solid var(--stw-border-soft);padding:6px 0}',
+      '.stw-memo-group summary,.stw-memo-archive summary{cursor:pointer;font-size:13px;color:var(--stw-ink);font-weight:600;padding:6px;overflow-wrap:anywhere}',
       '.stw-memo-editor select.stw-input{flex:0 1 32%;max-width:140px}',
       '@media(max-width:720px){.stw-side-entry{flex:none}.stw-side-list>.stw-tag-section{flex:none;max-height:24vh;overflow:auto;max-width:76vw}.stw-chat-area{gap:6px}.stw-turn-rail-wrap{width:24px;max-height:min(42vh,300px)}.stw-rail-preview{left:34px}.stw-turn-dot{width:24px;height:10px}.stw-turn-dot::before,.stw-turn-dot:focus-visible::after{width:18px}}',
       '@media(prefers-reduced-motion:reduce){.stw-turn-dot::before,.stw-to-bottom{transition:none}}',
@@ -1363,7 +1363,9 @@ window.__ModuleLoader__.load({
       const request = { op, body: body || {} };
       const connection = runtimeCtx && typeof runtimeCtx.get === 'function' ? runtimeCtx.get('connection') : null;
       const rpc = connection && connection.rpc && typeof connection.rpc.call === 'function' ? connection.rpc : null;
-      if (rpc) {
+      // 旧记录批量归档只使用宿主 owner-only HTTP，不走 viewer 可见的 Typert Remote。
+      const ownerMemoArchive=op==='memo' && ['archive.preview','archive','archive.restore'].includes(body?.action);
+      if (rpc && !ownerMemoArchive) {
         let result;
         try {
           result = await rpc.call('/api', 'steward/call', { args: { request } }, signal);
@@ -5178,7 +5180,14 @@ window.__ModuleLoader__.load({
                   disabled: busy || Boolean(accessRef.current && accessRef.current.readOnly),
                   onClick: () => { void saveGeneration('both', {enabled:!autoDigestEnabled}); },
                 }, autoDigestEnabled ? t('autoDigestDisable') : t('autoDigestEnable'))),
-              h('div', { className: 'stw-hint' }, t('autoDigestHint')));
+              h('div', { className: 'stw-hint' }, t('autoDigestHint')),
+              h('label',{className:'stw-row'},'定时巡查通知',
+                h('select',{className:'stw-select','aria-label':'定时巡查通知',value:snapshot?.settings?.patrolNotify||'exceptions',
+                  disabled:busy||accessRef.current?.readOnly||access.mode!=='owner',
+                  onChange:e=>run(async()=>applySnapshot(await call('settings.patrol',{mode:e.target.value})))},
+                  h('option',{value:'exceptions'},'仅异常、恶化与恢复'),
+                  h('option',{value:'all'},'每轮通知'))),
+              h('div',{className:'stw-hint'},'仅对实际定时巡查生效；正常结果保留在历史中，结论未知不会被当作正常。真实交付与待拍板仍通知。'));
             if (!selectedRow) {
               return h('div', { className: 'stw-settings-page' },
                 h('div', { className: 'stw-settings' },
@@ -5606,6 +5615,8 @@ window.__ModuleLoader__.load({
           const [railPreview, setRailPreview] = React.useState(null);
           // 0.7.1：常用列表/侧栏条目的操作子面板（重命名 / 移出常用）。追加在 hooks 末尾，避免打乱既有槽位。
           const [rowMenu, setRowMenu] = React.useState(null);
+          const [reviewArchive, setReviewArchive] = React.useState(null);
+          const [reviewArchiveIds, setReviewArchiveIds] = React.useState([]);
           const renderUsage = (usage) => {
             if (!usage?.length) return h('span',{className:'stw-hint'},'暂无用量记录');
             const data = usage.map(row => {
@@ -5644,6 +5655,36 @@ window.__ModuleLoader__.load({
               if (input.action === 'add') setMemoDraft(prev=>({...prev,[input.kind]:''}));
               await refresh({force:true,silent:true});
             }
+          };
+          const loadReviewArchive = async () => {
+            if (access.readOnly || access.mode!=='owner' || !stewardId) return;
+            const result=await run(()=>call('memo',{action:'archive.preview'}),'旧汇总记录已预览','读取归档预览失败 · ');
+            if(result.ok) {setReviewArchive(result.value);setReviewArchiveIds([]);}
+          };
+          const changeReviewArchive = async (ids, restore=false) => {
+            if (access.readOnly || access.mode!=='owner' || !ids.length || reviewArchive?.owner!==stewardId) return;
+            const result=await run(()=>call('memo',{action:restore?'archive.restore':'archive',ids,owner:stewardId}),
+              restore?'已恢复到待验收':'已归档（未标记为验收）','归档操作失败 · ');
+            if(result.ok) {setReviewArchive(result.value);setReviewArchiveIds([]);await refresh({force:true,silent:true});}
+          };
+          const renderReviewArchive = disabled => {
+            const preview=reviewArchive?.owner===stewardId?reviewArchive:null;
+            const selected=preview?.candidates.filter(m=>reviewArchiveIds.includes(m.id)).map(m=>m.id)||[];
+            return h('details',{className:'stw-memo-archive'},
+              h('summary',null,'清理旧汇总待验收（可恢复）'),
+              h('p',{className:'stw-hint'},'旧版汇总记录未区分巡查和实际交付，需人工选择。归档不代表验收，不影响手工记录。'),
+              h('button',{className:'stw-btn',disabled,onClick:loadReviewArchive},preview?'刷新预览':'预览待清理记录'),
+              preview ? h('div',null,
+                h('p',null,'待确认旧记录 · '+preview.candidates.length+'（已选 '+selected.length+'）'),
+                h('div',{className:'stw-memo-list'},preview.candidates.map(m=>h('label',{key:m.id,className:'stw-memo-line'},
+                  h('input',{type:'checkbox',disabled,checked:selected.includes(m.id),'aria-label':'选择归档 '+m.text,
+                    onChange:e=>setReviewArchiveIds(prev=>e.target.checked?[...prev,m.id]:prev.filter(id=>id!==m.id))}),
+                  h('span',null,h('small',{className:'stw-hint'},m.project || m.sessionId || '未分配会话'),h('div',null,m.text))))),
+                h('button',{className:'stw-btn',disabled:disabled||!selected.length||selected.length>500,onClick:()=>changeReviewArchive(selected)},'归档所选 '+selected.length+' 条'),
+                h('details',null,h('summary',null,'已归档 · '+preview.archived.length),
+                  h('div',{className:'stw-memo-list'},preview.archived.map(m=>h('div',{key:m.id,className:'stw-memo-line'},
+                    h('span',{className:'stw-space'},h('small',{className:'stw-hint'},m.project || m.sessionId || '未分配会话'),h('div',null,m.text)),
+                    h('button',{className:'stw-btn',disabled,onClick:()=>changeReviewArchive([m.id],true)},'恢复')))))) : null);
           };
           const renderMemos = () => h('div',{className:'stw-memos'}, ['todo','review'].map(kind=>{
             const review = kind === 'review';
@@ -5696,7 +5737,8 @@ window.__ModuleLoader__.load({
                 onChange:e=>setMemoDraft({...memoDraft,[kind]:e.target.value})}),
                 h('button',{type:'submit',className:'stw-btn',disabled:disabled||!memoDraft[kind].trim()},'添加')) : null,
               h('div',{className:'stw-memo-list'},open.length?groups(open):h('div',{className:'stw-hint'},'暂无'+title+'事项')),
-              closed.length ? h('details',null,h('summary',null,(review?'已验收':'已完成')+' · '+closed.length),h('div',{className:'stw-memo-list'},groups(closed))) : null);
+              closed.length ? h('details',null,h('summary',null,(review?'已验收':'已完成')+' · '+closed.length),h('div',{className:'stw-memo-list'},groups(closed))) : null,
+              review && !access.readOnly && access.mode==='owner' ? renderReviewArchive(disabled) : null);
           }));
           const renderPlan = () => {
             const jobs = snapshot && Array.isArray(snapshot.jobs) ? snapshot.jobs : [];
@@ -5724,6 +5766,10 @@ window.__ModuleLoader__.load({
                 h('div',{className:'stw-hint'},access.readOnly ? t('readOnlyAction') : whenJob && !(Date.parse(whenJob)>Date.now()) ? '请选择未来时间' :
                   '按设备当地时间预约 · 宿主离线时将在恢复后补发。' + (autoFor('timeline') ? '每轮结束后自动整理时间线。' : '时间线仅保留回复摘录。'))),
               renderMemos(),
+              jobs.some(j=>j.patrolStatus && j.patrolStatus!=='recovered') ? h('section',{className:'stw-settings-section'},
+                h('strong',null,'巡查待处理 · '+jobs.filter(j=>j.patrolStatus && j.patrolStatus!=='recovered').length),
+                jobs.filter(j=>j.patrolStatus && j.patrolStatus!=='recovered').map(j=>h('article',{className:'stw-job',key:j.id,'data-status':j.status},
+                  h('strong',null,j.text),h('div',{className:'stw-job-note'},j.note)))) : null,
               h('div',{className:'stw-plan-mode'},[false,true].map(mode=>h('button',{key:String(mode),type:'button',className:'stw-btn','aria-pressed':historyMode===mode,onClick:()=>setHistoryMode(mode)},
                 mode ? '时间线 · '+ history.length : '排班表 · '+planned.length))),
               !list.length ? h('div',{className:'stw-hint'},historyMode ? '暂无记录。管家收到指令后，进度会显示在这里。' : '暂无排班。选择时间，就能预约下一项工作。') :

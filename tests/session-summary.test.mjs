@@ -84,9 +84,9 @@ test('0.3.7 汇总：真实模型调用—把素材发给模型并解析成结�
   assert.deepEqual(result.rows.map((row) => row.sessionId), [STEWARD, CHILD], '行顺序与常用名单一致')
   assert.equal(result.rows[1].situation, '已更新 README')
   assert.equal(result.rows[1].decisions, '要不要提交？')
-  assert.equal(result.rows[1].acceptance, '等确认发布')
+  assert.equal(result.rows[1].acceptance, '无', '自由文本不是交付验收')
   assert.ok(result.markdown.includes('| 会话 | 状态 | 活跃时间 | 大致情况 | 待拍板 | 待验收 |'), '应生成带状态与活跃时间的 Markdown 表格')
-  assert.ok(result.markdown.includes('| 小Y | 等你拍板 | — | 已更新 README | 要不要提交？ | 等确认发布 |'))
+  assert.ok(result.markdown.includes('| 小Y | 等你拍板 | — | 已更新 README | 要不要提交？ | 无 |'))
 })
 
 test('0.3.7 汇总：模型返回缺字段 / 多字段时按常用名单补全，空值写「无」', async () => {

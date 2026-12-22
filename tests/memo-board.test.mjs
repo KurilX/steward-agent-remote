@@ -18,7 +18,7 @@ test('汇总原样保留，验收去重并持久化，管家可添加不能勾�
     fs.rmSync(root,{force:true,recursive:true})
   })
   const ledger=createLedger()
-  const summary={rows:[{sessionId:'s',display:'移动端',acceptance:'检查 360px 布局。'},{sessionId:'owner',acceptance:'无'}]}
+  const summary={rows:[{sessionId:'s',display:'移动端',delivery:{status:'delivered',requiresHuman:true,artifact:'mobile.html',version:'v1',check:'检查 360px 布局。',evidence:'已交付 mobile.html'}},{sessionId:'owner',acceptance:'无'}]}
   await ledger.mutate(s=>{
     s.settings.stewardId='owner'
     s.watch.s={sessionId:'s'}

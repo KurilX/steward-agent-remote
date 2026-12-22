@@ -2126,6 +2126,7 @@ export function createFeishuGateway(deps) {
     for (const group of groups.values()) parts.push(group.join('\n'))
     if (!parts.length) parts.push('暂无记录')
     parts.push('发送「'+(review?'待验收':'待办')+' 内容」添加事项。')
+    if (review) parts.push('旧汇总记录可在总管家面板的「清理旧汇总待验收」中预览、选择归档或恢复；归档记录不算已验收。')
     if (start) buttons.push({label:'上一页',value:{a:'memo',kind,offset:start-5,closed}})
     if (start+5<items.length) buttons.push({label:'下一页',value:{a:'memo',kind,offset:start+5,closed}})
     buttons.push({label:closed?'回到清单':review?'已验收':'已完成',value:{a:'memo',kind,closed:!closed}},
@@ -2178,6 +2179,8 @@ export function createFeishuGateway(deps) {
       parts.push('**'+(kind==='todo'?'待办':'待验收')+' · '+open.length+'**\n'+
         (open.map(m=>'□ '+tagged(m.tag,formatReplyText(m.text))).join('\n') || '暂无'))
     }
+    const incidents=(snap.jobs||[]).filter(j=>j.patrolStatus && j.patrolStatus!=='recovered')
+    if (incidents.length) parts.push('**巡查待处理 · '+incidents.length+'**\n'+incidents.map(j=>'· '+formatReplyText(j.text)+'：'+formatReplyText(j.note)).join('\n'))
     const next = snap.jobs?.find(j => j.status === 'planned')
     if (next) parts.push('**下一项 · ' + formatTime(next.at) + '**\n' + formatReplyText(next.text))
     const outline = outlineBlock(snap.stewardOutline)
@@ -2797,6 +2800,43 @@ export function createFeishuGateway(deps) {
     await sendCards(client,owner,buildQuestionCards({sessionId:hit.sessionId,sessionName:hit.name,hit}),{receiveIdType:'open_id'})
   }
 
+  async function pushPatrol({incident,transition}) {
+    const cfg=settingsOf()
+    if (disposed || !cfg.enabled || !cfg.boundOpenId || ledger.snapshot().settings.stewardId!==incident.owner) return
+    const client=await withClient()
+    if (!client || disposed || cfg.boundOpenId!==settingsOf().boundOpenId || ledger.snapshot().settings.stewardId!==incident.owner) return
+    const status=incident.status==='recovered'?'已恢复':incident.status==='anomaly'?'异常':'结论未知'
+    const card=compactCard(buildCards({title:'定时巡查 · '+status,
+      template:incident.status==='recovered'?'green':incident.severity==='critical'?'red':'orange',
+      parts:[incident.title||incident.sessionId,incident.detail,'观察次数 '+incident.count+' · '+formatTime(incident.updatedAt)],
+      buttons:[{label:'查看会话',value:{a:'view',s:incident.sessionId}}]}).at(0))
+    delete card._truncated
+    const content=JSON.stringify(card)
+    const receipt=incident.feishuReceipt?.openId===cfg.boundOpenId?incident.feishuReceipt:null
+    let messageId=receipt?.messageId||''
+    let transitionAt=receipt?.transitionAt||0
+    if (!receipt) {
+      messageId=await sendRaw(client,cfg.boundOpenId,'interactive',content,{receiveIdType:'open_id'})
+      transitionAt=incident.transitionAt
+    } else {
+      // 重复异常只更新原卡片，不发新的通知；恶化/恢复另外提示一次。
+      if (messageId && client.im.message.patch) {
+        try {
+          const res=await client.im.message.patch({path:{message_id:messageId},data:{content}})
+          if (res?.code) throw Error('飞书卡片更新失败：'+res.code)
+        } catch (err) { logger?.warn?.(err.message) }
+      }
+      if (incident.transitionAt>transitionAt) {
+        await sendRaw(client,cfg.boundOpenId,'text',JSON.stringify({text:'定时巡查 · '+status+'\n'+incident.title+'：'+incident.detail}),{receiveIdType:'open_id'})
+        transitionAt=incident.transitionAt
+      }
+    }
+    await ledger.mutate(s=>{
+      const stored=(s.patrolIncidents||[]).find(i=>i.id===incident.id&&i.owner===incident.owner)
+      if (stored) stored.feishuReceipt={openId:cfg.boundOpenId,messageId,transitionAt}
+    })
+  }
+
   async function pushCompletions(items) {
     const assistants=items.filter(i=>i.tag==='管家助手')
     if(assistants.length && assistants.length!==items.length) {
@@ -2849,6 +2889,7 @@ export function createFeishuGateway(deps) {
     pushCreation,
     pushQuestion,
     pushCompletions,
+    pushPatrol,
     pushOverview,
     pushLink,
     refreshAvatar,

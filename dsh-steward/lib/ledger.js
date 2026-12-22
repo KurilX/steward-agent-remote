@@ -28,6 +28,7 @@ export const DEFAULT_SETTINGS = {
   // 0.3.13：子会话完成后默认自动重生成总管家提纲与常用会话汇总；可在设置里关闭回退手动。
   autoDigest: { enabled: true },
   generation: {},
+  patrolNotify: 'exceptions',
   autoDecision: false,
   decisionWaitMinutes: DEFAULT_DECISION_WAIT_MINUTES,
   // 兼容旧台账里的预留字段；新逻辑只读 autoDigest。
@@ -63,6 +64,7 @@ function emptyState() {
     watch: {},
     suggest: {},
     memos: [],
+    patrolIncidents: [],
     jobs: [],
     switches: [], questions: [], decisions: [],
     digest: {},
@@ -108,6 +110,7 @@ function normalize(raw) {
     watch: raw.watch && typeof raw.watch === 'object' ? raw.watch : {},
     suggest: raw.suggest && typeof raw.suggest === 'object' ? raw.suggest : {},
     memos: Array.isArray(raw.memos) ? raw.memos : [],
+    patrolIncidents: Array.isArray(raw.patrolIncidents) ? raw.patrolIncidents : [],
     completions: Array.isArray(raw.completions) ? raw.completions : [],
     switches: Array.isArray(raw.switches) ? raw.switches : [],
     questions: Array.isArray(raw.questions) ? raw.questions : [],

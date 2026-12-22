@@ -1350,3 +1350,36 @@ test('按关键词搜索模型，按钮保留会话和切换时机',async t=>{
   await gateway._internal.processAction(buttons[1].value,{openId:'ou_owner'})
   assert.deepEqual(calls.at(-1).body,{sessionId:'s-2',provider:'p',model:'flash',interrupt:true})
 })
+
+test('巡查告警初次私发，重复异常只更新原卡，恢复提示一次',async()=>{
+  const {gateway,ledger,fake}=makeGateway()
+  try {
+    await gateway.configure({appId:CRED,appSecret:'secret'})
+    await seedBinding(gateway,ledger)
+    ledger.state.settings.stewardId='s-1'
+    const incident={id:'incident-test',owner:'s-1',sessionId:'s-2',title:'登录巡查',issueKey:'login',
+      status:'anomaly',severity:'warning',detail:'登录失败',count:1,updatedAt:2000,transitionAt:2000}
+    ledger.state.patrolIncidents=[incident]
+    const before=fake.created.sent.length
+    await gateway.pushPatrol({incident,transition:true})
+    assert.equal(fake.created.sent.length,before+1)
+    assert.equal(fake.created.sent.at(-1).receive_id,'ou_owner')
+    assert.match(fake.created.sent.at(-1).content,/定时巡查/)
+    assert.ok(incident.feishuReceipt?.messageId)
+    const patchCalls=[]
+    const client=fake.created.clients.at(-1)
+    client.im.message.patch=async req=>{patchCalls.push(req);return {code:0}}
+    Object.assign(incident,{count:2,updatedAt:3000,detail:'仍然登录失败'})
+    await gateway.pushPatrol({incident,transition:false})
+    assert.equal(fake.created.sent.length,before+1)
+    assert.equal(patchCalls.length,1)
+    assert.equal(patchCalls[0].path.message_id,incident.feishuReceipt.messageId)
+    assert.match(patchCalls[0].data.content,/仍然登录失败/)
+    Object.assign(incident,{status:'recovered',detail:'登录恢复',transitionAt:4000,updatedAt:4000})
+    await gateway.pushPatrol({incident,transition:true})
+    assert.equal(fake.created.sent.length,before+2)
+    assert.match(fake.created.sent.at(-1).content,/已恢复/)
+    await gateway.pushPatrol({incident,transition:false})
+    assert.equal(fake.created.sent.length,before+2)
+  } finally {gateway.dispose()}
+})

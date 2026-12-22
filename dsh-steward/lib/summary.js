@@ -3,6 +3,7 @@
 // 「大致情况 / 待拍板 / 待验收」三列内容，不用脚本模板拼文字。
 // 只有表格排版（把结构化行拼成 Markdown 表格）是确定性的。
 
+import { summarySignals } from './summary-signals.js'
 import { meteredStream } from './usage.js'
 import {activityOrder} from './activity.js'
 import { tagged } from './groups.js'
@@ -40,16 +41,17 @@ export function formatActiveAt(value) {
 
 const SUMMARY_SYSTEM_PROMPT = [
   '你是总管家助手，负责根据给出的常用会话最近几轮对话与待处理迹象，为每个会话写三列结构化进展。',
-  '状态与最近活跃时间由程序按事实填写，你只写「大致情况 / 待拍板 / 待验收」三列文字。',
+  '状态与最近活跃时间由程序按事实填写，请依下列结构给出大致情况、待拍板问题及支撑待验收与巡查状态的证据。',
   '只输出一个 JSON 对象，不要输出任何解释、Markdown 围栏或其它文字：',
-  '{"rows":[{"sessionId":"会话 id","situation":"大致情况","decisions":"待拍板","acceptance":"待验收"}]}',
+  '{"rows":[{"sessionId":"会话 id","situation":"大致情况","decisions":"待拍板","delivery":null,"patrol":null}]}',
   '要求：',
   '- 每个输入会话恰好一行，sessionId 必须原样照抄；不要增加、合并或遗漏会话。',
   '- situation（大致情况）：先点明项目和交付目标，再写实际进展、验证证据及下一步。标明卡点，避免只说正在处理，140 字以内。',
-  '- decisions（待拍板）：只写尚未解决的具体问题、可选项和影响，已回答的不再列出；没有就写「无」。',
-  '- acceptance（待验收）：写明待验收的产物位置、检查方法与期望结果，区分已测和未测；没有就写「无」。',
+  '- decisions（待拍板）：只写尚未解决的具体问题、可选项和影响，已回答的不再列出；没有就写「无」。巡查若真需用户选择，另填 decisionEvidence 逐字引用本轮向用户提问的原话；普通异常绝不是决策。',
+  '- 待验收：另输出 delivery 和 patrol 两个独立字段。不输出自由文本 acceptance。只有已交付且明确要求人工具体检查的产物才填 delivery，否则 null；例行巡查报告、运行中、待构建或测试计划不是交付物。同一会话也可以有真正交付。格式 {status:"delivered",requiresHuman:true,artifact:"原文稳定路径或标识",version:"原文版本或提交（无则空串）",check:"逐字引用具体人工检查步骤",evidence:"逐字引用原文交付事实"}。不能编造。',
+  '- patrol 仅针对最新一次定时巡查或监控实况，不因会话名称推定，非巡查为 null；格式 {status:"healthy|anomaly|recovered|unknown",issueKey:"稳定问题键（对象/指标，不含时间或次数）",severity:"info|warning|critical",detail:"说明",evidence:"逐字引用本次观测"}。明确恢复才 recovered，结果不明不能判健康。单纯异常、例行运行或已回答问题不写入待拍板。',
   '- 只能依据给出的素材，不要编造素材里没有的进展、数字或链接。',
-  '- 三个字段都是纯文本，不要放换行符；不要用 Markdown 表格语法。',
+  '- 文本值使用单行纯文本，不要用 Markdown 表格语法。',
 ].join('\n')
 
 function clipText(text, max) {
@@ -66,6 +68,8 @@ export function buildSummaryMaterial(items) {
     lines.push(`## 会话 ${index + 1}`)
     lines.push(`sessionId: ${item.sessionId}`)
     lines.push(`名称: ${tagged(item.tag,item.display || item.sessionId).slice(0, 100)}`)
+    if (item.patrolTurn) lines.push('来源：宿主确认本轮为定时任务。照实区分巡查和真正交付，不要推断结果。')
+    if (Array.isArray(item.patrolOpen) && item.patrolOpen.length) lines.push('本会话已有异常的标识（仅供复用键，不是本轮观测证据）：'+item.patrolOpen.map(x=>String(x?.issueKey ?? x).slice(0,160)).slice(0,12).join('、'))
     if (item.status) lines.push(`状态: ${item.status}`)
     if (item.updatedAt !== undefined && item.updatedAt !== null) lines.push(`最近活跃: ${formatActiveAt(item.updatedAt)}`)
     if (item.modelLabel) lines.push(`模型: ${item.modelLabel.slice(0, 100)}`)
@@ -75,7 +79,7 @@ export function buildSummaryMaterial(items) {
     if (Number(item.queueCount) > 0) lines.push(`排队消息数: ${item.queueCount}`)
     lines.push('【最近对话摘录】')
     const text = String(item.materialText ?? '').trim()
-    lines.push(text === '' ? '（最近几轮没有可读的对话内容）' : text.slice(-MATERIAL_PER_SESSION))
+    lines.push(text === '' ? '（最近几轮没有可读的对话内容）' : text.slice(item.patrolTurn ? -8800 : -MATERIAL_PER_SESSION))
     const attention = Array.isArray(item.attention) ? item.attention : []
     if (attention.length > 0) {
       lines.push('【待处理迹象】')
@@ -162,7 +166,7 @@ export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, le
       model,
       system: SUMMARY_SYSTEM_PROMPT + (list.some(item=>item.materialText?.includes('【强制汇总】')) ? '\n当前为强制汇总。优先说明实时进度、最后活动、正在等待的操作、可能卡点和下一步，不把未结束的任务视为完成。' : ''),
       messages: [{ role: 'user', content: [{ type: 'text', text: material }] }],
-      maxTokens: Math.min(8000, 300 + list.length * 420),
+      maxTokens: Math.min(8000, 400 + list.length * 850),
       signal: controller.signal,
     }
     for await (const chunk of meteredStream(llm, options, ledger, anchorSessionId, '汇总')) {
@@ -187,6 +191,11 @@ export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, le
   const byId = new Map(parsed.map((row) => [String(row?.sessionId ?? ''), row]))
   const rows = list.map((item) => {
     const hit = byId.get(item.sessionId) ?? {}
+    const signals = summarySignals(hit,item)
+    const decisionText = cellText(hit.decisions ?? hit['待拍板'] ?? '')
+    const decisionEvidence = typeof hit.decisionEvidence === 'string' ? hit.decisionEvidence.trim() : ''
+    const supportedDecision = !signals.patrol || item.pendingQuestions > 0 || item.pendingCards > 0 ||
+      (decisionEvidence.length >= 4 && String(item.patrolObservation ?? item.materialText ?? '').slice(item.patrolTurn ? -8000 : -MATERIAL_PER_SESSION).includes(decisionEvidence))
     return {
       sessionId: item.sessionId,
       tag: item.tag || '',
@@ -194,8 +203,8 @@ export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, le
       status: item.status || '',
       updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : null,
       situation: cellText(hit.situation ?? hit['大致情况'] ?? ''),
-      decisions: item.pendingSummary?.join(' / ') || cellText(hit.decisions ?? hit['待拍板'] ?? ''),
-      acceptance: cellText(hit.acceptance ?? hit['待验收'] ?? ''),
+      decisions: item.pendingSummary?.join(' / ') || (supportedDecision ? decisionText : '无'),
+      ...signals,
     }
   })
   return { rows, provider, model, markdown: summaryTableMarkdown(rows) }
@@ -267,7 +276,7 @@ export async function generateSessionSummaries(ctx, targets, options = {}) {
   },4)
   for(const item of materials) {
     // 自动更新只重算素材发生变化的行，手动生成总是重新调用模型。
-    const key = createHash('sha256').update(buildSummaryMaterial([item])).digest('hex')
+    const key = createHash('sha256').update('summary-signals-v1\0').update(buildSummaryMaterial([item])).digest('hex')
     const cached = previous.get(item.sessionId)
     if (item.materialText && cached?.materialKey === key) completed.set(item.sessionId, cached)
     else materialItems.push(item)

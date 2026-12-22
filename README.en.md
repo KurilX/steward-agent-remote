@@ -32,6 +32,10 @@ Installation uses the repository root; no subdirectory is required. You can also
 | Scheduling and intervention | Schedule one-off work, message a favorite session immediately, review the work timeline, and switch session models when needed. |
 | Phone access | Use interactive Feishu cards, or create expiring read-only or writable Liveshare links. |
 
+### Scheduled checks and reviews
+
+Scheduled check notifications default to exceptions only. Normal results stay in the timeline; unknown results are not treated as healthy. Switch to all notifications if you want to hear from every run. A summary adds a review only for a delivered artifact with an explicit manual check. The same artifact version is listed once per session. In the local review panel, preview legacy summary-generated entries, select which to archive, or restore archived entries. Manually added reviews are excluded.
+
 ### Timeout-based decisions
 
 In the panel, open **Steward decisions → Automatic decisions** (「管家决策 → 自动拍板」). Set preferences and a wait time of `1–10080` minutes, then save with the feature enabled or disabled. The default wait is `60` minutes, and **automatic decisions are off by default**.
