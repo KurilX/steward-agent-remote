@@ -1283,10 +1283,25 @@ test('原生面板支持菜单、备忘、验收与派单，无需网页分享',
   assert.deepEqual(visible, ['待答', '刷新', '看总管家', '常用列表', '汇总', '强制汇总'])
   assert.equal(main.elements[1].tag, 'action', '高频操作紧跟状态摘要')
   const more = main.elements.find(e => e.tag === 'collapsible_panel' && e.header.title.content === '更多操作与会话')
-  const dispatch = more.elements.flatMap(e => e.actions).find(b => b.text.content === '派单')
-  assert.ok(dispatch && dispatch.type !== 'primary')
-  assert.equal(dispatch.value.ui, 'panel')
-  await gateway._internal.handleCardAction({operator:{open_id:'other'},action:{value:dispatch.value}})
+  assert.ok(more && more.expanded===false)
+  assert.ok(more.elements.every(row=>row.tag==='column_set'&&row.flex_mode==='flow'),'不能在折叠容器里嵌根级 action')
+  const secondary = more.elements.flatMap(row=>row.columns.flatMap(column=>{
+    assert.equal(column.tag,'column')
+    assert.equal(column.elements.length,1)
+    const b=column.elements[0]
+    assert.equal(b.tag,'button');assert.equal(b.width,'fill')
+    assert.equal(b.value,undefined);assert.equal(b.behaviors.length,1)
+    assert.equal(b.behaviors[0].type,'callback')
+    return column.elements
+  }))
+  assert.deepEqual(secondary.slice(0,7).map(b=>[b.text.content,b.behaviors[0].value.a,b.behaviors[0].value.kind]),
+    [['总览图','overview',undefined],['待办','memo','todo'],['待验收','memo','review'],['排班表','agenda',undefined],
+      ['时间线','history',undefined],['提纲','outline',undefined],['派单','compose','chat']])
+  const dispatch=secondary.find(b=>b.text.content==='派单')
+  const dispatchValue=dispatch.behaviors[0].value
+  assert.notEqual(dispatch.type,'primary')
+  assert.equal(dispatchValue.ui,'panel')
+  await gateway._internal.handleCardAction({operator:{open_id:'other'},action:{value:dispatchValue}})
   assert.ok(!ledger.snapshot().audit.some(x => x.action === 'feishu-panel-click'))
   await run(fake,gateway,'待办 整理图表')
   assert.ok(ops.some(x=>x.op==='memo' && x.body.text==='整理图表'))
@@ -1298,7 +1313,7 @@ test('原生面板支持菜单、备忘、验收与派单，无需网页分享',
   const check=JSON.parse(fake.created.sent.at(-1).content).elements.find(e=>e.tag==='action').actions[0].value
   await click(check)
   assert.ok(ops.some(x=>x.op==='memo' && x.body.id==='r' && x.body.done===true))
-  await click(dispatch.value)
+  await click(dispatchValue)
   const clicks = ledger.snapshot().audit.filter(x => x.action === 'feishu-panel-click')
   assert.equal(clicks.length, 1)
   assert.equal(clicks[0].target, 'dispatch')

@@ -370,7 +370,20 @@ export function compactCard(card) {
   // 提问卡片的选项按钮超过两行时也保持展开，避免长选项按钮藏进折叠面板。
   if (actions.length > visibleRows) {
     if (keepOpen) elements.push(...actions.slice(visibleRows))
-    else elements.push(panel('更多操作与会话', actions.slice(visibleRows)))
+    else {
+      // Feishu 1.0 requires the legacy action wrapper at the root only. A nested
+      // action renders its buttons but does not register their callbacks.
+      // https://open.feishu.cn/document/feishu-cards/card-components/interactive-components/button.md
+      const nested = actions.slice(visibleRows).map(({ actions: buttons }) => ({
+        tag: 'column_set', flex_mode: 'flow',
+        columns: buttons.map(({ value, ...button }) => ({
+          tag: 'column', width: 'weighted', weight: 1,
+          elements: [{ ...button, width: 'fill',
+            ...(value ? { behaviors: [{ type: 'callback', value }] } : {}) }],
+        })),
+      }))
+      elements.push(panel('更多操作与会话', nested))
+    }
   }
   const out = { ...card, elements }
   delete out._optionRows
