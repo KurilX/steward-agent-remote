@@ -587,3 +587,18 @@ test('定时巡查设置只走已有的 owner HTTP，不能误发可被 viewer �
   })
   assert.equal((await app.internals.call('settings.patrol',{mode:'all'})).settings.patrolNotify,'all')
 })
+test('巡航全覆盖：六个页面都不展示派发历史、创建助手或旧在线选型按钮',()=>{
+  const app=openStewardDetail()
+  const forbidden=['查看派发记录','新建管家助手','界面选型']
+  for(const key of ['summary','list','chat','plan','more','settings']){
+    let tree=app.render()
+    const tab=byType(tree,'button').find(e=>e.props.id==='stw-tab-'+key)
+    assert.ok(tab,key)
+    tab.props.onClick()
+    tree=app.render()
+    assert.equal(texts(tree).some(s=>forbidden.some(f=>s.includes(f))),false,key)
+  }
+  app.set(37,{mode:'viewer',sessionMode:'view',readOnly:true})
+  const tree=app.render()
+  assert.equal(texts(tree).some(s=>forbidden.some(f=>s.includes(f))),false,'viewer')
+})
