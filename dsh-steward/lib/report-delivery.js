@@ -5,8 +5,11 @@ import {constants} from 'node:fs'
 import {randomUUID} from 'node:crypto'
 import {AsyncLocalStorage} from 'node:async_hooks'
 import {scrub} from './export-review.js'
+import {IMAGE_LIMIT,rasterType} from './image-relay.js'
+const imgMime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}
+const imageOf=rel=>imgMime[path.extname(rel).toLowerCase()]
 const LIMIT=512*1024, TTL=60*60*1000
-const extensions=new Set(['.md','.html','.htm','.txt'])
+const extensions=new Set(['.md','.html','.htm','.txt',...Object.keys(imgMime)])
 const samePath=(a,b)=>path.relative(a,b)===''
 function relativeName(s) {
   if(typeof s!=='string'||s.length>240||/[\x00-\x1f<>:"|?*]/.test(s)||path.isAbsolute(s)||s.includes('\\')||!extensions.has(path.extname(s).toLowerCase()))return null
@@ -16,7 +19,7 @@ function relativeName(s) {
 export function parseReport(text){
   if(!/^\/report(?:\s|$)/i.test(text))return {text}
   const m=text.match(/^\/report\s+([^|\r\n]+?)\s*\|\s*([\s\S]+)$/i), file=relativeName(m?.[1]?.trim())
-  if(!file||!m[2].trim())throw Error('用法：/report reports/result.md | 任务。请指定工作区内的 md/html/txt 相对路径。')
+  if(!file||!m[2].trim())throw Error('用法：/report reports/result.md | 任务。请指定工作区内的 md/html/txt 或 png/jpeg/webp 相对路径。')
   return {expected:file,text:m[2].trim()+'\n本次请将最终报告保存到 '+file+' 并用宿主 present 正式交付。'}
 }
 // Check each component and the open file identity before reading; no scanning, glob, or following links.
@@ -29,7 +32,7 @@ async function bytes(root,rel) {
     if(st.isSymbolicLink()||!samePath(await fs.realpath(p),p))throw Error('不接受链接或重解析路径')
   }
   const before=await fs.lstat(p,{bigint:true})
-  if(!before.isFile()||before.nlink!==1n||before.ino===0n||before.size>BigInt(LIMIT))throw Error('报告不可读、非独立普通文件或超过 512 KiB')
+  if(!before.isFile()||before.nlink!==1n||before.ino===0n||before.size>BigInt(imageOf(rel)?IMAGE_LIMIT:LIMIT))throw Error('报告不可读、非独立普通文件或超过该类型上限')
   const fd=await fs.open(p,constants.O_RDONLY|(constants.O_NOFOLLOW||0)|(constants.O_NONBLOCK||0))
   try {
     const st=await fd.stat({bigint:true})
@@ -37,12 +40,13 @@ async function bytes(root,rel) {
     const contents=Buffer.alloc(Number(st.size));let offset=0
     while(offset<contents.length){const r=await fd.read(contents,offset,contents.length-offset,offset);if(!r.bytesRead)throw Error('报告已变更');offset+=r.bytesRead}
     const end=await fd.stat({bigint:true});if(end.size!==st.size||end.ctimeNs!==st.ctimeNs||end.nlink!==1n)throw Error('报告已变更')
+    if(imageOf(rel)){if(rasterType(contents)!==imageOf(rel))throw Error('图片类型不符');return contents}
     const text=new TextDecoder('utf-8',{fatal:true}).decode(contents)
     if(text.includes('\0')||scrub(text)!==text)throw Error('报告可能包含敏感数据，请先脱敏后重新交付')
     return contents
   }finally{await fd.close()}
 }
-export function createReports({getCtx,ledger,sendFile,now=Date.now}){
+export function createReports({getCtx,ledger,sendFile,publishImage,deliverImage,now=Date.now}){
   const tickets=new Map(), turns=new Map(), records=new Map(), native=new Map(), spawn=new AsyncLocalStorage()
   const state=()=>ledger.snapshot(), owner=()=>state().settings.stewardId
   const allowed=s=>s===owner()||Object.hasOwn(state().watch||{},s)||(native.get(s)?.expires>now())
@@ -51,11 +55,11 @@ export function createReports({getCtx,ledger,sendFile,now=Date.now}){
   const valid=t=>t && !t.revoked && (!t.parent || valid(t.parent)) && t.owner===owner() && t.expires>now() && allowed(t.target) && t.project===rootFor(t.target) && (revision.get(t.target)||0)===t.rev &&
     (!t.to||(state().settings.feishu?.boundOpenId===t.to.openId && state().settings.feishu?.boundChatId===t.to.chatId && state().settings.feishu?.appId===t.to.appId && state().settings.feishu?.boundAt===t.to.boundAt))
   function prune(){for(const [id,c] of native)if(c.expires<=now())native.delete(id);for(const m of [records,tickets])for(const [k,v] of m)if(!valid(v))m.delete(k)}
-  function issue(target,{expected=null,to=null,parent=null}={}){
+  function issue(target,{expected=null,to=null,parent=null,requestId=null}={}){
     prune();if(!owner()||!allowed(target)||tickets.size>=250)return null
     if(expected&&!relativeName(expected))throw Error('无效报告路径')
     const project=rootFor(target);if(!project)return null
-    const key='steward-report-'+randomUUID();tickets.set(key,{owner:owner(),target,parent,project,rev:revision.get(target)||0,to,expected,expires:now()+TTL});return key
+    const key=requestId||'steward-report-'+randomUUID();tickets.set(key,{owner:owner(),target,parent,project,rev:revision.get(target)||0,to,expected,expires:now()+TTL});return key
   }
   function delegate(parent,target){
     const t=turns.get(parent);if(parent===owner()&&t?.request&&valid(t.request)&&!t.mixed&&allowed(target)&&target!==parent)
@@ -84,6 +88,13 @@ export function createReports({getCtx,ledger,sendFile,now=Date.now}){
     try{
       const data=await bytes(r.root,r.relative)
       if(!valid(r))throw Error('任务或绑定已失效')
+      if(imageOf(r.relative)){
+        const v=await publishImage({source:'子会话交付：'+r.name,mediaType:imageOf(r.relative),read:()=>data,to:r.to,guard:()=>valid(r)})
+        if(!valid(r))throw Error('授权已改变')
+        r.imageId=v.id;r.status='ready'
+        if(r.to){try{const receipt=await deliverImage(v.id);r.status=receipt.state==='sent'?'sent':'delivery-unknown'}catch{r.status='delivery-unknown'}}
+        return
+      }
       r.bytes=data;r.status='ready'
       if(r.to){try{await sendFile(r.to,r.name,data,()=>valid(r));r.status='sent'}catch{r.status='delivery-unknown'}}
     }catch{r.status='blocked';r.bytes=null}
@@ -127,7 +138,7 @@ export function createReports({getCtx,ledger,sendFile,now=Date.now}){
   }
   async function panel(action,id){
     prune()
-    if(action==='list')return Array.from(records.values(),r=>({id:r.id,name:r.name,relative:r.relative,status:r.status,toFeishu:!!r.to,sessionId:r.target}))
+    if(action==='list')return Array.from(records.values(),r=>({id:r.id,name:r.name,relative:r.relative,status:r.status,toFeishu:!!r.to,sessionId:r.target,imageId:r.imageId}))
     const r=records.get(id);if(!valid(r))throw Error('报告不存在或已过期')
     if(action==='approve'){await release(r);return {status:r.status}}
     if(action==='download'&&r.bytes)return {name:r.name,data:r.bytes.toString('base64')}

@@ -1,3 +1,5 @@
+import {privateImageHandler,sendPrivateImage} from './feishu-images.js'
+import {imageBinding} from './image-relay.js'
 // dsh-steward / lib/feishu.js
 // 飞书分享通道：把总管家面板渲染成飞书互动卡片，推送给绑定的飞书用户；
 // 反过来通过飞书长连接（WSClient）接收消息和卡片按钮回调，用同一套面板 op 执行操控。
@@ -1925,6 +1927,7 @@ export function createFeishuGateway(deps) {
     if (event.type === 'user/message') {
       const rpcId = typeof event.data?.source?.rpcId === 'string' ? event.data.source.rpcId : ''
       const entry = rpcId !== '' ? replyRelays.get(rpcId) : null
+      if(!entry)for(const [key,v] of replyRelays)if(v.active&&v.privateImageTo)replyRelays.delete(key)
       if (entry) {
         for (const value of replyRelays.values()) value.active = false
         entry.active = true
@@ -1946,6 +1949,11 @@ export function createFeishuGateway(deps) {
       ? event.data.reason
       : (typeof event.data?.reason?.kind === 'string' ? event.data.reason.kind : '')
     const body = text !== '' ? text : (reason !== '' && reason !== 'completed' ? `（总管家这一轮结束了，原因：${reason}）` : '')
+    if(entry.privateImageTo){
+      const to=entry.privateImageTo, valid=()=>{const b=imageBinding(ledger.snapshot().settings);return b&&b.appId===to.appId&&b.openId===to.openId&&b.chatId===to.chatId&&b.boundAt===to.boundAt}
+      if(valid())void withClient().then(c=>valid()&&c?sendRaw(c,to.openId,'text',JSON.stringify({text:(body||'本轮未返回文字，请查看会话详情。').slice(0,3000)}),{receiveIdType:'open_id'}):null).catch(()=>{})
+      return
+    }
     void sendReply(entry.chatId, body || '本轮已结束，管家没有返回文字，请查看会话详情。').catch((err) => {
       logger?.warn?.(`[dsh-steward] 飞书回传总管家回复失败：${cleanError(err)}`)
     })
@@ -2274,6 +2282,12 @@ export function createFeishuGateway(deps) {
     return sendCards(client, chatId, cards)
   }
 
+  const imageInbound=privateImageHandler({
+    images:deps.images,settings:()=>ledger.snapshot().settings,client:withClient,live:isCurrent,
+    snapshot:()=>callOp('snapshot',{}),
+    reply:async (to,text,valid)=>{const c=await withClient();if(c&&valid())await sendRaw(c,to,'text',JSON.stringify({text}),{receiveIdType:'open_id'})},
+    watchRequest:(sid,id,to)=>{relayStewardId=sid;pruneRelays(Date.now());replyRelays.set(id,{chatId:to.chatId,privateImageTo:to,at:Date.now(),active:false,assistant:''})}
+  })
   const received = new Map()
   async function handleInbound(data, gen) {
     if (!isCurrent(gen)) return
@@ -2290,6 +2304,7 @@ export function createFeishuGateway(deps) {
       if (!addressed) return
     }
     const text = extractMessageText(message)
+    if(await imageInbound(data,gen,text))return
     if (text === '') return
     const cfg = settingsOf()
     const parsed = parseCommand(text)
@@ -2896,6 +2911,7 @@ export function createFeishuGateway(deps) {
     connect,
     disconnect,
     push,
+    async sendOwnerImage(to,data,valid,uuid){return sendPrivateImage({client:await withClient(),to,data,valid,uuid,current:()=>imageBinding(ledger.snapshot().settings)})},
     async sendReportFile(to,name,data,valid){
       const same=()=>valid() && settingsOf().enabled && settingsOf().boundOpenId===to.openId && settingsOf().boundChatId===to.chatId && settingsOf().appId===to.appId
       if(!same())throw Error('绑定已变更')

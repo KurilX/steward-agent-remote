@@ -466,6 +466,9 @@ export function createOps(deps) {
         }).catch(err=>deps.logger?.warn?.('提问自检结束 '+err.message))
         return pass({message:'请查看自检卡片，三分钟内有效。'})
       }
+      case 'supervisor.images':
+        if(!ownerHttp)return fail('仅本机所有者可以操作','steward/owner-only')
+        try{return pass(await deps.images.panel(input))}catch(e){return fail(e.message)}
       case 'supervisor.models':
       case 'supervisor.fallback':
       case 'supervisor.reports':

@@ -1411,3 +1411,19 @@ test('巡查告警初次私发，重复异常只更新原卡，恢复提示一�
     assert.equal(fake.created.sent.length,before+2)
   } finally {gateway.dispose()}
 })
+
+test('registered Feishu inbound path recognizes standalone and captioned user images, refuses multi-image posts',async()=>{
+  const staged=[],delivered=[];const img={allowed:id=>id==='s-1'||id==='s-2',stage:async args=>{staged.push(await args.read());return {id:'a'.repeat(24)}},deliver:async req=>{delivered.push(req);return {state:'accepted'}}}
+  const {gateway,ledger,fake}=makeGateway({gateway:{images:img}});try{
+    await gateway.configure({appId:CRED,appSecret:'secret'});await seedBinding(gateway,ledger);await ledger.mutate(s=>{s.settings.stewardId='s-1'})
+    const client=fake.created.clients.at(-1);client.im.messageResource={get:async()=>({getReadableStream:()=> (async function*(){yield Buffer.from('fixture')})()})}
+    const event=(id,type,content)=>({sender:{sender_type:'user',sender_id:{open_id:'ou_owner'}},message:{message_id:id,chat_id:'oc_chat_1',chat_type:'p2p',message_type:type,content:JSON.stringify(content)}})
+    const msg=event('single','image',{image_key:'key'})
+    await gateway._internal.handleInbound(msg);await gateway._internal.handleInbound(msg)
+    const post=(id,parts)=>event(id,'post',{zh_cn:{content:[parts]}})
+    await gateway._internal.handleInbound(post('caption',[{tag:'text',text:'看一下'},{tag:'img',image_key:'key2'}]))
+    await gateway._internal.handleInbound(post('many',[{tag:'img',image_key:'key'},{tag:'img',image_key:'key2'}]))
+    assert.equal(staged.length,2);assert.deepEqual(delivered.map(x=>[x.target,x.caption]),[['s-1',''],['s-1','看一下']])
+    assert.ok(fake.created.sent.some(p=>p.content.includes('多图未投递')))
+  }finally{gateway.dispose()}
+})

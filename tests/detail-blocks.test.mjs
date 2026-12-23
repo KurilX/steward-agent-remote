@@ -101,3 +101,9 @@ test('US-002/FR-4 旧文本视图里系统注入也不冒充用户', async () =>
   assert.match(detail.text, /真正的话/)
   assert.doesNotMatch(detail.text, /system-reminder/, '兼容文本里不应把系统注入当用户正文')
 })
+
+test('图片消息在对话中有标记，共享详情不含图片字节、索引或私有文件名',async()=>{
+ const content=[{type:'image',attachment:{attachmentId:'private-index',name:'private-file',mediaType:'image/png'}},{type:'text',text:'配文'}]
+ const d=await buildDetail(ctxWithEvents([{type:'user/message',data:{turn:1,content}}]),'sess-1')
+ assert.equal(d.transcript[0].blocks.map(b=>b.text).join('\n'),'[图片附件]\n配文');assert.doesNotMatch(JSON.stringify(d),/private-index|private-file/)
+})

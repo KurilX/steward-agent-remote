@@ -572,7 +572,7 @@ export async function buildDetail(ctx, sessionId, { turns = 6, includeTools = fa
     if (rest.trim() !== '') out.push({ kind: 'injection', text: rest })
     return out
   }
-  /** user/message 的 content 块：文本块逐块拆注入；非文本块忽略（与原实现一致）。 */
+  /** 文本逐块拆注入；已入库的图片只显示标记，不把附件索引、字节或路径暴露给共享详情。 */
   const userContentParts = (content) => {
     let blocks = []
     if (typeof content === 'string') blocks = [{ type: 'text', text: content }]
@@ -580,6 +580,7 @@ export async function buildDetail(ctx, sessionId, { turns = 6, includeTools = fa
     else if (content && Array.isArray(content.content)) blocks = content.content
     const out = []
     for (const part of blocks) {
+      if(part?.type==='image' && typeof part.attachment?.attachmentId==='string'){out.push(block('user','[图片附件]'));continue}
       if (!part || typeof part !== 'object' || part.type !== 'text' || typeof part.text !== 'string') continue
       for (const piece of splitInjection(part.text)) {
         if (piece.kind === 'injection-full') out.push(block('system-injection', piece.text))
