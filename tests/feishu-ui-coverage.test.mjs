@@ -1,5 +1,9 @@
 // Cross-surface contract coverage for native Feishu payloads. The SDK and steward host
 // operations are fixture-only: do not load credentials, make calls, or alter a real chat.
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import os from 'node:os'
+import {createReports} from '../dsh-steward/lib/report-delivery.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {setTimeout as delay} from 'node:timers/promises'
@@ -120,6 +124,55 @@ async function make(t,opts={}){
   const click=(value,info,expect)=>after(()=>cb(value,info),expect)
   return {gateway,ledger,d,sdk,event,msg,menu,cb,click,after,sent,calls,uploads,downloads,patches,switchModels,originalBinding}
 }
+
+// Simulated host and SDK, real Feishu command parser, authority checks, attachment encoder, and owner panel.
+test('natural reports: direct private input and addressed helper → model instruction → actual present event → SDK file + panel',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-report-dm-'));t.after(()=>fs.rm(root,{recursive:true,force:true}))
+  await fs.mkdir(path.join(root,'reports'))
+  const name='绿舟验收报告.md',file=path.join(root,'reports',name),payload=Buffer.from('# 绿舟验收\n仅为专项合成样本')
+  await fs.writeFile(file,payload)
+  await fs.writeFile(path.join(root,'reports','熔炉部署报告.md'),'部署成功')
+  let svc
+  const h=await make(t,{gateway:{reports:{prepare:(...args)=>svc.prepare(...args)}}})
+  const sessions=new Map([ROOT,FOCUS].map(id=>[id,{id}]))
+  svc=createReports({ledger:h.ledger,getCtx:()=>({get:k=>k==='agents'?{get:id=>({session:sessions.get(id)})}:{host:()=>undefined,get:()=>root}}),
+    sendFile:(...args)=>h.gateway.sendReportFile(...args),notify:(...args)=>h.gateway.notifyOrchestration(...args)})
+  for(const [who,msg,id] of [[ROOT,'/reports 把最近完成的验收报告发给我','nl1'],[FOCUS,'问 样稿A /reports+把绿舟验收报告发给我','nl2']]){
+    await h.msg(msg,{id});const {body}=h.calls.filter(c=>c.op==='ask').at(-1)
+    assert.equal(body.sessionId,who);assert.match(body.text,/present/);assert.match(body.text,/绿舟验收报告\.md/);assert.doesNotMatch(body.text,/熔炉部署报告/)
+    const event=(type,data)=>svc.event(sessions.get(who),{type,data})
+    await event('turn/start',{turn:4});await event('user/message',{source:{kind:'user',rpcId:body.requestId}})
+    await event('deliverables/presented',{turn:4,callId:'qa-present',files:[{path:file}]})
+    await event('turn/end',{turn:4,reason:{kind:'completed'}});await event('turn/end',{turn:4,reason:{kind:'completed'}})
+    const answer=(await svc.panel('list')).at(-1);assert.equal(answer.status,'sent')
+    assert.deepEqual(Buffer.from((await svc.panel('download',answer.id)).data,'base64'),payload)
+  }
+  assert.equal(h.uploads.length,2);assert.deepEqual(h.uploads[0].data.file,payload)
+  for(const row of h.sent.filter(v=>v.tag==='file')){assert.equal(row.type,'open_id');assert.equal(row.to,OWNER);assert.deepEqual(row.json,{file_key:'doc-qa'})}
+  await h.msg('/reports 发给我黑鸦验收报告',{},contains('没有找到'));assert.equal(h.uploads.length,2)
+  const askCount=h.calls.filter(v=>v.op==='ask').length
+  await h.msg('/reports 把验收报告发给我',{group:true,chat:FOREIGN,mention:true},contains('私聊'))
+  await h.sdk['im.message.receive_v1'](h.event('/reports 把验收报告发给我',{who:'ou_other'}))
+  await h.sdk['im.message.receive_v1'](h.event('/reports 把验收报告发给我',{id:'nl1'}))
+  await delay(12);assert.equal(h.calls.filter(v=>v.op==='ask').length,askCount)
+  // Also reject transport replay after a gateway/plugin restart (persisted envelope ID, no file bytes in ledger).
+  await assert.rejects(()=>svc.prepare(ROOT,'/reports 把验收报告发给我',h.originalBinding(),'nl1'),/已处理过/)
+})
+test('natural reports: no SDK message receipt → status unknown + honest DM, never auto-resend',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-report-receipt-'));t.after(()=>fs.rm(root,{recursive:true,force:true}))
+  await fs.mkdir(path.join(root,'reports'));const fp=path.join(root,'reports','acceptance.md');await fs.writeFile(fp,'Synthetic only')
+  let svc
+  const h=await make(t,{noReceipt:'file',gateway:{reports:{prepare:(...a)=>svc.prepare(...a)}}})
+  const session={id:ROOT}
+  svc=createReports({ledger:h.ledger,getCtx:()=>({get:k=>k==='agents'?{get:()=>({session})}:{host:()=>undefined,get:()=>root}}),
+    sendFile:(...a)=>h.gateway.sendReportFile(...a),notify:(...a)=>h.gateway.notifyOrchestration(...a)})
+  await h.msg('/reports 把最近完成的验收报告发给我');const req=h.calls.find(c=>c.op==='ask').body.requestId
+  const e=(type,data)=>svc.event(session,{type,data})
+  await e('turn/start',{turn:1});await e('user/message',{source:{kind:'user',rpcId:req}})
+  await e('deliverables/presented',{turn:1,callId:'p',files:[{path:fp}]});await e('turn/end',{turn:1,reason:{kind:'completed'}})
+  const [r]=await svc.panel('list');assert.equal(r.status,'delivery-unknown');assert.match(content(h.sent),/投递状态未知/)
+  await svc.panel('approve',r.id);assert.equal(h.uploads.length,1)
+})
 const card=(arr)=>arr.findLast(r=>r.tag==='interactive')?.json
 const title=arr=>card(arr)?.header?.title?.content
 const content=arr=>arr.map(plain).join('\n')

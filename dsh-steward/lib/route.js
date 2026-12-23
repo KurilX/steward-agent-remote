@@ -607,10 +607,10 @@ export function createOps(deps) {
         if(String(input.sessionId)===getStewardId() && /^\/models(?:\s|$)/i.test(String(input.text||'').trim()))return handle('supervisor.models',{key:String(input.text).trim().slice(7).trim()},{ownerHttp:true})
         try{
           const original=String(input.text??'')
-          const q=parseReport(original.trim())
-          const requestId=deps.reports?.issue(input.sessionId,{expected:q.expected})
-          if(q.expected&&!requestId)return fail('报告授权不可用，请检查总管家和常用会话设置')
-          const out=await handle('ask',{...input,text:q.expected?q.text:original,requestId:requestId||input.requestId},{ownerHttp:true,routingId:input.requestId,explicitReport:!!q.expected})
+          const q=deps.reports?.prepare?await deps.reports.prepare(input.sessionId,original.trim()):parseReport(original.trim())
+          const requestId=deps.reports?.prepare?q.requestId:deps.reports?.issue(input.sessionId,{expected:q.expected})
+          if((q.expected||q.query)&&!requestId)return fail('报告授权不可用，请检查总管家和常用会话设置')
+          const out=await handle('ask',{...input,text:q.expected||q.query?q.text:original,requestId:requestId||input.requestId},{ownerHttp:true,routingId:input.requestId,explicitReport:!!(q.expected||q.query)})
           // Only discard unused tickets for operations that never enter the session.
           if(out.value?.statusReply||out.value?.delegation)deps.reports?.drop?.(requestId)
           return out

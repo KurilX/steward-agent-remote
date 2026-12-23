@@ -82,7 +82,7 @@ export function apply(ctx, config) {
   const requests=new Map()
   const opsRef = { handle: null }
   const planner = createPlanner({ ledger, getCtx, logger, handle: (op, body) => opsRef.handle(op, body) })
-  const reports=createReports({getCtx,ledger,sendFile:(...args)=>feishu.sendReportFile(...args),publishImage:(args)=>images.stage(args),deliverImage:id=>images.deliver({id,target:'@feishu'})})
+  const reports=createReports({getCtx,ledger,notify:(...args)=>feishu.notifyOrchestration(...args),sendFile:(...args)=>feishu.sendReportFile(...args),publishImage:(args)=>images.stage(args),deliverImage:id=>images.deliver({id,target:'@feishu'})})
   const images=createImageRelay({getCtx,ledger,reports,sendImage:(...args)=>feishu.sendOwnerImage(...args)})
   const models=createSupervisorModels({getCtx,ledger,switches,notify:(...args)=>feishu.notifyModel(...args)})
   const orchestration=createOrchestration({getCtx,ledger,reports,send:(text,to)=>feishu.notifyOrchestration(text,to)})

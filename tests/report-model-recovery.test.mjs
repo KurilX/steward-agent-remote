@@ -79,6 +79,47 @@ test('fresh native subagent is bound through its real tool invocation and first 
     emit('turn/start',{turn:1});emit('user/message',{source:{kind:'agent-message',senderSessionId:'super'}});emit('deliverables/presented',{turn:1,callId:'call',files:[{path:file}]});await emit('turn/end',{turn:1,reason:{kind:'completed'}});assert.equal(f.sent.length,trusted?1:0)
   }
 })
+
+test('natural lookup refuses ambiguous catalogs, changed, sensitive, mixed manifests, and wrong binding',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-scope-'));t.after(()=>fs.rm(root,{recursive:true,force:true}))
+ const dir=path.join(root,'reports');await fs.mkdir(dir)
+ const a=path.join(dir,'验收绿舟.md'),b=path.join(dir,'验收蓝舟.md'),other=path.join(root,'private-notes.md')
+ await fs.writeFile(a,'initial');await fs.writeFile(b,'second');await fs.writeFile(other,'other')
+ await fs.link(a,path.join(dir,'copied.md'))
+ assert.throws(()=>parseReport('/reports'),/示例/)
+ const f=fixture(root)
+ await assert.rejects(()=>f.reports.prepare('helper','/reports 绿舟验收报告'),/没有找到/,'hard-linked source excluded')
+ await fs.unlink(path.join(dir,'copied.md'))
+ await assert.rejects(()=>f.reports.prepare('helper','/reports 把验收报告给我'),/多份/)
+ for(const [i,reason] of ['substitution','secret','outside','multi','binding','text','mixed','failed'].entries()){
+   await fs.writeFile(a,reason==='secret'?'token=only-a-synthetic-marker':'initial');const env=fixture(root)
+   const q=await env.reports.prepare('helper','/reports 请把绿舟验收报告发给我',from,'msg-'+i)
+   enter(env,'helper',q.requestId)
+   if(reason==='substitution')await fs.writeFile(a,'changed bytes after authorization')
+   if(reason==='binding')env.ledger.state.settings.feishu.boundAt='other'
+   if(reason==='mixed')env.emit(env.reports,'helper','user/message',{source:{kind:'user',rpcId:'different'}})
+   if(reason==='text')env.emit(env.reports,'helper','assistant/message',{content:a})
+   else if(reason==='multi')env.emit(env.reports,'helper','deliverables/presented',{turn:2,callId:'call',files:[{path:a},{path:b}]})
+   else present(env,reason==='outside'?other:a)
+   if(reason==='failed')await env.emit(env.reports,'helper','turn/end',{turn:2,reason:{kind:'error'}});else await finish(env)
+   assert.equal(env.sent.length,0,reason)
+   if(reason==='secret'||reason==='substitution')assert.equal((await env.reports.panel('list'))[0].status,'blocked',reason)
+ }
+})
+test('natural report owner-panel lookup stays local; same-root delegation shares one allowance and known formal outputs survive within TTL',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-nl-known-'));t.after(()=>fs.rm(root,{recursive:true,force:true}))
+ const f=fixture(root),name='alpha验收.md',file=path.join(root,name);await fs.writeFile(file,'alpha')
+ enter(f,'helper',f.reports.issue('helper',{expected:name,to:from}));present(f,file);await finish(f)
+ const q=await f.reports.prepare('super','/reports 把alpha验收报告发给我',from,'again');enter(f,'super',q.requestId)
+ const child=f.reports.delegate('super','helper');enter(f,'helper',child);present(f,file);await finish(f)
+ await f.emit(f.reports,'super','deliverables/presented',{turn:2,callId:'dup',files:[{path:file}]})
+ await f.emit(f.reports,'super','turn/end',{turn:2,reason:{kind:'completed'}});assert.equal(f.sent.length,2)
+ // A local request cannot inherit any previous Feishu destination.
+ await fs.mkdir(path.join(root,'reports'));await fs.copyFile(file,path.join(root,'reports',name))
+ const r=await f.call('owner.ask',{sessionId:'helper',text:'/reports 把最近完成的验收报告发给我'});assert.equal(r.ok,true)
+ enter(f,'helper',f.prompts.at(-1).requestId);present(f,path.join(root,'reports',name));await finish(f)
+ assert.equal((await f.reports.panel('list')).at(-1).status,'ready');assert.equal(f.sent.length,2)
+})
 test('owner model entry point is API only; catalogue validation, session-only selection, independent probe, never replay',async()=>{
   const f=fixture('unused'),command=text=>f.call('owner.ask',{sessionId:'super',text})
   assert.match((await command('/models')).value.message,/p\/a/);assert.equal(f.prompts.length,0)

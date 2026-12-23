@@ -6,6 +6,8 @@ Steward (`@local/dsh-steward`) is a session-management plugin for DeepSeek Harne
 
 Ordinary owner-panel and bound Feishu DM messages go to the steward's original conversation without automatic delegation. Explicit session targeting and scoped read-only investigations still work. Use `/tasks` for dispatch receipts or `/helper <absolute workspace path>` to request helper creation, which requires confirmation. For more elaborate workflows, use `dsh-orchestrator`.
 
+Send `/reports send me the latest acceptance report` in the bound Feishu DM; describe an existing report rather than specifying a file path. The original `/report relative/path.md | task` form still works.
+
 For task-bound report attachments and API-only supervisor model recovery, see the [delivery and fallback guide (Chinese)](dsh-steward/docs/REPORTS-AND-RECOVERY.md).
 
 In the local owner's **Settings → Generation models → Task completion summary** (任务完成总结), choose a dedicated model or reset it to follow the steward. Dedicated reports use excerpts from the completed turn, appear on the timeline and in the bound Feishu DM without creating a new steward chat turn, and do not change chat, patrol or cross-session summary models. Failure is shown with an excerpt; the task is not retried.

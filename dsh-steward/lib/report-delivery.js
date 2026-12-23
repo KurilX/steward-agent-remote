@@ -2,8 +2,9 @@
 import path from 'node:path'
 import fs from 'node:fs/promises'
 import {constants} from 'node:fs'
-import {randomUUID} from 'node:crypto'
+import {randomUUID,createHash} from 'node:crypto'
 import {AsyncLocalStorage} from 'node:async_hooks'
+import {naturalQuery,candidates,modelRequest,sameVersion} from './natural-reports.js'
 import {scrub} from './export-review.js'
 import {IMAGE_LIMIT,rasterType} from './image-relay.js'
 const imgMime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}
@@ -17,13 +18,14 @@ function relativeName(s) {
   return s
 }
 export function parseReport(text){
+  const query=naturalQuery(text);if(query!==null)return {query,text}
   if(!/^\/report(?:\s|$)/i.test(text))return {text}
   const m=text.match(/^\/report\s+([^|\r\n]+?)\s*\|\s*([\s\S]+)$/i), file=relativeName(m?.[1]?.trim())
   if(!file||!m[2].trim())throw Error('用法：/report reports/result.md | 任务。请指定工作区内的 md/html/txt 或 png/jpeg/webp 相对路径。')
   return {expected:file,text:m[2].trim()+'\n本次请将最终报告保存到 '+file+' 并用宿主 present 正式交付。'}
 }
 // Check each component and the open file identity before reading; no scanning, glob, or following links.
-async function bytes(root,rel) {
+async function bytes(root,rel,version) {
   if(!relativeName(rel)||!path.isAbsolute(root)||samePath(root,path.parse(root).root)||!samePath(await fs.realpath(root),root))throw Error('无效的本机项目目录')
   let p=root
   for(const seg of rel.split('/')){
@@ -36,48 +38,82 @@ async function bytes(root,rel) {
   const fd=await fs.open(p,constants.O_RDONLY|(constants.O_NOFOLLOW||0)|(constants.O_NONBLOCK||0))
   try {
     const st=await fd.stat({bigint:true})
-    if(st.dev!==before.dev||st.ino!==before.ino||st.nlink!==1n||st.size!==before.size||!samePath(await fs.realpath(p),p))throw Error('报告已变更')
+    if(!sameVersion(st,version)||st.dev!==before.dev||st.ino!==before.ino||st.nlink!==1n||st.size!==before.size||!samePath(await fs.realpath(p),p))throw Error('报告已变更')
     const contents=Buffer.alloc(Number(st.size));let offset=0
     while(offset<contents.length){const r=await fd.read(contents,offset,contents.length-offset,offset);if(!r.bytesRead)throw Error('报告已变更');offset+=r.bytesRead}
-    const end=await fd.stat({bigint:true});if(end.size!==st.size||end.ctimeNs!==st.ctimeNs||end.nlink!==1n)throw Error('报告已变更')
+    const end=await fd.stat({bigint:true});if(!sameVersion(end,version)||end.size!==st.size||end.ctimeNs!==st.ctimeNs||end.nlink!==1n)throw Error('报告已变更')
     if(imageOf(rel)){if(rasterType(contents)!==imageOf(rel))throw Error('图片类型不符');return contents}
     const text=new TextDecoder('utf-8',{fatal:true}).decode(contents)
     if(text.includes('\0')||scrub(text)!==text)throw Error('报告可能包含敏感数据，请先脱敏后重新交付')
     return contents
   }finally{await fd.close()}
 }
-export function createReports({getCtx,ledger,sendFile,publishImage,deliverImage,now=Date.now}){
+export function createReports({getCtx,ledger,sendFile,notify,publishImage,deliverImage,now=Date.now}){
   const tickets=new Map(), turns=new Map(), records=new Map(), native=new Map(), spawn=new AsyncLocalStorage()
   const state=()=>ledger.snapshot(), owner=()=>state().settings.stewardId
   const allowed=s=>s===owner()||Object.hasOwn(state().watch||{},s)||(native.get(s)?.expires>now())
   const rootFor=id=>{try{const session=getCtx().get('agents')?.get?.(id)?.session||native.get(id)?.session;return session?rootOf(session):null}catch{return null}}
   const revision=new Map()
   const valid=t=>t && !t.revoked && (!t.parent || valid(t.parent)) && t.owner===owner() && t.expires>now() && allowed(t.target) && t.project===rootFor(t.target) && (revision.get(t.target)||0)===t.rev &&
-    (!t.to||(state().settings.feishu?.boundOpenId===t.to.openId && state().settings.feishu?.boundChatId===t.to.chatId && state().settings.feishu?.appId===t.to.appId && state().settings.feishu?.boundAt===t.to.boundAt))
+    (!t.to||(state().settings.feishu?.enabled!==false && state().settings.feishu?.boundOpenId===t.to.openId && state().settings.feishu?.boundChatId===t.to.chatId && state().settings.feishu?.appId===t.to.appId && state().settings.feishu?.boundAt===t.to.boundAt))
   function prune(){for(const [id,c] of native)if(c.expires<=now())native.delete(id);for(const m of [records,tickets])for(const [k,v] of m)if(!valid(v))m.delete(k)}
-  function issue(target,{expected=null,to=null,parent=null,requestId=null}={}){
+  function issue(target,{expected=null,to=null,parent=null,requestId=null,lookup=null}={}){
     prune();if(!owner()||!allowed(target)||tickets.size>=250)return null
     if(expected&&!relativeName(expected))throw Error('无效报告路径')
     const project=rootFor(target);if(!project)return null
-    const key=requestId||'steward-report-'+randomUUID();tickets.set(key,{owner:owner(),target,parent,project,rev:revision.get(target)||0,to,expected,expires:now()+TTL});return key
+    const key=requestId||'steward-report-'+randomUUID();tickets.set(key,{owner:owner(),target,parent,project,rev:revision.get(target)||0,to,expected,lookup,expires:now()+TTL});return key
+  }
+  // An explicit report lookup authorizes a stable, bounded set of EXISTING versions, never model-selected arbitrary paths.
+  async function prepare(target,text,to=null,sourceId=null){
+    const q=parseReport(text)
+    if(!q.query){
+      const requestId=issue(target,{expected:q.expected,to})
+      if(q.expected&&!requestId)throw Error('不能授权此会话交付报告')
+      return {...q,requestId}
+    }
+    const requestId=issue(target,{to}),t=tickets.get(requestId)
+    if(!valid(t))throw Error('报告授权不可用，请检查工作区及会话绑定。')
+    try{
+      if(to){
+        if(typeof sourceId!=='string'||!sourceId||sourceId.length>256)throw Error('缺少私聊消息编号，未发送。请重新输入命令。')
+        const key=createHash('sha256').update(JSON.stringify([to.appId,to.openId,to.chatId,to.boundAt,sourceId])).digest('hex')
+        const reserved=await ledger.mutate(s=>{
+          const entries=(s.reportLookups||[]).filter(v=>v.until>now())
+          if(entries.some(v=>v.key===key))return false
+          if(entries.length>=1024)throw Error('报告检索频率过高，请稍后重试。')
+          s.reportLookups=[...entries,{key,until:now()+24*TTL}];return true
+        })
+        if(!reserved)throw Error('此消息已处理过；不会重复投递。请先查看原私聊。')
+      }
+      const prior=[...records.values()].filter(r=>valid(r)&&r.project===t.project&&r.owner===t.owner&&
+        (!t.to?!r.to:r.to?.appId===t.to.appId&&r.to?.chatId===t.to.chatId&&r.to?.openId===t.to.openId&&r.to?.boundAt===t.to.boundAt)&&
+        !['blocked','delivery-unknown'].includes(r.status)).reverse()
+      const list=await candidates(t.project,prior,q.query,relativeName)
+      if(!valid(t))throw Error('工作区或绑定已变化，未发送。')
+      if(!list.length)throw Error('没有找到匹配的已完成报告，未发送。可补充报告主题，或在产生报告的会话中重试。')
+      t.lookup={files:new Map(list.map(v=>[v.relative,v])),used:false,notice:false,delegated:false}
+      return {...q,text:modelRequest(q.query,list),requestId}
+    }catch(e){tickets.delete(requestId);throw e}
   }
   // No model round on the steward for an owner-routed job. Rebind only an existing,
   // still valid ticket; explicit-file authority never crosses project roots.
   function transfer(ownerId,key,target,id){
     const t=tickets.get(key)
     if(!t)return
-    if(t.target!==ownerId||ownerId!==owner()||!valid(t)||(t.expected&&rootFor(target)!==t.project))throw Error('报告授权范围已改变')
-    if(!issue(target,{parent:t,to:t.to,expected:t.expected,requestId:id}))throw Error('助手无法接收报告授权')
+    if(t.target!==ownerId||ownerId!==owner()||!valid(t)||((t.expected||t.lookup)&&rootFor(target)!==t.project))throw Error('报告授权范围已改变')
+    if(!issue(target,{parent:t,to:t.to,expected:t.expected,lookup:t.lookup,requestId:id}))throw Error('助手无法接收报告授权')
     tickets.delete(key)
   }
   const taskTickets=new Map()
   function bindTask(rpc,job){const t=turns.get(owner());if(!t?.request||t.mixed||t.rpc!==rpc||!valid(t.request))return
     if(taskTickets.size>=250)taskTickets.delete(taskTickets.keys().next().value);taskTickets.set(job,t.request)}
   function handoffTask(job,target,id){const t=taskTickets.get(job);if(!t||!valid(t))return;taskTickets.delete(job)
-    if(t.expected&&rootFor(target)!==t.project)throw Error('报告工作区不匹配');issue(target,{parent:t,to:t.to,expected:t.expected,requestId:id})}
+    if((t.expected||t.lookup)&&rootFor(target)!==t.project)throw Error('报告工作区不匹配');if(t.lookup)t.lookup.delegated=true;issue(target,{parent:t,to:t.to,expected:t.expected,lookup:t.lookup,requestId:id})}
   function delegate(parent,target,requestId=null){
-    const t=turns.get(parent);if(parent===owner()&&t?.request&&valid(t.request)&&!t.mixed&&allowed(target)&&target!==parent)
-      return issue(target,{...t.request,parent:t.request,requestId,expected:t.request.project===rootFor(target)?t.request.expected:null})
+    const t=turns.get(parent);if(parent===owner()&&t?.request&&valid(t.request)&&!t.mixed&&allowed(target)&&target!==parent){
+      if(t.request.lookup&&t.request.project!==rootFor(target))return null
+      if(t.request.lookup)t.request.lookup.delegated=true
+      return issue(target,{...t.request,parent:t.request,requestId,expected:t.request.project===rootFor(target)?t.request.expected:null})}
     return null
   }
   // A native child must be newly created *inside* this host's subagent tool invocation, not merely have the same parent.
@@ -87,7 +123,8 @@ export function createReports({getCtx,ledger,sendFile,publishImage,deliverImage,
   }
   function nativeStart(info){const link=spawn.getStore(), session=link?.created.get(info?.id)
     if(!session||info.local!==true||info.parentSessionId!==link.parent||!valid(link.request)||native.size>=128)return
-    const root=rootOf(session);if(!root)return
+    const root=rootOf(session);if(!root||(link.request.lookup&&root!==link.request.project))return
+    if(link.request.lookup)link.request.lookup.delegated=true
     const q={...link.request,owner:owner(),target:info.id,parent:link.request,project:root,rev:revision.get(info.id)||0,expected:root===link.request.project?link.request.expected:null}
     native.set(info.id,{session,expires:q.expires,request:q,parent:link.parent})
   }
@@ -100,7 +137,7 @@ export function createReports({getCtx,ledger,sendFile,publishImage,deliverImage,
     if(r.status!=='pending')return
     r.status='checking'
     try{
-      const data=await bytes(r.root,r.relative)
+      const data=await bytes(r.root,r.relative,r.version)
       if(!valid(r))throw Error('任务或绑定已失效')
       if(imageOf(r.relative)){
         const v=await publishImage({source:'子会话交付：'+r.name,mediaType:imageOf(r.relative),read:()=>data,to:r.to,guard:()=>valid(r)})
@@ -113,7 +150,7 @@ export function createReports({getCtx,ledger,sendFile,publishImage,deliverImage,
       if(r.to){try{await sendFile(r.to,r.name,data,()=>valid(r));r.status='sent'}catch{r.status='delivery-unknown'}}
     }catch{r.status='blocked';r.bytes=null}
   }
-  function event(session,e){
+  async function event(session,e){
     const s=session?.id,d=e?.data||{};if(!s)return
     if(e?.type==='subagent/descriptor'){const link=spawn.getStore();if(link&&link.created.size<4&&session.header?.origin==='subagent'&&session.header.parentSession===link.parent)link.created.set(s,session);return}
     if(!allowed(s))return
@@ -132,9 +169,11 @@ export function createReports({getCtx,ledger,sendFile,publishImage,deliverImage,
     if(d.turn!==t.turn)return
     if(e.type==='deliverables/presented'&&valid(t.request)&&!t.mixed&&typeof d.callId==='string'&&d.callId&&Array.isArray(d.files)){
       const root=rootOf(session);if(!root||root!==t.request.project)return
+      if(t.request.lookup&&d.files.length>4)t.invalidManifest=true
       for(const file of d.files.slice(0,8)){
-        if(typeof file?.path!=='string'||!path.isAbsolute(file.path))continue
+        if(typeof file?.path!=='string'||!path.isAbsolute(file.path)){t.invalidManifest=true;continue}
         const rel=relativeName(path.relative(root,file.path).split(path.sep).join('/'))
+        if(t.request.lookup&&(!rel||!t.request.lookup.files.has(rel)))t.invalidManifest=true
         if(rel&&t.files.length<4&&!t.files.some(f=>f.relative===rel))t.files.push({root,relative:rel})
       }
     }
@@ -142,9 +181,33 @@ export function createReports({getCtx,ledger,sendFile,publishImage,deliverImage,
     turns.delete(s)
     if(t.mixed||!valid(t.request)||d.reason?.kind!=='completed')return
     prune()
+    const lookup=t.request.lookup
+    if(lookup){
+      if(lookup.used)return
+      const messages={empty:'这次没有可验证的报告交付，未发送附件。可补充报告主题或名称后再试。',
+        many:'未发送附件：这次没有唯一匹配的报告。请补充主题、版本或时间。',
+        blocked:'未发送附件：报告已更改、含敏感内容，或不能安全读取。请核对后重新交付。',
+        unknown:'飞书未返回有效的文件消息回执，投递状态未知。请先查看原私聊；不会自动重发。'}
+      const note=async(key)=>{
+        if(lookup.notice||!t.request.to||!valid(t.request))return
+        lookup.notice=true
+        try{await notify?.(messages[key],t.request.to)}catch{/* never retry a status notice */}
+      }
+      if(!t.files.length&&!t.invalidManifest){if(!lookup.delegated||t.request.parent)await note('empty');return}
+      // One shared allowance for the entire owner→helper graph. No fan-out, no retry after an uncertain send.
+      lookup.used=true
+      const f=t.files[0],match=f&&lookup.files.get(f.relative)
+      if(t.invalidManifest||t.files.length!==1||!match){await note('many');return}
+      if(records.size>=48){await note('blocked');return}
+      const id=randomUUID(),r={...t.request,...f,id,name:path.basename(f.relative),status:'pending',version:match.version,at:match.date}
+      records.set(id,r);await release(r)
+      if(r.status==='blocked')await note('blocked')
+      if(r.status==='delivery-unknown')await note('unknown')
+      return
+    }
     const jobs=[]
     for(const f of t.files){if(records.size>=48)break
-      const id=randomUUID(),r={...t.request,...f,id,name:path.basename(f.relative),status:'pending'}
+      const id=randomUUID(),r={...t.request,...f,id,name:path.basename(f.relative),status:'pending',at:now()}
       records.set(id,r)
       if(r.expected===r.relative)jobs.push(release(r))
     }
@@ -158,5 +221,5 @@ export function createReports({getCtx,ledger,sendFile,publishImage,deliverImage,
     if(action==='download'&&r.bytes)return {name:r.name,data:r.bytes.toString('base64')}
     throw Error('此报告尚不可下载')
   }
-  return {issue,delegate,bindTask,handoffTask,transfer,drop:key=>tickets.delete(key),event,panel,aroundTool,nativeStart}
+  return {issue,prepare,delegate,bindTask,handoffTask,transfer,drop:key=>tickets.delete(key),event,panel,aroundTool,nativeStart}
 }
