@@ -2433,7 +2433,17 @@ export function createFeishuGateway(deps) {
       }
     }
     const privateRecipient=()=>{const c=settingsOf();return ctx.chatType==='p2p'&&ctx.openId===c.boundOpenId&&chatId===c.boundChatId?{openId:c.boundOpenId,chatId,appId:c.appId,boundAt:c.boundAt}:null}
-    const reportRequest=async(s,text)=>{const to=privateRecipient();if(!to||!deps.reports){if(parseReport(text).query)throw Error('请在已绑定的飞书私聊使用报告检索');return {text}};if(deps.reports.prepare)return deps.reports.prepare(s,text,to,ctx.messageId);const q=parseReport(text);if(q.query)throw Error('当前插件尚未启用报告检索');const requestId=deps.reports.issue(s,{to,expected:q.expected});if(!requestId&&q.expected)throw Error('不能授权此会话交付报告');return {...q,requestId}}
+    const reportRequest=(s,text)=>{
+      const to=privateRecipient(), q=parseReport(text)
+      if(q.query){
+        if(!to||!deps.reports?.prepare)throw Error('请在已绑定的飞书私聊使用报告检索')
+        return deps.reports.prepare(s,text,to,ctx.messageId)
+      }
+      if(!to||!deps.reports)return {text}
+      const requestId=deps.reports.issue(s,{to,expected:q.expected})
+      if(!requestId&&q.expected)throw Error('不能授权此会话交付报告')
+      return {...q,requestId}
+    }
     const forwardToSteward = async (text, { mode = 'queue' } = {}) => {
       const value = String(text ?? '').trim()
       if (value === '') return
@@ -2450,7 +2460,7 @@ export function createFeishuGateway(deps) {
       const busyState=controller?.state?readReplyState('feishuBusy:'+stewardId,s=>controller.state({sessionId:stewardId},s),180)
         :Promise.resolve({value:{running:stewardRow?.running===true||stewardRow?.status==='working'}})
       relayStewardId = stewardId
-      const delivery=await reportRequest(stewardId,value)
+      const request=reportRequest(stewardId,value),delivery=request?.then?await request:request
       const requestId = delivery.requestId || (ctx.messageId ? 'steward-feishu-'+ctx.messageId : `steward-feishu-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`)
       pruneRelays(Date.now())
       replyRelays.set(requestId, { chatId, ownerBinding:currentOwner, at: Date.now(), active: false, assistant: '' })
@@ -2565,7 +2575,7 @@ export function createFeishuGateway(deps) {
           const row = resolveSessionArg(workRows(snap), sessionArg)
           if (!row) { await reply('找不到这个会话。格式：问 <会话> <内容>'); return }
           if (!message || message.trim() === '') { await reply('格式：问 <会话> <内容>'); return }
-          const delivery=await reportRequest(row.sessionId,message)
+          const request=reportRequest(row.sessionId,message),delivery=request?.then?await request:request
           const result=await callOp('ask', { sessionId: row.sessionId, text: delivery.text, mode: 'queue', ...(delivery.requestId?{requestId:delivery.requestId}:{}) },{privateOwner:privateRecipient(),routingId:ctx.messageId?'feishu:'+ctx.messageId:''})
           if(result?.delegation||result?.statusReply){await reply(result.message);return}
           await reply(`已发送给 ${row.display || row.sessionId}。`)
