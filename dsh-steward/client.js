@@ -1415,6 +1415,13 @@ window.__ModuleLoader__.load({
      * 数据面：桌面/手机共用 Typert Remote `steward/call`。
      * 只有 connection 不可用时才退回 owner-only 的 POST /api/steward。
      */
+    // Also bound RPC transports that accept a signal but never settle on abort.
+    async function timedRead(op,body,ms){
+      const abort=new AbortController();let timer;
+      try{return await Promise.race([call(op,body,abort.signal),new Promise((_,reject)=>{
+        timer=setTimeout(()=>{abort.abort();reject(new Error('读取超时，保留原有内容，可稍后重试'));},ms);
+      })]);}finally{clearTimeout(timer);}
+    }
     async function call(op, body, signal) {
       const request = { op, body: body || {} };
       const connection = runtimeCtx && typeof runtimeCtx.get === 'function' ? runtimeCtx.get('connection') : null;
@@ -2680,7 +2687,7 @@ window.__ModuleLoader__.load({
             refreshBusyRef.current = true;
             if (aliveRef.current && !opts.silent) setRefreshing(true);
             try {
-              const value = await call('snapshot', since ? { since } : {});
+              const value = await timedRead('snapshot', since ? { since } : {}, 7500);
               if (!aliveRef.current) return { ok: false, skipped: true };
               const isDelta = value && !Array.isArray(value.rows) && (Array.isArray(value.items) || Array.isArray(value.removed));
               const looksFull = value && Array.isArray(value.rows);
@@ -2781,12 +2788,13 @@ window.__ModuleLoader__.load({
             const turns = typeof opts.turns === 'number' ? opts.turns : detailQueryRef.current.turns;
             const includeTools = typeof opts.includeTools === 'boolean' ? opts.includeTools : detailQueryRef.current.includeTools;
             const previous = detailQueryRef.current;
+            if(opts.silent && previous.pending && previous.sessionId===sessionId && previous.turns===turns && previous.includeTools===includeTools)return;
             const revision = opts.silent && previous.sessionId===sessionId && previous.turns===turns && previous.includeTools===includeTools ? previous.revision : null;
             const seq = ++detailSeqRef.current;
-            detailQueryRef.current = { sessionId, turns, includeTools, revision };
+            detailQueryRef.current = { sessionId, turns, includeTools, revision, pending:true };
             if (!opts.silent && aliveRef.current) setDetailLoading(true);
             try {
-              const value = await call('detail', { sessionId, turns, includeTools, ...(revision?{revision}:{}) });
+              const value = await timedRead('detail', { sessionId, turns, includeTools, ...(revision?{revision}:{}) }, 12000);
               if (!aliveRef.current || seq !== detailSeqRef.current || selectedRef.current !== sessionId) return;
               if(value?.unchanged) return;
               detailQueryRef.current.revision=value?.revision;
@@ -2806,6 +2814,7 @@ window.__ModuleLoader__.load({
               setDetailError(errorMessage(err));
               setDetail((prev) => (prev && prev.sessionId === sessionId ? prev : null));
             } finally {
+              if(seq===detailSeqRef.current)detailQueryRef.current.pending=false;
               if (aliveRef.current && seq === detailSeqRef.current) setDetailLoading(false);
             }
           }, [noteQuestionsGone]);
@@ -5710,6 +5719,11 @@ window.__ModuleLoader__.load({
           const [maskTerm,setMaskTerm]=React.useState('');
           const [reviewArchive, setReviewArchive] = React.useState(null);
           const [reviewArchiveIds, setReviewArchiveIds] = React.useState([]);
+          const [exportNote,setExportNote]=React.useState('');
+          const [exportBusy,setExportBusy]=React.useState(false);
+          const exportLock=React.useRef(false);
+          const [exportScope,setExportScope]=React.useState('');
+
           const renderUsage = (usage) => {
             if (!usage?.length) return h('span',{className:'stw-hint'},'暂无用量记录');
             const data = usage.map(row => {
@@ -5942,19 +5956,25 @@ window.__ModuleLoader__.load({
               h('button',{type:'button',disabled:busy||!stewardId,onClick:()=>run(async()=>{const m=await call('supervisor.models',{});setModelList(m.choices);setFallbackKey(m.fallback?m.fallback.provider+'/'+m.fallback.model:'')})},'读取已配置模型'),
               modelList.length?h('select',{value:fallbackKey,onChange:e=>setFallbackKey(e.target.value),'aria-label':'兜底模型'},h('option',{value:''},'关闭兜底'),modelList.map(m=>h('option',{key:JSON.stringify(m),value:m.provider+'/'+m.model},m.provider+'/'+m.model))):null,
               modelList.length?h('button',{type:'button',disabled:busy,onClick:()=>run(async()=>{await call('supervisor.fallback',{key:fallbackKey});await refresh({force:true,silent:true})},'兜底设置已保存')},'保存兜底'):null,
-              h('button',{type:'button',className:'stw-btn',disabled:busy,onClick:exportRecords},'导出日志和交互记录'),
+              h('label',null,'诊断范围 ',h('select',{value:exportScope,disabled:exportBusy,'aria-label':'诊断范围',onChange:e=>setExportScope(e.target.value)},
+                h('option',{value:''},'全部常用会话'),[...new Set([stewardId,...rows.map(r=>r.sessionId)].filter(Boolean))].map(id=>h('option',{key:id,value:id},rows.find(r=>r.sessionId===id)?.display||id)))),
+              h('button',{type:'button',className:'stw-btn',disabled:exportBusy,onClick:exportRecords},'导出日志和交互记录'),
+              exportNote?h('p',{role:'status'},exportNote):null,
               h('small',null,'先在本机脱敏，再预览、审查和下载。请勿未经核对直接分享。'),
               exportView?h('div',{className:'stw-section'},
                 h('strong',null,'导出预览（本机脱敏后）'),
                 h('p',{role:'status'},({local:'尚未进行 AI 审查',reviewed:'AI 已核查字段特征，不代表无敏感信息',partial:'仅核查前 200 个字段，其余未审查',unavailable:'AI 未完成审查；仅本机规则已生效'})[exportView.status]),
-                h('textarea',{value:exportView.json,readOnly:true,rows:12,'aria-label':'脱敏后的完整 JSON'}),
+                exportView.pages?h('div',null,h('button',{type:'button',disabled:exportBusy||exportView.page===0,onClick:()=>changeExport('page',{page:exportView.page-1})},'上一页'),
+                  ' 第 '+(exportView.page+1)+' / '+exportView.pages+' 页 · 共 '+exportView.characters+' 字符 ',
+                  h('button',{type:'button',disabled:exportBusy||exportView.page+1>=exportView.pages,onClick:()=>changeExport('page',{page:exportView.page+1})},'下一页')):null,
+                h('textarea',{value:exportView.pages?exportView.chunk:exportView.json,readOnly:true,rows:12,'aria-label':exportView.pages?'脱敏后的分页 JSON':'脱敏后的完整 JSON'}),
                 h('p',null,'AI 只看字段类型、长度档和预定义词标记，不发送原文。'),
-                h('button',{type:'button',disabled:busy,onClick:()=>changeExport('review')},'AI 审查预览'),
-                ...(exportView.suggest||[]).map(x=>h('button',{key:x.id,type:'button',disabled:busy,onClick:()=>changeExport('mask',{ids:[x.id]})},'遮盖 '+x.path.join(' / '))),
+                h('button',{type:'button',disabled:exportBusy,onClick:()=>changeExport('review')},'AI 审查预览'),
+                ...(exportView.suggest||[]).map(x=>h('button',{key:x.id,type:'button',disabled:exportBusy,onClick:()=>changeExport('mask',{ids:[x.id]})},'遮盖 '+x.path.join(' / '))),
                 h('input',{value:maskTerm,placeholder:'输入需追加遮盖的文本',onChange:e=>setMaskTerm(e.target.value)}),
-                h('button',{type:'button',disabled:busy||!maskTerm.trim(),onClick:()=>changeExport('literal',{term:maskTerm})},'遮盖所有匹配文本'),
-                h('button',{type:'button',disabled:busy||(exportView.suggest||[]).length>0,onClick:downloadExport},'下载此预览 JSON'),
-                h('button',{type:'button',disabled:busy,onClick:()=>{setExportView(null);setMaskTerm('')}},'取消导出')):null):null,
+                h('button',{type:'button',disabled:exportBusy||!maskTerm.trim(),onClick:()=>changeExport('literal',{term:maskTerm})},'遮盖所有匹配文本'),
+                h('button',{type:'button',disabled:exportBusy||(exportView.suggest||[]).length>0,onClick:downloadExport},'下载此预览 JSON'),
+                h('button',{type:'button',disabled:exportBusy,onClick:()=>{setExportView(null);setMaskTerm('')}},'取消导出')):null):null,
             h('div', { className: 'stw-row' },
               h('span', { className: 'stw-section-title' }, t('morePageTitle')),
               h('span', { className: 'stw-space' }),
@@ -6112,16 +6132,46 @@ window.__ModuleLoader__.load({
                 h('p',null,d.answers.map(a=>[...a.selected,a.custom].filter(Boolean).join('、')).join(' / ')),
                 d.autoAttempt?h('div',null,h('p',null,'代答依据：'+d.autoAttempt.evidence+' · 等待 '+d.autoAttempt.waitMinutes+' 分钟'),h('p',null,d.autoAttempt.impact),h('p',null,'回滚基线（拍板前干净提交）：'),h('code',null,d.autoAttempt.rollback?.repository+' @ '+d.autoAttempt.rollback?.commit),h('small',null,'如需撤销，仅核对并 revert 本次决策产生的后续提交，切勿重置或丢弃无关修改。')):null,
                 h('small',null,({answered:'已提交',stale:'已关闭',queued:'已排队',deferred:'待本人确认'}[d.status]||d.status)+' · '+d.reason)))));
-          const exportRecords=()=>run(async()=>{const preview=await call('diagnostics',{action:'preview'});setExportView(preview);setMaskTerm('')},'已生成脱敏预览');
-          const changeExport=(action,extra={})=>run(async()=>{
-            const result=await call('diagnostics',{action,id:exportView.id,...extra});
-            setExportView({...exportView,...result});setMaskTerm('');
-          },'已更新审查状态');
-          const downloadExport=()=>{
-            const url=URL.createObjectURL(new Blob([exportView.json],{type:'application/json'}));
-            const a=document.createElement('a');a.href=url;a.download='steward-'+Date.now()+'.json';a.click();
-            setTimeout(()=>URL.revokeObjectURL(url),30000);
+          const exportAction=async(label,fn)=>{
+            if(exportLock.current)return;
+            exportLock.current=true;setExportBusy(true);setExportNote(label);
+            try{await fn();}
+            catch(e){if(aliveRef.current)setExportNote(errorMessage(e));}
+            finally{exportLock.current=false;if(aliveRef.current)setExportBusy(false);}
           };
+          const exportRecords=()=>exportAction('正在读取会话记录…',async()=>{
+            const token=globalThis.crypto?.randomUUID?.()||('progress-'+Date.now()+'-'+Math.random());
+            let done=false,polling=false;
+            const timer=setInterval(async()=>{
+              if(done||polling||!aliveRef.current)return;polling=true;
+              try{const p=await timedRead('diagnostics',{action:'status',token},2000);
+                if(!done&&aliveRef.current&&p.stage!=='idle')setExportNote(p.stage==='scrub'?'正在本机脱敏…':'正在收集会话 '+p.done+' / '+p.total);
+              }catch{}finally{polling=false;}
+            },750);
+            try{const v=await timedRead('diagnostics',{action:'preview',token,paged:true,...(exportScope?{sessionId:exportScope}:{})},100000);
+              if(aliveRef.current){setExportView(v);setMaskTerm('');setExportNote('脱敏预览已就绪');}}
+            finally{done=true;clearInterval(timer);}
+          });
+          const changeExport=(action,extra={})=>exportAction(action==='review'?'正在审查字段特征…':'正在读取脱敏预览…',async()=>{
+            const result=await timedRead('diagnostics',{action,id:exportView.id,paged:true,...extra},115000);
+            if(aliveRef.current){
+              setExportView(action==='mask'||action==='literal'?result:{...exportView,...result});
+              setMaskTerm('');setExportNote('');
+            }
+          });
+          const downloadExport=()=>exportAction('正在下载已预览的文件…',async()=>{
+            let blob;
+            if(typeof exportView.json==='string')blob=new Blob([exportView.json],{type:'application/json'});
+            else{
+              const res=await fetch(API,{method:'POST',headers:{'content-type':'application/json'},
+                body:JSON.stringify({op:'diagnostics',body:{action:'download',id:exportView.id}}),signal:AbortSignal.timeout(30000)});
+              if(!res.ok||!res.headers.get('content-disposition')?.startsWith('attachment;'))throw Error('预览过期或下载失败，请重新预览');
+              blob=await res.blob();
+            }
+            const url=URL.createObjectURL(blob);
+            const a=document.createElement('a');a.href=url;a.download='steward-'+Date.now()+'.json';a.click();
+            setTimeout(()=>URL.revokeObjectURL(url),30000);if(aliveRef.current)setExportNote('已下载此脱敏预览');
+          });
           const renderTabPages = () => h('div', { className: 'stw-main' },
             tabPanel('summary', 'stw-summary-page', renderSummaryPage()),
             tabPanel('list', 'stw-list-page', h('div', { className: 'stw-list' },

@@ -1,4 +1,5 @@
 import { parseReport } from './report-delivery.js'
+import { singleRead, deadline } from './perf-read.js'
 import { createExportReview } from './export-review.js'
 // dsh-steward / lib/route.js
 // 面板用的 HTTP 端点：POST /api/steward/<op>
@@ -136,8 +137,8 @@ function fingerprint(value) {
 }
 
 /** 把主会话行补上它的 agent 子会话（带完整状态），形成「主会话 → 子会话」两层。 */
-async function withChildren(ctx, rows, directory) {
-  await attachDescendants(ctx, rows)
+async function withChildren(ctx, rows, directory, signal) {
+  await attachDescendants(ctx, rows, signal)
   const childEntries = []
   for (const row of rows) {
     for (const child of row.children || []) {
@@ -145,7 +146,7 @@ async function withChildren(ctx, rows, directory) {
     }
   }
   if (childEntries.length === 0) return rows
-  const childRows = await buildRows(ctx, childEntries, directory)
+  const childRows = await buildRows(ctx, childEntries, directory, signal)
   const byId = new Map(childRows.map((item) => [item.sessionId, item]))
   for (const row of rows) {
     row.children = (row.children || []).map((child) => ({
@@ -167,7 +168,33 @@ export function createOps(deps) {
   const { getCtx, ledger, confirms, getStewardId } = deps
   // 0.4.0：飞书通道实例由 index.js 创建（全局单例），通过 deps.feishu 传进来；
   // 同一个实例也负责把面板 op 的 handle 挂进 index.js 的桥，供卡片按钮/指令调用。
-  const exportReview = createExportReview()
+  const exportReview = createExportReview(deps.exportLimits)
+  let exportTask=null
+  // A host without cancellation may settle late. Do not enqueue another read of
+  // that session behind it; clean up the observation as soon as it returns.
+  const pendingSources=new Map(), pendingTitles=new Map()
+  function source(ctx,id,signal){
+    let read=pendingSources.get(id)
+    if(!read){
+      if(pendingSources.size>=64)throw Error('宿主正在处理历史读取，请稍后重试')
+      read=readEvents(ctx,id,{strict:true,signal});pendingSources.set(id,read)
+      const clear=()=>{if(pendingSources.get(id)===read)pendingSources.delete(id)}
+      read.then(clear,clear)
+    }
+    return read
+  }
+  function exportTitle(ctx,id){
+    let pending=pendingTitles.get(id)
+    if(!pending){
+      if(pendingTitles.size>=64)return id
+      const raw=readTitle(ctx,id,id)
+      pending=deadline(raw,300,'optional title').catch(()=>id)
+      pendingTitles.set(id,pending)
+      const clear=()=>{if(pendingTitles.get(id)===pending)pendingTitles.delete(id)}
+      raw.then(clear,clear)
+    }
+    return pending
+  }
   const feishu = deps.feishu ?? null
 
   // 增量轮询状态（PRD FR-7 / T9）：cursor 只在内容变化时前进；
@@ -185,16 +212,35 @@ export function createOps(deps) {
   const HISTORY_LIMIT = 8
   // 0.3.2：子会话往来卡片读取目标会话回复的缓存（避免 2s 刷新重复读整份大日志）
   const interactionCache = new Map()
+  const detailTargets = new Map()
 
   async function entries() {
     return Object.values(ledger.snapshot().watch)
   }
 
-  async function snapshot() {
+  const readSnapshot = singleRead(deps.snapshotBudgetMs ?? 5000, '读取会话状态超时；已保留上次显示，请稍后重试')
+  let shareGeneration=0, shareResult=null
+  const readShares = singleRead(deps.shareBudgetMs ?? 250, '分享列表响应慢，本次未更新；不影响会话状态')
+  async function measure(name,fn){
+    const start=performance.now()
+    try{const value=await fn();deps.perfStats?.note(name,performance.now()-start);return value}
+    catch(e){deps.perfStats?.note(name,performance.now()-start,true);throw e}
+  }
+  // Cursor requests (including simultaneous HTTP/Remote readers) share a build.
+  // Post-write callers use a new bounded build, never an older in-flight one.
+  function snapshot(signal){
+    if(signal)return buildSnapshot(signal)
+    const abort=new AbortController()
+    return deadline(buildSnapshot(abort.signal),deps.snapshotBudgetMs??5000,'读取会话状态超时；请稍后刷新',()=>abort.abort())
+  }
+  async function buildSnapshot(signal) {
     const ctx = getCtx()
     const state = ledger.snapshot()
     const directory = new Map()
-    const rows = await withChildren(ctx, await buildRows(ctx, await entries(), directory), directory)
+    const main = await buildRows(ctx, Object.values(state.watch), directory, signal)
+    signal.throwIfAborted()
+    const rows = await withChildren(ctx, main, directory, signal)
+    signal.throwIfAborted()
 
     liveRows(rows,state)
     // 提纲首行：总览表格里给它一列，但只读一行，别把整段提纲塞进快照
@@ -235,7 +281,15 @@ export function createOps(deps) {
     try {
       const service = ctx.get('liveshareShares')
       if (service) {
-        const value = await service.list()
+        const gen=shareGeneration
+        const value = shareResult?.service===service && shareResult.until>Date.now()?shareResult.value:
+          await measure('shareList',()=>readShares(async()=>{
+            const fresh=await service.list()
+            if(gen!==shareGeneration)throw Error('分享列表已改变，请刷新')
+            shareResult={service,value:fresh,until:Date.now()+1800}
+            return fresh
+          }))
+        if(gen!==shareGeneration)throw Error('分享列表已改变，请刷新')
         shares = (value?.shares ?? []).map((share) => ({
           shareId: share.shareId,
           link: share.link ?? '',
@@ -301,6 +355,7 @@ export function createOps(deps) {
       settings: value.settings,
       outlineAuto: value.outlineAuto,
       sharesError: value.sharesError,
+      shareCapability: value.shareCapability,
     }))
     map.set('longQueries',JSON.stringify(value.longQueries))
     map.set('questions',JSON.stringify([value.inbox,value.decisions,value.requests]))
@@ -345,11 +400,11 @@ export function createOps(deps) {
    *   未变化的旧条目不出现在 items，由客户端保留。
    * - 状态无变化时 cursor 保持不变；有变化时前进；首次之后的再读也前进一次，建立稳定基线。
    */
-  let inFlight
   async function snapshotWithCursor(since) {
-    inFlight ??= snapshot().finally(()=>{inFlight=null})
-    const value = await inFlight
-    const next = currentFingerprints(value)
+    const {value,next} = await measure('snapshot',()=>readSnapshot(async signal=>{
+      const value=await snapshot(signal)
+      return {value,next:currentFingerprints(value)}
+    }))
     const prev = delta.fingerprints
     const sinceStr = typeof since === 'string' ? since : ''
 
@@ -373,9 +428,6 @@ export function createOps(deps) {
       delta.primed = true
     }
 
-    const suggestionsChanged = JSON.stringify(delta.suggestions) !== JSON.stringify(value.suggestions)
-    const sharesChanged = JSON.stringify(delta.shares) !== JSON.stringify(value.shares)
-    const suggestPoolChanged = JSON.stringify(delta.suggestPool) !== JSON.stringify(value.suggestPool)
     delta.suggestions = value.suggestions
     delta.shares = value.shares
     delta.suggestPool = value.suggestPool
@@ -417,6 +469,9 @@ export function createOps(deps) {
 
     // 0.3.3：settings 变化（例如换总管家头像）时，增量里也要带上新 settings / stewardId，
     // 否则客户端靠增量刷新永远看不到头像更新，只能等一次全量。
+    const suggestionsChanged = JSON.stringify(base.suggestions) !== JSON.stringify(value.suggestions)
+    const sharesChanged = JSON.stringify(base.shares) !== JSON.stringify(value.shares)
+    const suggestPoolChanged = JSON.stringify(base.suggestPool) !== JSON.stringify(value.suggestPool)
     const metaChanged = base.fingerprints.get('meta') !== next.get('meta')
     const outlineChanged = base.fingerprints.get('so') !== next.get('so')
     const summaryChanged = base.fingerprints.get('sm') !== next.get('sm')
@@ -435,7 +490,7 @@ export function createOps(deps) {
       ...(summaryChanged ? { summary: value.summary } : {}),
       ...(feishuChanged ? { feishu: value.feishu } : {}),
       ...(suggestionsChanged ? { suggestions: value.suggestions } : {}),
-      ...(sharesChanged ? { shares: value.shares, sharesError: value.sharesError, shareCapability: value.shareCapability } : {}),
+      ...(sharesChanged || metaChanged ? { shares: value.shares, sharesError: value.sharesError, shareCapability: value.shareCapability } : {}),
       ...(suggestPoolChanged ? { suggestPool: value.suggestPool } : {}),
       confirmStoreSize: value.confirmStoreSize,
     }
@@ -519,10 +574,31 @@ export function createOps(deps) {
         } catch (err) { return fail(err.message,'steward/tags') }
       case 'diagnostics':
         if (!ownerHttp) return fail('仅本机所有者可导出诊断','steward/owner-only')
-        try {
-          if (input.action && input.action !== 'preview') return pass(await exportReview.act(input,ctx,ledger,getStewardId()))
-          return pass(exportReview.prepare(await diagnostics(ctx,ledger,input.sessionId,deps.logger)))
-        } catch { return fail('预览已失效或不可用，请重新生成','steward/export') }
+        if(input.action==='status'){
+          return pass(exportTask?.token && input.token===exportTask.token ? exportTask.progress : {stage:'idle'})
+        }
+        if(input.action==='page'){
+          try{return pass(await exportReview.act(input))}catch{return fail('预览已失效或页码无效','steward/export')}
+        }
+        if(exportTask)return fail('已有导出或审查正在进行，无需重复提交','steward/export-busy')
+        {
+          const job={token:typeof input.token==='string'?input.token.slice(0,80):'',progress:{stage:'collect',done:0,total:0}}
+          exportTask=job
+          const abort=new AbortController()
+          try{
+            if(input.action && input.action!=='preview')return pass(await exportReview.act(input,ctx,ledger,getStewardId()))
+            const raw=await measure('exportCollect',()=>deadline(diagnostics(ctx,ledger,input.sessionId,deps.logger,{
+              signal:abort.signal,source:(id,sig)=>source(ctx,id,sig),title:id=>exportTitle(ctx,id),onProgress:p=>{job.progress=p}
+            }),deps.exportReadMs??30000,'读取会话记录超时，未生成不完整的文件；请重试或选择单个会话',()=>abort.abort()))
+            if(deps.perfStats)raw.performance=deps.perfStats.snapshot()
+            job.progress={...job.progress,stage:'scrub'}
+            return pass(await measure('exportScrub',()=>exportReview.prepare(raw,input.paged===true)))
+          }catch(e){
+            // Only allow controlled messages to leave this boundary (host errors can contain secrets).
+            const safe=['读取会话记录超时','未能完整读取会话','本机脱敏','日志超过','预览已失效','请导出常用会话'].some(p=>String(e?.message).startsWith(p))
+            return fail(safe?e.message:'无法安全完成导出，请重试；未生成未经脱敏的文件','steward/export')
+          }finally{abort.abort();exportTask=null}
+        }
       case 'memo':
         // Typert viewer 没有可信的逐请求写权限上下文；批量归档仅从宿主 owner-only HTTP 路由进入。
         // 飞书和所有 Remote caller 都不能通过伪造请求字段获得归档权限。
@@ -690,7 +766,8 @@ export function createOps(deps) {
       case 'detail': {
         const sessionId = String(body.sessionId ?? '').trim()
         const state=ledger.snapshot()
-        const revision=deps.revisions && fingerprint([sessionId,body.turns,body.includeTools,deps.revisions.get('*'),
+        const revision=deps.revisions && fingerprint([sessionId,body.turns,body.includeTools,deps.revisions.get(sessionId),
+          (detailTargets.get(sessionId)||[]).map(id=>deps.revisions.get(id)||0),
           state.outline?.[sessionId]?.revision,state.digest?.usage?.['session:'+sessionId],state.questions?.length,
           Math.floor(Date.now()/10000)])
         if(revision && input.revision===revision) return pass({unchanged:true,revision})
@@ -723,6 +800,10 @@ export function createOps(deps) {
             return typeof title === 'string' && title.trim() !== '' ? title.trim() : targetId
           },
         })
+        if(deps.revisions){
+          detailTargets.delete(sessionId);detailTargets.set(sessionId,[...new Set(interactions.map(x=>x.sessionId))])
+          if(detailTargets.size>128)detailTargets.delete(detailTargets.keys().next().value)
+        }
         const usage = sessionUsage(events, ledger.snapshot().digest?.usage?.['session:' + sessionId])
         return pass({ ...detail, attention, outline: stored, interactions, usage, revision })
       }
@@ -1094,6 +1175,7 @@ export function createOps(deps) {
             })
             return result
           }
+          shareGeneration++;shareResult=null
           const { created, capabilities, warnings, others } = result
           await ledger.audit({
             action: 'share',
@@ -1144,6 +1226,7 @@ export function createOps(deps) {
         if (shareId === '') return fail('需要 shareId')
         try {
           await service.stop({ shareId })
+          shareGeneration++;shareResult=null
           await ledger.audit({ action: 'share', target: shareId, after: { stopped: true, stage: 'stop' }, confirmation: 'n/a' })
           return pass(await snapshot())
         } catch (err) {
@@ -1334,12 +1417,12 @@ export function createOps(deps) {
     }
   }
 
-  return { handle, snapshot }
+  return { handle, snapshot, downloadPreview:id=>exportReview.download(id) }
 }
 
 export function createRoute(deps) {
   const { getCtx } = deps
-  const { handle } = createOps(deps)
+  const { handle, downloadPreview } = deps.ops ?? createOps(deps)
   // 0.4.0：飞书通道通过 deps.opsRef 拿到面板 op 的 handle（与 HTTP 面板同一套逻辑）
   if (deps.opsRef && typeof deps.opsRef === 'object') deps.opsRef.handle = handle
 
@@ -1358,6 +1441,19 @@ export function createRoute(deps) {
           const op = typeof payload?.op === 'string' ? payload.op : ''
           if (op === '') return json(200, fail('缺少 op'))
           const body = payload && typeof payload.body === 'object' && payload.body !== null ? payload.body : {}
+          // Owner-only host HTTP; deliberately no Remote or shared download endpoint.
+          if(op==='diagnostics' && body.action==='download'){
+            try{
+              const text=downloadPreview(body.id),encoder=new TextEncoder();let offset=0
+              const bodyStream=new ReadableStream({pull(controller){
+                if(offset>=text.length){controller.close();return}
+                let end=Math.min(offset+65536,text.length)
+                const cp=text.charCodeAt(end);if(cp>=0xdc00&&cp<=0xdfff)end--
+                controller.enqueue(encoder.encode(text.slice(offset,end)));offset=end
+              }})
+              return new Response(bodyStream,{headers:{'content-type':'application/json; charset=utf-8','content-disposition':'attachment; filename="steward.json"','cache-control':'no-store'}})}
+            catch{return json(409,fail('预览已过期或仍有遮盖建议，请重新预览','steward/export'))}
+          }
           return json(200, await handle(op, body, {ownerHttp:true}))
         } catch (err) {
           return json(200, fail(`请求处理失败：${err?.message ?? String(err)}`, 'steward/internal'))

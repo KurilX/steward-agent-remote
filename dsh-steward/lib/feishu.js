@@ -2352,7 +2352,10 @@ export function createFeishuGateway(deps) {
       return sendPlainPage(await withClient(),openId,item.text,{receiveIdType:'open_id'},item.start)
     }
     if(parsed.cmd==='supervisor.models'&&chatType!=='p2p')return
-    await runCommand(parsed, { openId, chatId, chatType, messageId: message.message_id })
+    const started=performance.now(), created=Number(message.create_time), lag=Date.now()-created
+    if(created>0 && lag>=0 && lag<86400000)deps.perfStats?.note('feishuArrivalLag',lag)
+    try{await runCommand(parsed, { openId, chatId, chatType, messageId: message.message_id })}
+    finally{deps.perfStats?.note('feishuHandler',performance.now()-started)}
   }
 
   async function runCommand(parsed, ctx) {
