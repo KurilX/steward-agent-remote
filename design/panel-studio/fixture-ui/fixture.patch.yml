@@ -1,0 +1,3 @@
+- insert:
+    - id: steward-ui-fixture
+      name: '@local/steward-ui-fixture'

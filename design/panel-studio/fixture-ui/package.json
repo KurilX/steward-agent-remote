@@ -1,0 +1,1 @@
+{"name":"@local/steward-ui-fixture","version":"0.0.1","private":true,"type":"module","exports":"./index.js","dsh":{"bundle":{"patch":"./fixture.patch.yml"}}}
