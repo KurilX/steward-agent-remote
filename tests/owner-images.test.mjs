@@ -54,6 +54,23 @@ test('bound private Feishu receive → supervisor → explicit selected child; d
  assert.equal(f.prompts.length,2);assert.equal(f.prompts[1].sessionId,'helper');assert.equal(f.prompts[1].content[0].text,'看一眼')
  assert.ok(f.replies.every(r=>r[0]==='owner'));assert.equal((await f.route({action:'preview',id})).value.mediaType,'image/png')
 })
+
+test('bounded local chooser metadata considers only positively accepted private image targets',async()=>{
+ const f=fixture(),to=f.to()
+ const local=(await f.upload()).value.id
+ await f.images.deliver({id:local,target:'helper'})
+ assert.deepEqual([...f.images.recentAccepted(to)],[])
+ const dm=f.msg('image','verified-img',{image_key:'img_key'})
+ await f.handle(dm,1,'')
+ const picture=(await f.route({action:'list'})).value.find(im=>im.source==='飞书私聊').id
+ assert.deepEqual([...f.images.recentAccepted(to)],[['boss',0]])
+ await f.images.deliver({id:picture,target:'helper',to})
+ assert.deepEqual([...f.images.recentAccepted(to)],[['boss',0],['helper',0]])
+ f.ledger.state.settings.feishu.boundAt='later'
+ assert.deepEqual([...f.images.recentAccepted(to)],[])
+ assert.deepEqual([...f.images.recentAccepted(f.to())],[])
+})
+
 test('other users, rooms and group images never download; rebinding and expiration revoke staged images',async()=>{
  const f=fixture()
  for(const [who,over] of [['other',{}],['owner',{chat_id:'other'}],['owner',{chat_type:'group'}]])await f.handle(f.msg('image','no',{image_key:'img'},over,who),1,'')

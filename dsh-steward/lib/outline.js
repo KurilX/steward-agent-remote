@@ -90,13 +90,13 @@ export function resolveLlmService(ctx) {
  * 然后宿主默认模型（agentDefaultModel），最后模型目录里的 default。
  * 都没有时抛出可读原因。
  */
-export async function resolveOutlineModel(ctx, sessionId, ledger, kind = 'outline') {
+export async function resolveOutlineModel(ctx, sessionId, ledger, kind = 'outline', signal = NO_ABORT_SIGNAL) {
   const selected = generationConfig(ledger?.snapshot().settings, kind).selection
   if (selected) return { provider: selected.provider, model: selected.model }
   const controller = getService(ctx, 'sessionController')
   if (controller?.projections) {
     try {
-      const value = await controller.projections({ sessionId }, NO_ABORT_SIGNAL)
+      const value = await controller.projections({ sessionId }, signal)
       const values = value?.values ?? value?.projections?.values ?? null
       const selection = values?.modelSelection ?? null
       const pick = selection?.next ?? selection?.lastUsed ?? (selection && selection.provider ? selection : null)
@@ -107,6 +107,7 @@ export async function resolveOutlineModel(ctx, sessionId, ledger, kind = 'outlin
       /* 投影读不到就用默认模型 */
     }
   }
+  signal.throwIfAborted()
   const defaults = getService(ctx, 'agentDefaultModel')
   try {
     const pick = typeof defaults?.currentSelection === 'function' ? defaults.currentSelection() : null

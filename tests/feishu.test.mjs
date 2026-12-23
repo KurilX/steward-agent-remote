@@ -674,7 +674,7 @@ test('0.4.4 飞书：总管家空闲时转发提供回执；「插队 <内容>�
   assert.ok(fake.created.sent.some((item) => item.content.includes('格式：插队 <内容>')))
 })
 
-test('0.4.0 飞书：群聊里只有 @机器人 才响应；未绑定的陌生人即使 @ 也不响应', async () => {
+test('0.4.0 飞书：群聊仅向 @机器人的绑定者返回私聊提示，不读取或发表私有面板', async () => {
   const { gateway, ledger, fake, ops } = makeGateway()
   await gateway.configure({ appId: CRED, appSecret: 'secret' })
   await seedBinding(gateway, ledger)
@@ -692,7 +692,10 @@ test('0.4.0 飞书：群聊里只有 @机器人 才响应；未绑定的陌生�
   assert.equal(ops.length, beforeOps, '群里没 @机器人 不响应')
   await gateway._internal.handleInbound(group('ou_owner', '面板', ['ou_bot']))
   await wait(50)
-  assert.ok(ops.some((item) => item.op === 'snapshot'), '群里 @机器人 且是绑定用户才响应')
+  assert.equal(ops.length,beforeOps,'群中不能读私有快照')
+  assert.equal(fake.created.sent.at(-1).receive_id,'oc_group')
+  assert.equal(fake.created.sent.at(-1).msg_type,'text')
+  assert.match(JSON.parse(fake.created.sent.at(-1).content).text,/私聊/)
   const afterOps = ops.length
   await gateway._internal.handleInbound(group('ou_stranger', '面板', ['ou_bot']))
   await wait(30)
@@ -1280,10 +1283,25 @@ test('原生面板支持菜单、备忘、验收与派单，无需网页分享',
   assert.deepEqual(visible, ['待答', '刷新', '看总管家', '常用列表', '汇总', '强制汇总'])
   assert.equal(main.elements[1].tag, 'action', '高频操作紧跟状态摘要')
   const more = main.elements.find(e => e.tag === 'collapsible_panel' && e.header.title.content === '更多操作与会话')
-  const dispatch = more.elements.flatMap(e => e.actions).find(b => b.text.content === '派单')
-  assert.ok(dispatch && dispatch.type !== 'primary')
-  assert.equal(dispatch.value.ui, 'panel')
-  await gateway._internal.handleCardAction({operator:{open_id:'other'},action:{value:dispatch.value}})
+  assert.ok(more && more.expanded===false)
+  assert.ok(more.elements.every(row=>row.tag==='column_set'&&row.flex_mode==='flow'),'不能在折叠容器里嵌根级 action')
+  const secondary = more.elements.flatMap(row=>row.columns.flatMap(column=>{
+    assert.equal(column.tag,'column')
+    assert.equal(column.elements.length,1)
+    const b=column.elements[0]
+    assert.equal(b.tag,'button');assert.equal(b.width,'fill')
+    assert.equal(b.value,undefined);assert.equal(b.behaviors.length,1)
+    assert.equal(b.behaviors[0].type,'callback')
+    return column.elements
+  }))
+  assert.deepEqual(secondary.slice(0,7).map(b=>[b.text.content,b.behaviors[0].value.a,b.behaviors[0].value.kind]),
+    [['总览图','overview',undefined],['待办','memo','todo'],['待验收','memo','review'],['排班表','agenda',undefined],
+      ['时间线','history',undefined],['提纲','outline',undefined],['派单','compose','chat']])
+  const dispatch=secondary.find(b=>b.text.content==='派单')
+  const dispatchValue=dispatch.behaviors[0].value
+  assert.notEqual(dispatch.type,'primary')
+  assert.equal(dispatchValue.ui,'panel')
+  await gateway._internal.handleCardAction({operator:{open_id:'other'},action:{value:dispatchValue}})
   assert.ok(!ledger.snapshot().audit.some(x => x.action === 'feishu-panel-click'))
   await run(fake,gateway,'待办 整理图表')
   assert.ok(ops.some(x=>x.op==='memo' && x.body.text==='整理图表'))
@@ -1295,7 +1313,7 @@ test('原生面板支持菜单、备忘、验收与派单，无需网页分享',
   const check=JSON.parse(fake.created.sent.at(-1).content).elements.find(e=>e.tag==='action').actions[0].value
   await click(check)
   assert.ok(ops.some(x=>x.op==='memo' && x.body.id==='r' && x.body.done===true))
-  await click(dispatch.value)
+  await click(dispatchValue)
   const clicks = ledger.snapshot().audit.filter(x => x.action === 'feishu-panel-click')
   assert.equal(clicks.length, 1)
   assert.equal(clicks[0].target, 'dispatch')
@@ -1379,7 +1397,7 @@ test('自动通知触发的管家总结在回合结束主动私发，长卡片�
     const payload=JSON.parse(message.content)
     const next=payload.elements.flatMap(e=>e.actions||[]).find(a=>a.text.content==='下一页正文')
     if(!next) break
-    await gateway._internal.processAction(next.value,{openId:'ou_owner',chatId:'oc_chat_1'})
+    await gateway._internal.processAction(next.value,{openId:'ou_owner',chatId:'oc_chat_1',privateContext:true})
     message=fake.created.sent.at(-1)
     assert.ok(Buffer.byteLength(message.content)<24000)
   }
@@ -1474,4 +1492,34 @@ test('mock SDK receives owner text while a panel share lookup and an owner expor
     assert.notEqual((await panel.handle('diagnostics',{action:'status',token:'test'},{ownerHttp:true})).value.stage,'idle')
     release({shares:[]});assert.ok((await snap).ok);assert.ok((await exporting).ok)
   }finally{release({shares:[]});gateway.dispose()}
+})
+
+test('guarded Feishu reply carries exact-turn system receipt, never reuses it for another binding',async()=>{
+ const seen=[]
+ const {gateway,ledger,fake,ops}=makeGateway({gateway:{orchestration:{footer:rpc=>{seen.push(rpc);return '【系统任务回执】本轮未创建新任务。'}}}})
+ try{
+  await gateway.configure({appId:CRED,appSecret:'secret'});await seedBinding(gateway,ledger)
+  async function deliver(text,change=false){
+   await run(fake,gateway,text);const rpc=ops.filter(x=>x.op==='ask').at(-1).body.requestId
+   const n=fake.created.sent.length,evt=(type,data)=>gateway.onSessionEvent({id:'s-1'},{type,data})
+   evt('user/message',{source:{kind:'user',rpcId:rpc},content:[{type:'text',text}]})
+   evt('assistant/message',{content:'模型文字不代表实际接单。'})
+   if(change)ledger.state.settings.feishu.boundAt=Date.now()+10000
+   evt('turn/end',{turn:1,reason:{kind:'completed'}});await wait(45)
+   return {rpc,text:fake.created.sent.slice(n).map(x=>x.content).join(' ')}
+  }
+  const a=await deliver('帮我看看最近情况');assert.match(a.text,/系统任务回执/);assert.match(a.text,/模型文字/);assert.ok(seen.includes(a.rpc))
+  const b=await deliver('然后呢',true);assert.equal(b.text,'')
+ }finally{gateway.dispose()}
+})
+
+test('bound Feishu summary command releases inbound handler; next real chat reply arrives while report is pending',async t=>{
+ const operations=[];let pending=true
+ const {gateway,ledger,fake}=makeGateway({handle:async(op,body,auth)=>{operations.push({op,body,auth});if(op==='snapshot')return {ok:true,value:SNAP};if(op==='summary.enqueue'){assert.equal(auth.privateOwner.openId,'ou_owner');return {ok:true,value:{queued:true,message:'后台汇总 S-demo 已登记。'}}}return {ok:true,value:{accepted:true}}}})
+ t.after(()=>gateway.dispose());await gateway.configure({appId:CRED,appSecret:'secret'});await seedBinding(gateway,ledger)
+ await run(fake,gateway,'强制汇总');assert.ok(fake.created.sent.some(m=>m.content.includes('S-demo')));assert.equal(operations.find(o=>o.op==='summary.enqueue').body.force,true)
+ await run(fake,gateway,'按原方案继续聊');const ask=operations.find(o=>o.op==='ask');assert.equal(ask.body.sessionId,'s-1')
+ const emit=(type,data)=>gateway.onSessionEvent({id:'s-1'},{type,data})
+ emit('user/message',{source:{kind:'user',rpcId:ask.body.requestId},content:'按原方案继续聊'});emit('assistant/message',{content:'收到你的新问题'});emit('turn/end',{reason:'completed'})
+ await wait(65);assert.ok(fake.created.sent.some(m=>m.content.includes('收到你的新问题')))
 })

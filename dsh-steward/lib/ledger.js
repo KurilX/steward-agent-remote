@@ -107,6 +107,10 @@ function normalize(raw) {
           : {}),
       },
     },
+    orchestrationRetired: Array.isArray(raw.orchestrationRetired)?raw.orchestrationRetired.slice(-10000):[],
+    orchestrationJobs: Array.isArray(raw.orchestrationJobs)?raw.orchestrationJobs.slice(-250):[],
+    orchestrationReceipts: raw.orchestrationReceipts&&typeof raw.orchestrationReceipts==="object"?raw.orchestrationReceipts:{},
+    reportLookups: Array.isArray(raw.reportLookups)?raw.reportLookups.slice(-1024):[],
     modelFailovers: Array.isArray(raw.modelFailovers)?raw.modelFailovers.slice(-200):[],
     longQueries: Array.isArray(raw.longQueries) ? raw.longQueries : [],
     helperRequests: Array.isArray(raw.helperRequests) ? raw.helperRequests.slice(-500) : [],
@@ -150,7 +154,7 @@ export function createLedger(logger) {
 
   function flush() {
     const snapshot = JSON.stringify(load(), null, 2)
-    writeChain = writeChain.then(
+    writeChain = writeChain.catch(() => {}).then(
       async () => {
         try {
           fs.mkdirSync(dir, { recursive: true })
@@ -161,7 +165,6 @@ export function createLedger(logger) {
           throw err
         }
       },
-      () => {},
     )
     return writeChain
   }

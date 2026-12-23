@@ -81,7 +81,7 @@ export function createImageRelay({getCtx,ledger,reports,sendImage,now=Date.now})
         const content=[...(caption.trim()?[{type:'text',text:caption.trim()}]:[]),{type:'image',mediaType:r.type,data:r.b.toString('base64')}]
         const res=await ctl.prompt({sessionId:target,requestId,mode:'queue',content,clientTimeZone:Intl.DateTimeFormat().resolvedOptions().timeZone},new AbortController().signal)
         if(res?.accepted!==true)err('宿主没有明确接收图片')
-        record.state='accepted'
+        record.state='accepted';record.acceptedAt=now()
       }
     }catch(e){
       const reason=e?.data?.reason||e?.details?.reason||''
@@ -100,5 +100,15 @@ export function createImageRelay({getCtx,ledger,reports,sendImage,now=Date.now})
     if(input.action==='send')return deliver({id:input.id,target:input.target,caption:input.caption})
     err('未知图片操作')
   }
-  return {stage,deliver,panel,allowed,dispose(){closed=true;for(const id of items.keys())forget(id)}}
+  function recentAccepted(to){
+    const out=new Map(),scope=stamp(to)
+    if(!scope||scope!==stamp(binding()))return out
+    prune()
+    for(const r of items.values())if(r.bind===scope&&r.source==='飞书私聊'){
+      for(const [target,receipt] of r.sends)if(receipt.state==='accepted'&&allowed(target)&&Number.isFinite(receipt.acceptedAt))
+        out.set(target,Math.max(out.get(target)??-Infinity,receipt.acceptedAt))
+    }
+    return out
+  }
+  return {stage,deliver,panel,allowed,recentAccepted,dispose(){closed=true;for(const id of items.keys())forget(id)}}
 }

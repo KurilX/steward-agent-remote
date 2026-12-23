@@ -1,3 +1,4 @@
+import {queueSummary} from './summary-work.js'
 // dsh-steward / lib/tools.js
 // 模型面的 12 个工具。全部注册在 ctx.tools 上，用 when 限定「只有总管家会话可见」。
 //
@@ -65,6 +66,7 @@ export function createTools(deps) {
   const disposers = []
 
   function register(definition) {
+    deps.orchestration?.registerDefinition?.(definition)
     const dispose = getCtx().tools.register(definition, {
       when: (context) => {
         const stewardId = getStewardId()
@@ -119,6 +121,15 @@ export function createTools(deps) {
     if (typeof sessionId !== 'string' || sessionId === '' || ids.has(sessionId)) return ''
     return `${toolName}：会话 ${sessionId} 不在常用会话范围内（总管家只能查看/操作常用名单及其子会话）。如认为值得盯，先用 steward_watch 的 suggest 动作记一条建议，等用户在面板批准。`
   }
+
+  if(deps.orchestration)register({
+    name:'steward_orchestrate',
+    description:'在总管家原会话内统筹任务：status 查系统事实；delegate 将明确执行要求持久入队，可指定登记助手 ID；revise/cancel 调整尚未投递的任务。不负责直接执行。',
+    parameters:{action:{type:'string',required:true},goal:{type:'string'},helper:{type:'string'},task:{type:'string'}},
+    output:{...ok({message:{type:'string',required:true}}),render:(_args,v)=>textBlocks(v.message)},
+    timeoutMs:READ_TIMEOUT,isConcurrencySafe:()=>false,
+    async execute(args,exec){if(!exec?.agent||exec.agent.id!==getStewardId())return {message:'未创建任务：工具不属于当前总管家。'};return deps.orchestration.on()?deps.orchestration.propose(args):{message:'未创建任务：统筹模式未开启。'}}
+  })
 
   register({
     name:'steward_create_session',
@@ -216,7 +227,7 @@ export function createTools(deps) {
   register({
     name: 'steward_summary',
     description:
-      '汇总常用会话的执行情况：让模型逐个读常用会话最近几轮对话，输出一张 Markdown 表格，每个常用会话一行，列为「大致情况 / 待拍板 / 待验收」。用户问各会话在干啥、什么情况、要汇总时用这个工具，直接把返回的表格贴给用户，不要自己写脚本拼内容。结果会自动保存到台账，面板摘要页刷新后仍能看到同一份汇总。',
+      '汇总常用会话的执行情况：让模型逐个读常用会话最近几轮对话，输出一张 Markdown 表格，每个常用会话一行，列为「大致情况 / 待拍板 / 待验收」。用户问各会话在干啥、什么情况、要汇总时用这个工具，立即转告后台任务回执，不等待生成，不把排队当成已完成。结果会自动保存到台账，面板摘要页刷新后仍能看到同一份汇总。',
     parameters: {
       force: {type:'boolean',description:'强制汇总进行中的最新输出及工具状态，用户询问卡点或实时进度时使用'},
       session: { type: 'string', description: '可选：用哪个会话的模型来生成（默认用总管家或第一个常用会话的模型）。' },
@@ -235,52 +246,15 @@ export function createTools(deps) {
     },
     timeoutMs: RENDER_TIMEOUT,
     isConcurrencySafe: () => false,
-    async execute(args) {
-      const entries = (await watchedEntries()).filter(e => e.sessionId !== getStewardId())
-      if (entries.length === 0) throw new Error('常用名单还是空的，没有可汇总的会话')
-      const rows = await buildRows(getCtx(), entries)
-      liveRows(rows,ledger.snapshot())
-      const targets = rows.map((row) => ({
-        pendingSummary:row.pendingSummary,
-        sessionId: row.sessionId,
-        display: row.display || row.sessionId,
-        status: row.status,
-        modelLabel: row.model ? (row.model.label || [row.model.provider, row.model.model].filter(Boolean).join('/')) : '',
-        pendingQuestions: row.pendingQuestions ?? 0,
-        pendingCards: row.pendingCards ?? 0,
-        queueCount: row.queueCount ?? 0,
-        updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : null,
-      }))
-      const anchor = (typeof args.session === 'string' && args.session.trim() !== '')
-        ? args.session.trim()
-        : (getStewardId() || targets[0].sessionId)
-      if (!(await allowedSessionIds()).has(anchor)) {
-        const denied = `steward_summary：会话 ${anchor} 不在常用会话范围内，不能读取也不能用它生成汇总。`
-        return { count: 0, markdown: denied, rows: [], provider: '', model: '', generatedAt: '', generatedBy: '' }
-      }
-      const result = await generateSessionSummaries(getCtx(), targets, { ledger, liveText:deps.liveText, force:args.force===true, anchorSessionId: anchor })
-      // 0.4.1：工具生成的结果与面板手动生成走同一个落库位置，刷新 / 重开面板后仍能看到；
-      // 之前这里只返回结果不写台账，总管家“汇总”完面板摘要页还是空的，用户只能再点一次按钮。
-      const stored = { ...result, generatedBy: 'manual' }
-      await ledger.mutate((s) => {
-        s.digest = s.digest && typeof s.digest === 'object' ? s.digest : {}
-        s.digest.summary = stored
-      })
-      await ledger.audit({
-        action: 'summary',
-        target: 'steward',
-        after: { count: stored.count, provider: stored.provider, model: stored.model, generatedAt: stored.generatedAt, by: 'tool' },
-        confirmation: 'n/a',
-      })
-      return {
-        count: result.count,
-        markdown: result.markdown,
-        rows: result.rows,
-        provider: result.provider,
-        model: result.model,
-        generatedAt: result.generatedAt,
-        generatedBy: stored.generatedBy,
-      }
+    async execute(args,exec) {
+      const anchor=typeof args.session==='string'?args.session.trim():''
+      const owner=getStewardId()
+      const empty={count:0,rows:[],provider:'',model:'',generatedAt:'',generatedBy:''}
+      if(deps.orchestration?.on()&&(!owner||exec?.agent?.id!==owner))return {...empty,markdown:'不是当前总管家，未启动汇总。'}
+      if(anchor&&anchor!==owner&&!Object.hasOwn(ledger.snapshot().watch||{},anchor))return {...empty,markdown:'steward_summary：会话 '+anchor+' 不在常用会话范围内。'}
+      const receipt=await queueSummary({ctx:getCtx(),ledger,liveText:deps.liveText,force:args.force===true,anchor,via:'tool',
+        to:deps.orchestration?.summaryRecipient?.(),send:feishu?.notifyModel,sendSummary:feishu?.notifySummary})
+      return {...empty,...receipt,markdown:receipt.message}
     },
     presentCall: () => ({ card: 'generic', title: '汇总常用会话', kind: 'read' }),
   })

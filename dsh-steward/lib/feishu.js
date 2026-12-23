@@ -1,5 +1,6 @@
 import {privateImageHandler,sendPrivateImage} from './feishu-images.js'
 import {imageBinding} from './image-relay.js'
+import {buildFeishuSummaryReport,feishuSummaryCard,feishuSummaryPlain,feishuCardRejected,feishuSummaryGlance} from './feishu-summary.js'
 // dsh-steward / lib/feishu.js
 // 飞书分享通道：把总管家面板渲染成飞书互动卡片，推送给绑定的飞书用户；
 // 反过来通过飞书长连接（WSClient）接收消息和卡片按钮回调，用同一套面板 op 执行操控。
@@ -22,6 +23,8 @@ import { createRequire } from 'node:module'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import {validReceiptId} from './report-local-safety.js'
+import {targetsOf,resolveView,ordinalOf} from './feishu-view.js'
 import { parseReport } from './report-delivery.js'
 import { randomBytes } from 'node:crypto'
 import { stateDir } from './ledger.js'
@@ -303,6 +306,21 @@ export function buildCards({ title, subtitle, template, parts, buttons, maxBytes
   if (subtitle && cards.length > 0) {
     cards[0] = [{ tag: 'markdown', content: String(subtitle).slice(0, 400) }, ...cards[0]]
   }
+  // Choice pages carry their own rows (and only those rows); never replicate the
+  // last page's answers or silently keep just the first four when the budget is full.
+  if (buttonList.some(needsOptionRow)) {
+    const rows = buttonList.filter(b => b.value?.a === 'ans').map(optionRow)
+    const controls = makeActionRows(buttonList.filter(b => b.value?.a !== 'ans'))
+    for (const row of rows) {
+      const page = cards.at(-1)
+      if (page.length && (page.length >= 12 || bytesOf([...page, row, ...controls], headerOf(0, 1)) > Math.min(10500, maxBytes / 2))) cards.push([row])
+      else page.push(row)
+    }
+    return cards.map((elements, index) => ({
+      config: { wide_screen_mode: true }, header: headerOf(index, cards.length),
+      elements: [...elements, ...controls], _kind: 'question', _optionRows: true,
+    }))
+  }
   // 按钮只挂在最后一张卡片；按钮组也做体量检查，放不下就不挂按钮（正文优先）
   const last = cards[cards.length - 1]
   const withButtons = buttonList.length > 0 ? [...last, ...makeActionRows(buttonList)] : last
@@ -354,9 +372,23 @@ export function compactCard(card) {
   // 提问卡片的选项按钮超过两行时也保持展开，避免长选项按钮藏进折叠面板。
   if (actions.length > visibleRows) {
     if (keepOpen) elements.push(...actions.slice(visibleRows))
-    else elements.push(panel('更多操作与会话', actions.slice(visibleRows)))
+    else {
+      // Feishu 1.0 requires the legacy action wrapper at the root only. A nested
+      // action renders its buttons but does not register their callbacks.
+      // https://open.feishu.cn/document/feishu-cards/card-components/interactive-components/button.md
+      const nested = actions.slice(visibleRows).map(({ actions: buttons }) => ({
+        tag: 'column_set', flex_mode: 'flow',
+        columns: buttons.map(({ value, ...button }) => ({
+          tag: 'column', width: 'weighted', weight: 1,
+          elements: [{ ...button, width: 'fill',
+            ...(value ? { behaviors: [{ type: 'callback', value }] } : {}) }],
+        })),
+      }))
+      elements.push(panel('更多操作与会话', nested))
+    }
   }
   const out = { ...card, elements }
+  delete out._optionRows
   delete out._kind
   return out
 }
@@ -369,6 +401,11 @@ export function cardsPlainText(cards) {
     if (title) lines.push(`【${title}】`)
     for (const element of Array.isArray(card?.elements) ? card.elements : []) {
       if (element?.tag === 'markdown' && typeof element.content === 'string') lines.push(element.content)
+      if (element?.tag === 'div' && element.text?.tag==='plain_text' && typeof element.text.content==='string')lines.push(element.text.content)
+      if (element?.tag === 'interactive_container') {
+        const b=element.behaviors?.[0]?.value, label=b?.v?.[0], displayed=element.elements?.[0]?.text?.content
+        if(typeof label==='string' && typeof displayed==='string')lines.push(displayed.replaceAll('\u200b',''))
+      }
     }
   }
   return lines.join('\n\n')
@@ -498,7 +535,7 @@ const FEISHU_HELP = [
   '· /helper <工作区绝对路径> — 申请新建管家助手；确认后才创建。插队 <内容> — 发送给总管家当前回合。',
   '· 面板 / 刷新 — 推送完整面板（提纲、汇总、常用会话、待你拍板）',
   '· 列表 — 常用会话清单',
-  '· 看 <会话> — 查看最近五条 AI 正文与对应用户提问',
+  '· 看 <序号、名称、完整 ID、关键词或描述> — 查看最近五条 AI 正文；多条匹配时可点选，不自动打开。',
   '· 汇总 — 最近一次汇总；「生成汇总」重新生成；「强制汇总」检查实时进度和卡点',
   '· 提纲 — 总管家提纲',
   '· 总览图 — 生成并发送总览图',
@@ -507,6 +544,7 @@ const FEISHU_HELP = [
   '· 答 <会话> <callId> <答案> — 回答问题（多个问题用 | 分隔）',
   '· 按 <会话> <callId> [动作名] — 执行行动卡（动作名省略时用卡片自带动作）',
   '· /models 查看总管家模型；/models provider/model 切换；/models ping 独立探活（仅绑定私聊）。',
+  '· /reports 把最近完成的验收报告发给我：绑定私聊内按描述找现有报告，无需路径。',
   '· /report reports/result.md | 任务：预授权此任务返回该报告。其他正式交付物可在本机面板确认。',
   '· 模型 <会话> <关键词> 搜索模型，选择等待或打断。也可发送 模型 <会话> [打断] provider/model',
   '· 添加 <sessionId> / 移除 <会话> — 加入或移出常用名单',
@@ -823,42 +861,26 @@ function rowLine(row, index) {
   return lines.join('\n')
 }
 
-function summaryBlock(summary, stewardId) {
-  if (!summary || typeof summary !== 'object') return ''
-  const rows = (summary.rows || []).filter(row => row.sessionId !== stewardId)
-  if (rows.length === 0) return ''
-  const lines = ['**常用会话汇总**' + (summary.generatedAt ? `（${formatTime(summary.generatedAt)}${summary.generatedBy === 'auto' ? ' · 自动' : summary.generatedBy === 'manual' ? ' · 手动' : ''}）` : '')]
-  for (const row of rows) {
-    const name = tagged(row.tag,row.display || row.sessionId)
-    lines.push(`**${name}**`)
-    lines.push(`· 大致情况：${row.situation || '无'}`)
-    lines.push(`· 待拍板：${row.decisions || '无'}`)
-    lines.push(`· 待验收：${row.acceptance || '无'}`)
-    lines.push('')
-  }
-  return lines.join('\n').trim()
-}
-
 function outlineBlock(outline) {
   const text = String(outline ?? '').trim()
   if (text === '') return ''
   return `**项目提纲**\n${text}`
 }
 
-function questionBodyLines(hit) {
+function questionBodyLines(hit, showOptions = true) {
   const lines = []
   if (hit?.text) lines.push(String(hit.text))
   for (const q of Array.isArray(hit?.questions) ? hit.questions : []) {
     const opts = Array.isArray(q.options) ? q.options.map((o, i) => `${i + 1}. ${o.label}${o.description ? `（${o.description}）` : ''}`) : []
     lines.push(`· ${q.question}`)
-    if (opts.length > 0) lines.push(opts.join('\n'))
+    if (showOptions && opts.length > 0) lines.push(opts.join('\n'))
     if (q.multiSelect) lines.push('（可多选：序号用逗号分隔，或直接回复文字）')
   }
   return lines
 }
 
 /** 待答提问段落（详情卡片与主动推送共用）。 */
-export function renderQuestionParts({ hit, sessionId, sessionName } = {}) {
+export function renderQuestionParts({ hit, sessionId, sessionName, showOptions = true } = {}) {
   if (!hit || hit.kind !== 'question') return []
   const lines = [`**待你回答** · ${hit.callId}`]
   if (sessionId) {
@@ -866,17 +888,37 @@ export function renderQuestionParts({ hit, sessionId, sessionName } = {}) {
     lines.push(`会话：${label}`)
   }
   if(hit.context) lines.push('**背景**\n'+hit.context)
-  lines.push(...questionBodyLines(hit))
+  lines.push(...questionBodyLines(hit, showOptions))
   if (hit.state === 'open') lines.push('模型还在跑、提问尚未挂起：现在点选/回复会先记下，等挂起后自动提交。')
   lines.push(`回复：答 ${sessionId || '<会话>'} ${hit.callId} <答案>（多题用 | 分隔）`)
   return lines
 }
 
-/** 选项按钮文案：短选项保留「答 <标签>」，长选项改用正文序号，完整标签仍随按钮值回传。 */
-function answerOptionLabel(label, index) {
-  const full = `答 ${label}`
-  // 飞书按钮文字上限 30 字；长路径等选项改用正文里的序号，完整标签仍随按钮值回传。
-  return full.length <= 30 ? full : `答 ${index}`
+// A native Feishu button is single-line. Use an entire bordered, clickable plain-text
+// row for long choices; the documented v1 interactive_container works from client 7.4.
+// https://open.feishu.cn/document/feishu-cards/card-components/containers/interactive-container.md
+function needsOptionRow(b) {
+  if (b?.value?.a !== 'ans') return false
+  const s = String(b.value.v?.[0] ?? '')
+  // Reserve room for the prefix, padding and two columns on a narrow screen.
+  return /[\r\n]/.test(s) || Array.from(s).reduce((w, ch) => w + (ch.codePointAt(0) > 255 ? 2 : 1), 0) > 12
+}
+
+function optionRow(button) {
+  const label = button.value.v[0]
+  // Some clients do not break a long ASCII word/URL. Insert soft break opportunities
+  // for presentation only; the opaque callback carries the original string verbatim.
+  const wrap = text => text.replace(/[!-~]{25,}/g, token => token.match(/.{1,12}/g).join('\u200b'))
+  const text = button.optionNumber + '. ' + wrap(label) + (button.optionDescription ? '\n' + wrap(button.optionDescription) : '')
+  return { tag: 'interactive_container', width: 'fill', height: 'auto', has_border: true, border_color: 'grey',
+    corner_radius: '6px', padding: '8px 12px 8px 12px', behaviors: [{ type: 'callback', value: button.value }],
+    elements: [{ tag: 'div', text: { tag: 'plain_text', content: text } }] }
+}
+
+function answerChoice(sessionId, hit, q, option, index) {
+  const label = String(option.label)
+  return { label: '答 ' + label, style: 'primary', optionNumber: index, optionDescription: String(option.description || ''),
+    value: { a: 'ans', s: sessionId, c: hit.callId, q: q.id, v: [label] } }
 }
 
 /** 主动推送提问时的按钮：只要该提问的选项按钮；没有选项时只留查看/刷新。 */
@@ -885,16 +927,13 @@ export function buildQuestionButtons(sessionId, hit) {
   if(hit?.questions?.length!==1 || hit.questions[0]?.multiSelect) return [{label:'填写回答',style:'primary',value:{a:'custom',s:sessionId,c:hit.callId}}]
   for (const q of Array.isArray(hit?.questions) ? hit.questions : []) {
     const options = Array.isArray(q.options) ? q.options : []
+    const hasLong = options.some(o => needsOptionRow({value:{a:"ans",v:[o?.label]}}))
     for (let oi = 0; oi < options.length; oi++) {
       const option = options[oi]
       const label = String(option?.label ?? '')
       if (label.trim() === '') continue
-      if (buttons.length >= 16) break
-      buttons.push({
-        label: answerOptionLabel(label, oi + 1),
-        style: 'primary',
-        value: { a: 'ans', s: sessionId, c: hit.callId, q: q.id, v: [label] },
-      })
+      if (!hasLong && buttons.length >= 16) break
+      buttons.push(answerChoice(sessionId, hit, q, option, oi + 1))
     }
     if (buttons.length >= 16) break
   }
@@ -906,12 +945,13 @@ export function buildQuestionButtons(sessionId, hit) {
 
 /** 待答提问主动推送卡片。 */
 export function buildQuestionCards({ sessionId, sessionName, hit }) {
-  const parts = [renderQuestionParts({ hit, sessionId, sessionName }).join('\n')]
+  const buttons = buildQuestionButtons(sessionId, hit)
+  const parts = [renderQuestionParts({ hit, sessionId, sessionName, showOptions: !buttons.some(needsOptionRow) }).join('\n')]
   return buildCards({
     title: `提问：${sessionName || sessionId}`.slice(0, 60),
     template: 'orange',
     parts,
-    buttons: buildQuestionButtons(sessionId, hit),
+    buttons,
   }).map(card => ({ ...card, _kind: 'question' }))
 }
 
@@ -956,11 +996,7 @@ export function buildDetailButtons({ sessionId, attention }) {
           const option = options[oi]
           const label = String(option?.label ?? '')
           if (label.trim() === '') continue
-          buttons.push({
-            label: answerOptionLabel(label, oi + 1),
-            style: 'primary',
-            value: { a: 'ans', s: sessionId, c: hit.callId, q: q.id, v: [label] },
-          })
+          buttons.push(answerChoice(sessionId, hit, q, option, oi + 1))
           if (buttons.length >= 18) break
         }
         if (buttons.length >= 18) break
@@ -1952,7 +1988,10 @@ export function createFeishuGateway(deps) {
     const reason = typeof event.data?.reason === 'string'
       ? event.data.reason
       : (typeof event.data?.reason?.kind === 'string' ? event.data.reason.kind : '')
-    const body = text !== '' ? text : (reason !== '' && reason !== 'completed' ? `（总管家这一轮结束了，原因：${reason}）` : '')
+    const prose = text !== '' ? text : (reason !== '' && reason !== 'completed' ? `（总管家这一轮结束了，原因：${reason}）` : '')
+    const footer=deps.orchestration?.footer?.(requestId)||''
+    const body=[prose,footer].filter(Boolean).join('\n\n')
+    if(entry.ownerBinding){const to=entry.ownerBinding,c=settingsOf();if(!c.enabled||to.appId!==c.appId||to.openId!==c.boundOpenId||to.chatId!==c.boundChatId||to.boundAt!==c.boundAt)return}
     if(entry.privateImageTo){
       const to=entry.privateImageTo, valid=()=>{const b=imageBinding(ledger.snapshot().settings);return b&&b.appId===to.appId&&b.openId===to.openId&&b.chatId===to.chatId&&b.boundAt===to.boundAt}
       if(valid())void withClient().then(c=>valid()&&c?sendRaw(c,to.openId,'text',JSON.stringify({text:(body||'本轮未返回文字，请查看会话详情。').slice(0,3000)}),{receiveIdType:'open_id'}):null).catch(()=>{})
@@ -1987,10 +2026,10 @@ export function createFeishuGateway(deps) {
     return new sdk.Client(base)
   }
 
-  async function sendRaw(client, chatId, msgType, content, { receiveIdType = 'chat_id' } = {}) {
+  async function sendRaw(client, chatId, msgType, content, { receiveIdType = 'chat_id', uuid } = {}) {
     const res = await client.im.message.create({
       params: { receive_id_type: receiveIdType },
-      data: { receive_id: chatId, msg_type: msgType, content },
+      data: { receive_id: chatId, msg_type: msgType, content, ...(uuid?{uuid}:{}) },
     })
     const code = res && typeof res === 'object' ? res.code : undefined
     if (typeof code === 'number' && code !== 0) {
@@ -2035,13 +2074,69 @@ export function createFeishuGateway(deps) {
     for (const [id,item] of pages) if (item.expires<Date.now()) pages.delete(id)
     while (pages.size>=40) pages.delete(pages.keys().next().value)
     const id=randomBytes(8).toString('hex')
-    pages.set(id,{...value,owner:settingsOf().boundOpenId,expires:Date.now()+3600000})
+    pages.set(id,{...value,scope:currentPrivateBinding(),expires:Date.now()+3600000})
     return id
+  }
+
+  function currentPrivateBinding(){
+    const c=settingsOf()
+    return {appId:c.appId,openId:c.boundOpenId,chatId:c.boundChatId,boundAt:c.boundAt,domain:c.domain}
+  }
+  function samePrivateBinding(to) {
+    const c=settingsOf()
+    return !!to&&!disposed&&c.enabled&&!!c.boundOpenId&&!!c.boundChatId&&c.appId===to.appId&&
+      c.boundOpenId===to.openId&&c.boundChatId===to.chatId&&c.boundAt===to.boundAt&&
+      (to.domain===undefined||c.domain===to.domain)
+  }
+  function hasReportScope({owner,watch,scope}){
+    const s=ledger.snapshot()
+    if(owner&&owner!==s.settings.stewardId)return false
+    if(!watch.every(id=>Object.hasOwn(s.watch||{},id)))return false
+    try{const access=getCtx()?.get?.('remoteAccess');return !access?.allows||scope.every(id=>access.allows({kind:'session',id})===true)}catch{return false}
+  }
+  async function sendSummaryPage(report,index,to,owner,watch,key=null,stillValid=()=>true){
+    const valid=()=>samePrivateBinding(to)&&stillValid()&&hasReportScope({owner,watch,scope:report.scope})
+    if(!valid())return {state:'scope'}
+    const client=await withClient()
+    if(!valid())return {state:'scope'}
+    if(!client)return {state:'not-sent'}
+    if(!key&&report.pages.length>1)key=remember({summaryReport:report,summaryOwner:owner,summaryWatch:watch})
+    const options={receiveIdType:'open_id',uuid:randomUUID()}
+    const content=JSON.stringify(feishuSummaryCard(report,index,key))
+    const resolveState=(id,fallback=false)=>({state:id?'sent':'unknown',fallback})
+    if(Buffer.byteLength(JSON.stringify({receive_id:to.openId,msg_type:'interactive',content,uuid:options.uuid}))<=MAX_CARD_BYTES){
+      try {return resolveState(await sendRaw(client,to.openId,'interactive',content,options))}
+      catch(err){if(!feishuCardRejected(err))return {state:'unknown'}}
+    }
+    // Only after a definite rejection (or local size check, before submission).
+    if(!valid())return {state:'scope'}
+    try{return resolveState(await sendRaw(client,to.openId,'text',JSON.stringify({text:feishuSummaryPlain(report,index,key)}),{...options,uuid:randomUUID()}),true)}
+    catch{return {state:'unknown',fallback:true}}
+  }
+  async function viewSummaryPage(key,index,to) {
+    const saved=typeof key==='string'?pages.get(key):null
+    if(!samePrivateBinding(to))return
+    const ok=saved&&saved.summaryReport&&samePrivateBinding(saved.scope)&&saved.expires>Date.now()&&
+       Number.isSafeInteger(index)&&!!saved.summaryReport.pages[index]
+    if(ok) {
+      const result=await sendSummaryPage(saved.summaryReport,index,saved.scope,saved.summaryOwner,saved.summaryWatch,key)
+      if(result.state!=='scope')return result
+    }
+    if(samePrivateBinding(to))await sendText(to.chatId,'汇总页已过期或范围变化，请在私聊发送「汇总」重新查看。')
+  }
+  async function sendSavedSummary(to){
+    if(!samePrivateBinding(to))return
+    const snap=await callOp('snapshot',{})
+    if(!samePrivateBinding(to))return
+    const current=new Set(flattenRows(snap.rows||[]).map(row=>row.sessionId))
+    const report=buildFeishuSummaryReport({...snap.summary,rows:(snap.summary?.rows||[]).filter(row=>current.has(row.sessionId))},{owner:snap.stewardId})
+    const watch=report.scope.filter(id=>Object.hasOwn(ledger.snapshot().watch||{},id))
+    return sendSummaryPage(report,0,to,ledger.snapshot().settings.stewardId,watch)
   }
 
   async function sendPage(client,chatId,cards,options,id,index) {
     const card=cards[index]
-    const actions=cards.at(-1).elements.filter(e=>e.tag==='action')
+    const actions=(card._optionRows?card:cards.at(-1)).elements.filter(e=>e.tag==='action')
     const payload=compactCard({...card,elements:[...card.elements.filter(e=>e.tag!=='action'),...actions]})
     delete payload._truncated
     if(cards.length>1) {
@@ -2054,18 +2149,21 @@ export function createFeishuGateway(deps) {
       }
       payload.elements.push({tag:'action',actions:buttons})
     }
-    try {
-      const content=JSON.stringify(payload)
-      // 飞书 30 KB 限制计算整个请求体，包含 JSON 二次转义、标题与按钮。
-      const bytes=Buffer.byteLength(JSON.stringify({receive_id:chatId,msg_type:'interactive',content}))
-      if(bytes>MAX_CARD_BYTES) throw Error('卡片超过安全字节预算，改用续读')
-      await sendRaw(client,chatId,'interactive',content,options)
-      return {count:1,fallback:false}
-    } catch(err) {
-      const text=cardsPlainText(cards.slice(index))
-      await sendPlainPage(client,chatId,text,options,0)
-      return {count:1,fallback:true,error:cleanError(err)}
+    const content=JSON.stringify(payload)
+    // 飞书 30 KB 限制计算整个请求体，包含 JSON 二次转义、标题与按钮。
+    const bytes=Buffer.byteLength(JSON.stringify({receive_id:chatId,msg_type:'interactive',content}))
+    let cause='卡片超过安全字节预算，改用续读'
+    if(bytes<=MAX_CARD_BYTES){
+      try{
+        const id=await sendRaw(client,chatId,'interactive',content,options)
+        if(!id)throw Error('飞书未确认卡片是否发送；未重复发送')
+        return {count:1,fallback:false}
+      }catch(err){if(!feishuCardRejected(err))throw err;cause='飞书明确拒绝卡片格式'}
     }
+    const text=(card._optionRows?'无法显示完整的可点选项，以下改用文字回答。\n':'')+cardsPlainText(cards.slice(index))
+    const receipt=await sendPlainPage(client,chatId,text,options,0)
+    if(!receipt)throw Error('飞书未确认文字是否发送；未重复发送')
+    return {count:1,fallback:true,error:cause}
   }
 
   async function sendPlainPage(client,chatId,text,options,start) {
@@ -2202,8 +2300,8 @@ export function createFeishuGateway(deps) {
     if (next) parts.push('**下一项 · ' + formatTime(next.at) + '**\n' + formatReplyText(next.text))
     const outline = outlineBlock(snap.stewardOutline)
     if (outline) parts.push(outline)
-    const sum = summaryBlock(snap.summary, snap.stewardId)
-    if (sum) parts.push(sum)
+    const summaryGlance=feishuSummaryGlance(snap.summary,snap.stewardId)
+    if(summaryGlance)parts.push('**常用会话汇总**\n'+summaryGlance+'\n点「汇总」查看完整会话进展。')
     const listLines = ['**常用会话**']
     rows.forEach((row, index) => listLines.push(rowLine(row, index + 1)))
     parts.push(listLines.join('\n'))
@@ -2238,23 +2336,96 @@ export function createFeishuGateway(deps) {
     return { start, page: rows.slice(start,start+6), buttons }
   }
 
-  async function renderListCards(offset) {
-    const snap = await callOp('snapshot', {})
-    const rows = workRows(snap)
-    const { start, page, buttons } = pageOf(rows, offset, 'list')
-    const lines = ['**常用会话 · ' + rows.length + '**']
-    page.forEach((row, index) => lines.push(rowLine(row, start+index+1)))
-    if (rows.length === 0) lines.push('常用名单还是空的。')
-    lines.push('发送「看 <序号或名称>」查看详情。')
-    return buildCards({ title: '常用会话', template: 'blue', parts: lines, buttons: [...buttons, { label: '刷新面板', style: 'primary', value: { a: 'panel' } }, { label: '汇总', value: { a: 'summary' } }] })
+  const listScopes=new Map(), viewChoices=new Map()
+  let latestList=null
+  const scopeTtl=10*60*1000
+  const privateView=ctx=>{
+    const to=currentPrivateBinding()
+    if(!samePrivateBinding(to)||!ctx||ctx.openId!==to.openId||ctx.chatId!==to.chatId)return null
+    return to
+  }
+  const matchesScope=(entry,to,snap)=>entry&&samePrivateBinding(entry.to)&&entry.to.chatId===to.chatId&&entry.to.openId===to.openId&&entry.owner===snap.stewardId
+  const scopeLive=(entry,to,snap)=>matchesScope(entry,to,snap)&&entry.until>Date.now()
+  function rememberScope(map,entry){
+    const now=Date.now()
+    for(const [key,v] of map)if(v.until<=now)map.delete(key)
+    while(map.size>=12)map.delete(map.keys().next().value)
+    const key=randomBytes(6).toString('hex')
+    const saved={...entry,until:now+scopeTtl,key}
+    map.set(key,saved);return saved
+  }
+  async function sendViewCards(to,cards){
+    if(!cards.length||!samePrivateBinding(to))return
+    const client=await withClient()
+    if(client&&samePrivateBinding(to))return sendCards(client,to.chatId,cards)
+  }
+  async function deliverView(to,id,full,snap){
+    if(!samePrivateBinding(to))return
+    snap=snap||await callOp('snapshot',{})
+    if(!samePrivateBinding(to))return
+    if(!targetsOf(snap.rows,snap.stewardId).some(e=>e.row.sessionId===id))
+      return sendText(to.chatId,'该会话已不在可查看范围。发送「列表」查看当前常用会话。')
+    const cards=await renderDetailCards(id,{snapshot:snap,full:full===true})
+    return sendViewCards(to,cards)
+  }
+  const shortLabel=(s,n=82)=>Array.from(String(s||'').replace(/[\r\n\t]/g,' ').replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g,'')).slice(0,n).join('')
+  const choiceName=e=>shortLabel(e.row.alias||e.row.title||e.row.display||e.row.label||'未命名会话')
+  const choiceHint=e=>shortLabel(e.parent?'子会话 · '+(e.parent.display||e.parent.alias||e.parent.title||'上级会话'):e.row.tag||'常用会话',36)
+  async function askWhichView(to,snap,entries,full){
+    // Limit candidates and give distinct fingerprints when visible labels are identical.
+    if(entries.length>18)return sendText(to.chatId,'有 '+entries.length+' 个匹配。没有打开任何会话，请补充名称关键词、标签或完整会话 ID。')
+    const saved=rememberScope(viewChoices,{to,owner:snap.stewardId,ids:entries.map(e=>e.row.sessionId),names:entries.map(choiceName),hints:entries.map(choiceHint),full})
+    return showViewChoices(to,saved,0)
+  }
+  async function showViewChoices(to,saved,offset){
+    if(!samePrivateBinding(to))return
+    const start=Number.isSafeInteger(offset)&&offset>=0&&offset%4===0&&offset<saved.ids.length?offset:0
+    const subset=saved.ids.slice(start,start+4)
+    const lines=subset.map((id,i)=>{
+      const n=start+i
+      return (n+1)+'. '+saved.names[n]+' · '+saved.hints[n]+' · '+shortLabel(id.slice(-8),10)
+    })
+    const buttons=subset.map((_,i)=>({label:'查看 '+(start+i+1),value:{a:'viewPick',key:saved.key,n:start+i+1}}))
+    if(start)buttons.push({label:'上页候选',value:{a:'viewChoices',key:saved.key,offset:start-4}})
+    if(start+4<saved.ids.length)buttons.push({label:'下页候选',value:{a:'viewChoices',key:saved.key,offset:start+4}})
+    const cards=buildCards({title:'匹配到多个会话，你想看哪一个？',template:'blue',
+      parts:[lines.join('\n'),'点数字，或发送「看 选择 '+saved.key+' '+(start+1)+'」。选择 10 分钟有效。'],buttons})
+    // Candidate labels are not markup.
+    for(const card of cards)for(let i=0;i<card.elements.length;i++)if(card.elements[i].tag==='markdown'){
+      card.elements[i]={tag:'div',text:{tag:'plain_text',content:card.elements[i].content}}
+    }
+    return sendViewCards(to,cards)
+  }
+  async function selectView(ctx,key,index,offset){
+    const to=privateView(ctx);if(!to)return
+    const saved=viewChoices.get(key),snap=await callOp('snapshot',{})
+    if(!samePrivateBinding(to))return
+    if(!scopeLive(saved,to,snap))return sendText(to.chatId,'会话选项已过期。请重新发送「看 <关键词>」。')
+    if(offset!==undefined){
+      const current=new Set(targetsOf(snap.rows,snap.stewardId).map(e=>e.row.sessionId))
+      if(saved.ids.some(id=>!current.has(id)))return sendText(to.chatId,'会话范围已变化。请重新发送「看 <关键词>」。')
+      return showViewChoices(to,saved,offset)
+    }
+    const id=Number.isSafeInteger(index)&&index>0?saved.ids[index-1]:null
+    if(!id)return sendText(to.chatId,'这个选项编号不存在。')
+    return deliverView(to,id,saved.full,snap)
   }
 
-  async function renderSummaryCards(offset) {
+  async function renderListCards(offset,to,key) {
     const snap = await callOp('snapshot', {})
-    const { page, buttons } = pageOf((snap.summary?.rows || []).filter(r=>r.sessionId !== snap.stewardId),offset,'summary')
-    const sum = summaryBlock({...snap.summary, rows:page}, snap.stewardId)
-    const parts = sum !== '' ? sum.split(/\n(?=\*\*)/) : ['还没有生成过汇总。发送「生成汇总」让模型生成一次。']
-    return buildCards({ title: '常用会话汇总', template: 'blue', parts, buttons: [...buttons, { label: '刷新面板', value: { a: 'panel' } }, { label: '常用列表', value: { a: 'list' } }] })
+    if(!samePrivateBinding(to))return []
+    const rows = workRows(snap), byId=new Map(rows.map(row=>[row.sessionId,row]))
+    const old=listScopes.get(key)
+    if(key&&!scopeLive(old,to,snap))return buildCards({title:'列表已过期',parts:['发送「列表」刷新会话和序号。']})
+    const saved=old||rememberScope(listScopes,{to,owner:snap.stewardId,ids:rows.map(r=>r.sessionId)})
+    const { start, page, buttons } = pageOf(saved.ids, offset, 'list')
+    latestList=saved
+    for(const b of buttons)b.value.key=saved.key
+    const lines = ['**常用会话 · ' + saved.ids.length + '**']
+    page.forEach((id, index) => {const n=start+index+1,row=byId.get(id);lines.push(row?rowLine(row,n):n+'. 已不在当前常用范围')})
+    if (saved.ids.length === 0) lines.push('常用名单还是空的。')
+    lines.push('发送「看 <序号、名称或描述>」查看详情。序号沿用这份列表，10 分钟有效。')
+    return buildCards({ title: '常用会话', template: 'blue', parts: lines, buttons: [...buttons, { label: '刷新面板', style: 'primary', value: { a: 'panel' } }, { label: '汇总', value: { a: 'summary' } }] })
   }
 
   async function renderOutlineCards() {
@@ -2263,13 +2434,14 @@ export function createFeishuGateway(deps) {
     return buildCards({ title: '项目提纲', template: 'blue', parts: [outline !== '' ? outline : '还没有生成项目提纲。'], buttons: [{ label: '刷新面板', value: { a: 'panel' } }] })
   }
 
-  async function renderDetailCards(sessionId, { snapshot } = {}) {
+  async function renderDetailCards(sessionId, { snapshot, full=false } = {}) {
     const snap = snapshot || await callOp('snapshot', {})
     const rows = Array.isArray(snap.rows) ? snap.rows : []
-    const row = flattenRows(rows).find((item) => item.sessionId === sessionId)
+    const row = targetsOf(rows,snap.stewardId).find(e=>e.row.sessionId===sessionId)?.row
     const detail = await callOp('detail', {sessionId,recentChat:true,includeTools:false})
     const name = [row?.alias,row?.title,row?.display,row?.label].find(v=>v && v!==sessionId) || '未命名会话'
     const parts = renderDetailParts(detail, { name:tagged(row?.tag,name), outline: detail.outline })
+    if(full)parts.unshift('飞书只展示最近 5 条助手回复及对应上文，工具细节请打开总管家完整面板。')
     const buttons = buildDetailButtons({ sessionId, attention: [] })
     if(snap.inbox?.length) buttons.unshift({label:'查看待答',value:{a:'inbox'}})
     return buildCards({ title: `会话：${name}`.slice(0, 60), template: 'blue', parts, buttons })
@@ -2291,9 +2463,18 @@ export function createFeishuGateway(deps) {
     images:deps.images,settings:()=>ledger.snapshot().settings,client:withClient,live:isCurrent,
     snapshot:()=>callOp('snapshot',{}),
     reply:async (to,text,valid)=>{const c=await withClient();if(c&&valid())await sendRaw(c,to,'text',JSON.stringify({text}),{receiveIdType:'open_id'})},
-    watchRequest:(sid,id,to)=>{relayStewardId=sid;pruneRelays(Date.now());replyRelays.set(id,{chatId:to.chatId,privateImageTo:to,at:Date.now(),active:false,assistant:''})}
+    watchRequest:(sid,id,to,caption,source)=>{if(caption)deps.orchestration?.remember(id,{text:caption,sourceId:'feishu-image:'+source,to});relayStewardId=sid;pruneRelays(Date.now());replyRelays.set(id,{chatId:to.chatId,privateImageTo:to,at:Date.now(),active:false,assistant:''})}
   })
   const received = new Map()
+  function seenMessage(id){
+    if(!id)return false
+    const now=Date.now()
+    for(const [key,expiry] of received)if(expiry<now)received.delete(key)
+    if(received.has(id))return true
+    while(received.size>=4096)received.delete(received.keys().next().value)
+    received.set(id,now+600000)
+    return false
+  }
   async function handleInbound(data, gen) {
     if (!isCurrent(gen)) return
     const openId = String(data?.sender?.sender_id?.open_id ?? '').trim()
@@ -2313,6 +2494,18 @@ export function createFeishuGateway(deps) {
     if (text === '') return
     const cfg = settingsOf()
     const parsed = parseCommand(text)
+
+    // 绑定飞书是私有控制面。已绑定用户在群里 @ 也不读资料、不执行动作、
+    // 不把普通对话传给总管家。群里最多给不含任何私有资料的提示。
+    if(chatType!=='p2p'){
+      if(chatType!=='group'||!chatId||parsed.cmd==='supervisor.models')return
+      if((cfg.boundOpenId&&openId===cfg.boundOpenId)||(!cfg.boundOpenId&&['bind','help'].includes(parsed.cmd))){
+        if(message.message_id&&seenMessage('group:'+message.message_id))return
+        await sendText(chatId,'请在飞书私聊机器人查看或操作总管家。').catch(()=>{})
+      }
+      return
+    }
+    if(!chatId)return
 
     // 未绑定：只接受绑定码
     if (!cfg.boundOpenId) {
@@ -2339,22 +2532,24 @@ export function createFeishuGateway(deps) {
     }
     // 已绑定：只认绑定的 open_id
     if (openId !== cfg.boundOpenId) return
-    if (message.message_id) {
-      const now = Date.now()
-      for (const [id, expiry] of received) if (expiry < now) received.delete(id)
-      if (received.has(message.message_id)) return
-      received.set(message.message_id, now + 600000)
-    }
-    // 私聊里顺手同步 chatId（用户可能换了会话窗口）；群聊不覆盖，避免面板内容被推到群里
-    if (chatType !== 'group' && chatId && chatId !== cfg.boundChatId) {
-      try { await writeSettings({ boundChatId: chatId }) } catch { /* 忽略 */ }
+    if(message.message_id&&seenMessage('dm:'+message.message_id))return
+    // 只允许真实私聊同步 chatId。续读仍要求创建时的原 app / 会话 / 绑定代次。
+    if (chatId !== cfg.boundChatId) {
+      try { await writeSettings({ boundChatId: chatId }) } catch { return }
     }
     if (text.startsWith('续读 ')) {
-      const item=pages.get(text.slice(3).trim())
-      if(!item?.text || item.owner!==openId || item.expires<Date.now()) return sendText(chatId,'续读已过期，请重新请求。')
-      return sendPlainPage(await withClient(),openId,item.text,{receiveIdType:'open_id'},item.start)
+      const [id,num,...tail]=text.slice(3).trim().split(/\s+/)
+      if(tail.length)return
+      const item=pages.get(id),to=currentPrivateBinding()
+      if(!samePrivateBinding(to)||to.chatId!==chatId||to.openId!==openId)return
+      if(item?.summaryReport||num!==undefined){
+        return viewSummaryPage(id,num===undefined?0:/^[1-9]\d{0,4}$/.test(num)?Number(num)-1:-1,to)
+      }
+      if(!item?.text||!samePrivateBinding(item.scope)||item.expires<Date.now())return sendText(chatId,'续读已过期，请重新请求。')
+      const client=await withClient()
+      if(client&&samePrivateBinding(item.scope))return sendPlainPage(client,openId,item.text,{receiveIdType:'open_id'},item.start)
+      return
     }
-    if(parsed.cmd==='supervisor.models'&&chatType!=='p2p')return
     const started=performance.now(), created=Number(message.create_time), lag=Date.now()-created
     if(created>0 && lag>=0 && lag<86400000)deps.perfStats?.note('feishuArrivalLag',lag)
     try{await runCommand(parsed, { openId, chatId, chatType, messageId: message.message_id })}
@@ -2369,7 +2564,17 @@ export function createFeishuGateway(deps) {
       }
     }
     const privateRecipient=()=>{const c=settingsOf();return ctx.chatType==='p2p'&&ctx.openId===c.boundOpenId&&chatId===c.boundChatId?{openId:c.boundOpenId,chatId,appId:c.appId,boundAt:c.boundAt}:null}
-    const reportRequest=(s,text)=>{const to=privateRecipient();if(!to||!deps.reports)return {text};const q=parseReport(text);const requestId=deps.reports.issue(s,{to,expected:q.expected});if(!requestId&&q.expected)throw Error('不能授权此会话交付报告');return {...q,requestId}}
+    const reportRequest=(s,text)=>{
+      const to=privateRecipient(), q=parseReport(text)
+      if(q.query){
+        if(!to||!deps.reports?.prepare)throw Error('请在已绑定的飞书私聊使用报告检索')
+        return deps.reports.prepare(s,text,to,ctx.messageId)
+      }
+      if(!to||!deps.reports)return {text}
+      const requestId=deps.reports.issue(s,{to,expected:q.expected})
+      if(!requestId&&q.expected)throw Error('不能授权此会话交付报告')
+      return {...q,requestId}
+    }
     const forwardToSteward = async (text, { mode = 'queue' } = {}) => {
       const value = String(text ?? '').trim()
       if (value === '') return
@@ -2386,12 +2591,12 @@ export function createFeishuGateway(deps) {
       const busyState=controller?.state?readReplyState('feishuBusy:'+stewardId,s=>controller.state({sessionId:stewardId},s),180)
         :Promise.resolve({value:{running:stewardRow?.running===true||stewardRow?.status==='working'}})
       relayStewardId = stewardId
-      const delivery=reportRequest(stewardId,value)
+      const request=reportRequest(stewardId,value),delivery=request?.then?await request:request
       const requestId = delivery.requestId || (ctx.messageId ? 'steward-feishu-'+ctx.messageId : `steward-feishu-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`)
       pruneRelays(Date.now())
-      replyRelays.set(requestId, { chatId, at: Date.now(), active: false, assistant: '' })
+      replyRelays.set(requestId, { chatId, ownerBinding:currentOwner, at: Date.now(), active: false, assistant: '' })
       try {
-        const result=await callOp('ask', { sessionId: stewardId, text: delivery.text, mode, requestId },{privateOwner:currentOwner,routingId:ctx.messageId?'feishu:'+ctx.messageId:requestId,explicitReport:!!delivery.expected})
+        const result=await callOp('ask', { sessionId: stewardId, text: delivery.text, mode, requestId },{privateOwner:currentOwner,routingId:ctx.messageId?'feishu:'+ctx.messageId:requestId,explicitReport:!!(delivery.expected||delivery.query)})
         if(result?.delegation||result?.statusReply){if(result.status!=='reserved')deps.reports?.drop?.(delivery.requestId);replyRelays.delete(requestId);await reply(result.message);return}
       } catch (err) {
         replyRelays.delete(requestId)
@@ -2465,16 +2670,15 @@ export function createFeishuGateway(deps) {
           await deliverCards(chatId, await renderPanelCards())
           return
         case 'list':
-          await deliverCards(chatId, await renderListCards())
+          {const to=privateView(ctx);if(to)await sendViewCards(to,await renderListCards(0,to))}
           return
         case 'summary':
-          await deliverCards(chatId, await renderSummaryCards())
+          await sendSavedSummary(privateRecipient())
           return
         case 'summary.generate': {
-          await reply('正在让模型生成汇总，稍候…')
-          const value = await callOp('summary', parsed.force ? {force:true} : {})
-          await deliverCards(chatId, await renderSummaryCards())
-          if (!value) await reply('汇总为空。')
+          const to=privateRecipient();if(!to){await reply('请在已绑定的飞书私聊生成汇总。');return}
+          const ticket=await callOp('summary.enqueue',{force:parsed.force===true},{privateOwner:to})
+          await reply(ticket.message)
           return
         }
         case 'outline':
@@ -2484,14 +2688,20 @@ export function createFeishuGateway(deps) {
           await sendOverview(chatId)
           return
         case 'view': {
-          const snap = await callOp('snapshot', {})
-          const row = resolveSessionArg(workRows(snap), parsed.args[0])
-          if (!row) {
-            await reply('找不到这个会话。发送「列表」看序号，或用会话 id。')
-            return
-          }
-          await deliverCards(chatId, await renderDetailCards(row.sessionId, {snapshot:snap}))
-          return
+          const to=privateView(ctx);if(!to)return
+          const arg=String(parsed.args[0]||'').trim(),pick=/^选择\s+([a-f0-9]{12})\s+([1-9]\d?)$/.exec(arg)
+          if(pick)return selectView(ctx,pick[1],Number(pick[2]))
+          if(!arg)return reply('发「看 <列表序号、名称、完整 ID 或描述>」，例如「看 7」或「看负责排版验收的助手」。')
+          const snap=await callOp('snapshot',{})
+          if(!samePrivateBinding(to))return
+          if(ordinalOf(arg)!==null&&latestList&&samePrivateBinding(latestList.to)&&!scopeLive(latestList,to,snap))
+            return reply('上次列表的序号已过期。请先发送「列表」刷新。')
+          const numbers=scopeLive(latestList,to,snap)?latestList.ids:workRows(snap).map(r=>r.sessionId)
+          const result=resolveView(targetsOf(snap.rows,snap.stewardId),arg,{numbers,receipts:deps.images?.recentAccepted?.(to)})
+          if(result.mode==='one')return deliverView(to,result.entry.row.sessionId,parsed.full,snap)
+          if(result.mode==='many')return askWhichView(to,snap,result.entries,parsed.full===true)
+          if(result.reason==='images')return reply('没有找到符合描述且有近期接收图片回执的会话。可以换个描述，或直接发会话名称。')
+          return reply(result.reason==='ordinal'?'这个序号不在当前常用列表。发送「列表」刷新。':'找不到可查看且匹配的会话。可换个关键词、完整名称，或发送「列表」查看范围。')
         }
         case 'ask': {
           const [sessionArg, message] = parsed.args
@@ -2499,7 +2709,7 @@ export function createFeishuGateway(deps) {
           const row = resolveSessionArg(workRows(snap), sessionArg)
           if (!row) { await reply('找不到这个会话。格式：问 <会话> <内容>'); return }
           if (!message || message.trim() === '') { await reply('格式：问 <会话> <内容>'); return }
-          const delivery=reportRequest(row.sessionId,message)
+          const request=reportRequest(row.sessionId,message),delivery=request?.then?await request:request
           const result=await callOp('ask', { sessionId: row.sessionId, text: delivery.text, mode: 'queue', ...(delivery.requestId?{requestId:delivery.requestId}:{}) },{privateOwner:privateRecipient(),routingId:ctx.messageId?'feishu:'+ctx.messageId:''})
           if(result?.delegation||result?.statusReply){await reply(result.message);return}
           await reply(`已发送给 ${row.display || row.sessionId}。`)
@@ -2635,6 +2845,8 @@ export function createFeishuGateway(deps) {
     }
     if (!value || typeof value !== 'object') return {}
     const chatId = String(data?.context?.open_chat_id ?? data?.context?.openChatId ?? cfg.boundChatId ?? '').trim()
+    // A forwarded answer card is not an authorization to answer from another chat.
+    if (value.a==='ans' && cfg.boundChatId && chatId!==cfg.boundChatId) return {}
     const ctxName = String(data?.operator?.name ?? '').trim()
     if (value.a === 'submit' || value.a==='customSubmit') {
       const text = String(data?.action?.form_value?.instruction || '').trim()
@@ -2697,8 +2909,15 @@ export function createFeishuGateway(deps) {
           return
         }
         case 'force':
-          await runCommand({cmd:'summary.generate',force:true,args:[]},{...ctx,chatId})
+          if(!ctx.privateContext||ctx.chatId!==chatId)return
+          await runCommand({cmd:'summary.generate',force:true,args:[]},{...ctx,chatId,chatType:'p2p'})
           return
+        case 'summaryPage': {
+          if(!ctx.privateContext||ctx.chatId!==chatId)return
+          const to=currentPrivateBinding()
+          if(to.openId===ctx.openId)await viewSummaryPage(value.key,value.index,to)
+          return
+        }
         case 'createSession': {
           const bound=settingsOf()
           const card=creationCards.get(value.nonce)
@@ -2719,11 +2938,12 @@ export function createFeishuGateway(deps) {
         }
         case 'page': {
           const item=pages.get(value.id)
-          if(!item?.cards || item.owner!==ctx.openId || item.expires<Date.now() || !Number.isSafeInteger(value.page) || !item.cards[value.page]) {
+          if(!item?.cards || !ctx.privateContext || !samePrivateBinding(item.scope) || item.scope.openId!==ctx.openId || item.expires<Date.now() || !Number.isSafeInteger(value.page) || !item.cards[value.page]) {
             await sendText(chatId,'页面已过期，请重新打开。')
             return
           }
-          await sendPage(await withClient(),ctx.openId,item.cards,{receiveIdType:'open_id'},value.id,value.page)
+          const client=await withClient()
+          if(client&&samePrivateBinding(item.scope))await sendPage(client,ctx.openId,item.cards,{receiveIdType:'open_id'},value.id,value.page)
           return
         }
         case 'custom': {
@@ -2780,15 +3000,22 @@ export function createFeishuGateway(deps) {
           await deliverCards(chatId, await renderPanelCards())
           return
         case 'list':
-          await deliverCards(chatId, await renderListCards(value.offset))
+          {const to=ctx.privateContext&&privateView(ctx);if(to)await sendViewCards(to,await renderListCards(value.offset,to,value.key))}
           return
         case 'summary':
-          await deliverCards(chatId, await renderSummaryCards(value.offset))
+          if(ctx.privateContext&&ctx.chatId===chatId&&ctx.openId===settingsOf().boundOpenId)await sendSavedSummary(currentPrivateBinding())
           return
-        case 'view':
-          if (typeof value.s !== 'string' || value.s === '') return
-          await deliverCards(chatId, await renderDetailCards(value.s, { includeTools: value.full === true }))
+        case 'viewPick':
+          if(ctx.privateContext)return selectView(ctx,value.key,value.n)
           return
+        case 'viewChoices':
+          if(ctx.privateContext)return selectView(ctx,value.key,null,value.offset)
+          return
+        case 'view': {
+          const to=ctx.privateContext&&privateView(ctx)
+          if(to&&typeof value.s==='string'&&value.s)return deliverView(to,value.s,value.full)
+          return
+        }
         case 'ans': {
           if (typeof value.s !== 'string' || typeof value.c !== 'string') return
           const answers = [{ id: String(value.q ?? ''), selected: (Array.isArray(value.v) ? value.v : [String(value.v ?? '')]).map(String) }]
@@ -2886,16 +3113,18 @@ export function createFeishuGateway(deps) {
     })
   }
 
-  async function pushCompletions(items) {
+  async function pushCompletions(items,recipient=undefined) {
+    const bound=()=>{const c=settingsOf();return recipient===undefined || (!!recipient && c.enabled && c.boundOpenId===recipient.openId && c.boundChatId===recipient.chatId && c.appId===recipient.appId && c.boundAt===recipient.boundAt)}
+    if(!bound())return
     const assistants=items.filter(i=>i.tag==='管家助手')
     if(assistants.length && assistants.length!==items.length) {
-      await Promise.all([pushCompletions(assistants),pushCompletions(items.filter(i=>i.tag!=='管家助手'))])
+      await Promise.all([pushCompletions(assistants,recipient),pushCompletions(items.filter(i=>i.tag!=='管家助手'),recipient)])
       return
     }
     const cfg = settingsOf()
     if (disposed || !cfg.enabled || !cfg.boundOpenId || !items.length) return
     const client = await withClient()
-    if (!client || disposed || settingsOf().boundOpenId !== cfg.boundOpenId) return
+    if (!client || disposed || !bound() || settingsOf().boundOpenId !== cfg.boundOpenId) return
     const buttons = []
     const parts = [...items].sort(byTag).map(({ sessionId, label, reply, reason, investigation }, i) => {
       const name = label && label !== sessionId ? label : '子会话 ' + (i + 1)
@@ -2933,18 +3162,45 @@ export function createFeishuGateway(deps) {
     push,
     async sendOwnerImage(to,data,valid,uuid){return sendPrivateImage({client:await withClient(),to,data,valid,uuid,current:()=>imageBinding(ledger.snapshot().settings)})},
     async sendReportFile(to,name,data,valid){
-      const same=()=>valid() && settingsOf().enabled && settingsOf().boundOpenId===to.openId && settingsOf().boundChatId===to.chatId && settingsOf().appId===to.appId
+      const binding={...to,boundAt:to.boundAt??settingsOf().boundAt}
+      const same=()=>valid()&&samePrivateBinding(binding)
       if(!same())throw Error('绑定已变更')
       const client=await withClient();if(!same()||!client?.im?.file?.create)throw Error('飞书文件接口不可用')
       const res=await client.im.file.create({data:{file_type:'stream',file_name:name,file:data}})
       const key=res?.data?.file_key??res?.file_key
-      if((res?.code!==undefined&&res.code!==0)||typeof key!=='string'||!key||!same())throw Error('文件上传未确认')
-      if(!await sendRaw(client,to.openId,'file',JSON.stringify({file_key:key}),{receiveIdType:'open_id'}))throw Error('发送回执缺少 message_id')
+      if((res?.code!==undefined&&res.code!==0)||!validReceiptId(key)||!same())throw Error('文件上传未确认')
+      // For report attachments, require the SDK's success code and an opaque message ID.
+      const sent=await client.im.message.create({params:{receive_id_type:'open_id'},data:{receive_id:to.openId,msg_type:'file',content:JSON.stringify({file_key:key})}})
+      const id=sent?.data?.message_id
+      if(sent?.code!==0||!validReceiptId(id))throw Error('附件未获得有效的飞书文件消息回执')
+      return id
     },
-    async notifyModel(text,recipient){
-      const c=settingsOf();if(!recipient||!c.enabled||c.boundOpenId!==recipient.openId||c.appId!==recipient.appId||c.boundChatId!==recipient.chatId||c.boundAt!==recipient.boundAt)return
-      const client=await withClient();const latest=settingsOf()
-      if(client&&latest.enabled&&latest.boundOpenId===recipient.openId&&latest.appId===recipient.appId&&latest.boundChatId===recipient.chatId&&latest.boundAt===recipient.boundAt)await sendRaw(client,recipient.openId,'text',JSON.stringify({text}),{receiveIdType:'open_id'})
+    async notifyReportSafety(text,to,stillValid=()=>true){
+      const valid=()=>samePrivateBinding(to)&&stillValid()
+      if(!valid())return {state:'scope'}
+      const client=await withClient();if(!client||!valid())return {state:valid()?'not-sent':'scope'}
+      try{
+        const v=await client.im.message.create({params:{receive_id_type:'open_id'},data:{receive_id:to.openId,msg_type:'text',content:JSON.stringify({text})}})
+        return {state:v?.code===0&&validReceiptId(v.data?.message_id)?'sent':'unknown'}
+      }catch{return {state:'unknown'}}
+    },
+    async notifyOrchestration(text,to){
+      const valid=()=>samePrivateBinding(to)
+      if(!valid())return {state:'scope'}
+      const client=await withClient();if(!client||!valid())return {state:valid()?'not-sent':'scope'}
+      try{const id=await sendRaw(client,to.openId,'text',JSON.stringify({text}),{receiveIdType:'open_id'});return {state:id?'sent':'unknown'}}catch{return {state:'unknown'}}
+    },
+    async notifySummary({id,report,owner,to,stillValid}){
+      if(!samePrivateBinding(to))return {state:'scope'}
+      const view=buildFeishuSummaryReport(report,{id,owner})
+      return sendSummaryPage(view,0,to,owner,view.scope,null,stillValid)
+    },
+    async notifyModel(text,to){
+      const valid=()=>{const c=settingsOf();return !!(to&&c.enabled&&to.openId===c.boundOpenId&&to.chatId===c.boundChatId&&to.appId===c.appId&&to.boundAt===c.boundAt)}
+      if(!valid())return {state:'scope'}
+      const client=await withClient();if(!client||!valid())return {state:valid()?'not-sent':'scope'}
+      const id=await sendRaw(client,to.openId,'text',JSON.stringify({text}),{receiveIdType:'open_id'})
+      return {state:id?'sent':'unknown'}
     },
     async pushTestReceipt(answer) {
       const owner=settingsOf().boundOpenId

@@ -22,7 +22,7 @@ function fixture(root){
   }
   const getCtx=()=>({get:key=>services[key]})
   const deps={getCtx,ledger,confirms:createConfirmsStub(),getStewardId:()=>ledger.state.settings.stewardId}
-  const reports=createReports({...deps,sendFile:async(to,name,bytes,valid)=>{assert.ok(valid());sent.push({to,name,bytes})}})
+  const reports=createReports({...deps,sendFile:async(to,name,bytes,valid)=>{assert.ok(valid());sent.push({to,name,bytes});return 'report-fixture-'+sent.length}})
   const models=createSupervisorModels({...deps,notify:(...args)=>notifications.push(args)})
   createRoute({...deps,reports,models})()
   async function call(op,body){return (await http(new Request('https://test.invalid/api/steward',{method:'POST',body:JSON.stringify({op,body})}))).json()}
@@ -79,6 +79,95 @@ test('fresh native subagent is bound through its real tool invocation and first 
     emit('turn/start',{turn:1});emit('user/message',{source:{kind:'agent-message',senderSessionId:'super'}});emit('deliverables/presented',{turn:1,callId:'call',files:[{path:file}]});await emit('turn/end',{turn:1,reason:{kind:'completed'}});assert.equal(f.sent.length,trusted?1:0)
   }
 })
+
+test('natural lookup refuses ambiguous catalogs, changed, sensitive, mixed manifests, and wrong binding',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-scope-'));t.after(()=>fs.rm(root,{recursive:true,force:true}))
+ const dir=path.join(root,'reports');await fs.mkdir(dir)
+ const a=path.join(dir,'验收绿舟.md'),b=path.join(dir,'验收蓝舟.md'),other=path.join(root,'private-notes.md')
+ await fs.writeFile(a,'initial');await fs.writeFile(b,'second');await fs.writeFile(other,'other')
+ await fs.link(a,path.join(dir,'copied.md'))
+ assert.throws(()=>parseReport('/reports'),/示例/)
+ const f=fixture(root)
+ await assert.rejects(()=>f.reports.prepare('helper','/reports 绿舟验收报告'),/没有找到/,'hard-linked source excluded')
+ await fs.unlink(path.join(dir,'copied.md'))
+ await assert.rejects(()=>f.reports.prepare('helper','/reports 把验收报告给我'),/多份/)
+ for(const [i,reason] of ['substitution','secret','outside','multi','binding','text','mixed','failed'].entries()){
+   await fs.writeFile(a,reason==='secret'?'token=only-a-synthetic-marker':'initial');const env=fixture(root)
+   const q=await env.reports.prepare('helper','/reports 请把绿舟验收报告发给我',from,'msg-'+i)
+   enter(env,'helper',q.requestId)
+   if(reason==='substitution')await fs.writeFile(a,'changed bytes after authorization')
+   if(reason==='binding')env.ledger.state.settings.feishu.boundAt='other'
+   if(reason==='mixed')env.emit(env.reports,'helper','user/message',{source:{kind:'user',rpcId:'different'}})
+   if(reason==='text')env.emit(env.reports,'helper','assistant/message',{content:a})
+   else if(reason==='multi')env.emit(env.reports,'helper','deliverables/presented',{turn:2,callId:'call',files:[{path:a},{path:b}]})
+   else present(env,reason==='outside'?other:a)
+   if(reason==='failed')await env.emit(env.reports,'helper','turn/end',{turn:2,reason:{kind:'error'}});else await finish(env)
+   assert.equal(env.sent.length,0,reason)
+   if(reason==='secret'||reason==='substitution')assert.equal((await env.reports.panel('list'))[0].status,'blocked',reason)
+ }
+})
+test('natural report owner-panel lookup stays local; same-root delegation shares one allowance and known formal outputs survive within TTL',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-nl-known-'));t.after(()=>fs.rm(root,{recursive:true,force:true}))
+ const f=fixture(root),name='alpha验收.md',file=path.join(root,name);await fs.writeFile(file,'alpha')
+ enter(f,'helper',f.reports.issue('helper',{expected:name,to:from}));present(f,file);await finish(f)
+ const q=await f.reports.prepare('super','/reports 把alpha验收报告发给我',from,'again');enter(f,'super',q.requestId)
+ const child=f.reports.delegate('super','helper');enter(f,'helper',child);present(f,file);await finish(f)
+ await f.emit(f.reports,'super','deliverables/presented',{turn:2,callId:'dup',files:[{path:file}]})
+ await f.emit(f.reports,'super','turn/end',{turn:2,reason:{kind:'completed'}});assert.equal(f.sent.length,2)
+ // A local request cannot inherit any previous Feishu destination.
+ await fs.mkdir(path.join(root,'reports'));await fs.copyFile(file,path.join(root,'reports',name))
+ const r=await f.call('owner.ask',{sessionId:'helper',text:'/reports 把最近完成的验收报告发给我'});assert.equal(r.ok,true)
+ enter(f,'helper',f.prompts.at(-1).requestId);present(f,path.join(root,'reports',name));await finish(f)
+ assert.equal((await f.reports.panel('list')).at(-1).status,'ready');assert.equal(f.sent.length,2)
+})
+
+test('a past presentation outside reports/ is not a permanent grant for a replaced same-name file',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-past-'));t.after(()=>fs.rm(root,{recursive:true,force:true}))
+ const f=fixture(root),name='old-acceptance.md',file=path.join(root,name);await fs.writeFile(file,'old')
+ enter(f,'helper',f.reports.issue('helper',{expected:name,to:from}));present(f,file);await finish(f)
+ assert.ok((await f.reports.prepare('helper','/reports 把最近的验收报告发给我',from,'before')).requestId)
+ await fs.rename(file,path.join(root,'original.md'));await fs.writeFile(file,'a different artifact')
+ await assert.rejects(()=>f.reports.prepare('helper','/reports 把最近的验收报告发给我',from,'after'),/没有找到/)
+ assert.equal(f.sent.length,1)
+})
+
+
+test('cold report access requires the official host to restore each exact registered local agent',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-report-cold-'));t.after(()=>fs.rm(root,{recursive:true,force:true}))
+ const dir=path.join(root,'reports');await fs.mkdir(dir)
+ const file=path.join(dir,'验收绿舟.md');await fs.writeFile(file,'Fixture')
+ for(const [target,scenario] of [['super','allowed'],['helper','allowed'],['helper','root-fallback'],['helper','wrong-id'],['helper','remote'],['helper','revoked'],['helper','rebound'],['helper','host-error'],['outsider','outside-scope']]){
+   const env=fixture(root),get=env.services.agents.get.bind(env.services.agents)
+   let warm=false,calls=0
+   env.services.agents.get=id=>warm?get(id):undefined
+   env.services.sessionController.resolveAgent=async id=>{
+     calls++;assert.equal(id,target);assert.equal(env.services.agents.get(id),undefined)
+     warm=true
+     const agent=env.services.agents.get(id)
+     if(scenario==='root-fallback')agent.session.header.cwd=undefined
+     if(scenario==='wrong-id')agent.session.id='unrelated'
+     if(scenario==='remote')env.services.workingDirectory.host=()=>({id:'other-host'})
+     if(scenario==='revoked')delete env.ledger.state.watch.helper
+     if(scenario==='rebound')env.ledger.state.settings.feishu.boundAt='new'
+     if(scenario==='host-error')return {error:{code:'host-stub-refused'}}
+     return {agent}
+   }
+   const prepare=()=>env.reports.prepare(target,'/reports 把最近的验收报告发给我',from,'cold-'+scenario+target)
+   if(scenario==='allowed'){
+     const q=await prepare(),reply=await env.remote.handle('ask',{sessionId:target,text:q.text,requestId:q.requestId},{privateOwner:from})
+     assert.equal(reply.ok,true);assert.equal(env.prompts[0].sessionId,target)
+     enter(env,target,q.requestId)
+     env.emit(env.reports,target,'deliverables/presented',{turn:2,callId:'native-fixture',files:[{path:file}]})
+     await env.emit(env.reports,target,'turn/end',{turn:2,reason:{kind:'completed'}})
+     assert.equal(env.sent.length,1)
+   }else{
+     await assert.rejects(prepare,/无法确认当前会话的本机工作区/)
+     assert.equal(env.sent.length,0)
+   }
+   assert.equal(calls,scenario==='outside-scope'?0:1)
+ }
+})
+
 test('owner model entry point is API only; catalogue validation, session-only selection, independent probe, never replay',async()=>{
   const f=fixture('unused'),command=text=>f.call('owner.ask',{sessionId:'super',text})
   assert.match((await command('/models')).value.message,/p\/a/);assert.equal(f.prompts.length,0)

@@ -68,6 +68,21 @@ window.__ModuleLoader__.load({
     // ───────────────────────────── 文案 ─────────────────────────────
 
     const zh = {
+      orchTitle: "对话优先派发",
+      orchHelp: "总管家先接住你的消息。开启后，由它决定是否把执行工作交给助手；关闭不取消已接单的任务。",
+      orchOn: "已开启",
+      orchSuspended: "已配置开启，但当前无法派发",
+      orchOff: "已关闭",
+      orchLoading: "正在读取当前配置…",
+      orchReadError: "暂时读不到配置或回执，不代表任务失败。可刷新核对，聊天不受影响。",
+      orchWriteError: "未收到设置保存回执，不能确认是否生效。请先刷新核对。",
+      orchLatest: "最近任务回执 · 系统记录",
+      orchRefresh: "刷新状态",
+      orchEnable: "开启对话优先派发",
+      orchDisable: "关闭新派发",
+      orchHistory: "最近任务记录",
+      orchNoDetail: "暂无系统回执",
+      orchUnsupported: "宿主能力尚未确认，不开放新派发。",
       railList: "会话巡航",
       railListSub: "优先看待你处理，其余会话按进度分组。",
       railSearch: "搜索会话、编号、模型或标签",
@@ -510,6 +525,21 @@ window.__ModuleLoader__.load({
     };
 
     const en = {
+      orchTitle: "Conversation-first delegation",
+      orchHelp: "The steward receives your message first and decides what to delegate. Switching off does not cancel accepted work.",
+      orchOn: "Enabled",
+      orchSuspended: "Enabled in settings, but dispatch is unavailable",
+      orchOff: "Off",
+      orchLoading: "Reading configuration…",
+      orchReadError: "Configuration or receipts are unavailable. Refresh to check. Chat is still available.",
+      orchWriteError: "No configuration receipt. Refresh to check before trying again.",
+      orchLatest: "Latest task receipt · system record",
+      orchRefresh: "Refresh status",
+      orchEnable: "Enable conversation-first delegation",
+      orchDisable: "Stop new dispatches",
+      orchHistory: "Recent task records",
+      orchNoDetail: "No system receipt yet",
+      orchUnsupported: "New dispatches are unavailable until host capability is verified.",
       railList: "Session Watch",
       railListSub: "Review items that need you first, then scan the remaining sessions.",
       railSearch: "Search sessions, IDs, models or tags",
@@ -1403,6 +1433,76 @@ window.__ModuleLoader__.load({
         code ? 'code: ' + code : '',
         'message: ' + message,
       ].filter(Boolean).join('\n');
+    }
+
+    // Owner-only factual task records. Keep this component out of the turn/session loops.
+    // A status read never gates opening the conversation or sending another message.
+    function orchestrationView(raw) {
+      if (!raw || typeof raw.enabled !== 'boolean' || typeof raw.supported !== 'boolean' || !Array.isArray(raw.jobs)) throw Error('Invalid orchestration snapshot');
+      const str = (v,n) => typeof v === 'string' ? v.slice(0,n) : '';
+      const tick = v => Number.isSafeInteger(v) && v >= 0 ? v : 0;
+      const byId = new Map();
+      for (const job of raw.jobs) {
+        if (!job || typeof job.id !== 'string' || !job.id || job.id.length > 200) continue;
+        const row = {id:job.id, version:tick(job.version), updatedAt:tick(job.updatedAt), label:str(job.label,200), detail:str(job.detail,700)};
+        const old = byId.get(row.id);
+        if (!old || row.version > old.version || (row.version === old.version && row.updatedAt > old.updatedAt)) byId.set(row.id,row);
+      }
+      return {enabled:raw.enabled, supported:raw.supported, reason:str(raw.reason,420), latestReceipt:str(raw.latestReceipt,700), receiptUpdatedAt:tick(raw.receiptUpdatedAt),
+        jobs:[...byId.values()].sort((a,b)=>b.updatedAt-a.updatedAt || a.id.localeCompare(b.id)).slice(0,25)};
+    }
+    function localOrchestrationOwner(access) {
+      return access?.mode==='owner' && access.readOnly===false && !globalThis.__DSH_LIVESHARE_VIEWER__;
+    }
+    function OwnerOrchestration({sid,access,compact,t}) {
+      const [view,setView]=React.useState(null), [working,setWorking]=React.useState(false), [note,setNote]=React.useState('');
+      const active=React.useRef(false), flight=React.useRef(null), controller=React.useRef(null);
+      const allowed=!!sid && localOrchestrationOwner(access);
+      const request=async (action='get',enabled) => {
+        if (!active.current || !allowed || globalThis.__DSH_LIVESHARE_VIEWER__ || flight.current) return;
+        const ac=new AbortController(), ticket={};
+        flight.current=ticket; controller.current=ac; setWorking(true);
+        let timer;
+        try {
+          const reply=await Promise.race([call('supervisor.orchestration',action==='get'?{action}:{action,enabled},ac.signal),
+            new Promise((_,reject)=>{timer=setTimeout(()=>{ac.abort();reject(Error('timeout'));},action==='get'?4500:9000);})]);
+          if(active.current && flight.current===ticket) {setView(orchestrationView(reply));setNote('');}
+        } catch {
+          if(active.current && flight.current===ticket){setView(null);setNote(t(action==='get'?'orchReadError':'orchWriteError'));}
+        } finally {
+          clearTimeout(timer);
+          if(flight.current===ticket){flight.current=null;controller.current=null;if(active.current)setWorking(false);}
+        }
+      };
+      React.useEffect(()=>{
+        if (!allowed) return;
+        active.current=true;
+        const visible=()=>!globalThis.document?.hidden && void request();
+        visible();
+        const timer=setInterval(visible,10000);
+        globalThis.document?.addEventListener?.('visibilitychange',visible);
+        return ()=>{active.current=false;clearInterval(timer);globalThis.document?.removeEventListener?.('visibilitychange',visible);
+          flight.current=null;controller.current?.abort();controller.current=null;};
+      },[sid,allowed,compact]);
+      if(!allowed)return null;
+      const wrap={minWidth:0,overflowWrap:'anywhere'};
+      const recent=view?.jobs[0];
+      const receipt=recent?.detail && (!view.latestReceipt || recent.updatedAt>view.receiptUpdatedAt)?recent.detail:(view?.latestReceipt || recent?.detail || '');
+      if(compact) return receipt?h('details',{'data-stw-orchestration':'receipt',className:'stw-section',style:wrap},
+        h('summary',null,t('orchLatest')),h('p',null,receipt)):null;
+      return h('section',{'data-stw-orchestration':'settings',style:wrap},
+        h('strong',{className:'stw-section-title'},t('orchTitle')),
+        h('p',{className:'stw-hint'},t('orchHelp')),
+        h('p',{'aria-live':'polite'},note || (view?t(view.enabled?(view.supported?'orchOn':'orchSuspended'):'orchOff'):t('orchLoading'))),
+        view?.reason?h('p',{className:'stw-hint'},view.reason):null,
+        h('div',{className:'stw-row',style:{flexWrap:'wrap'}},
+          h('button',{type:'button',className:'stw-btn',disabled:working,onClick:()=>void request()},t('orchRefresh')),
+          view && (view.enabled || view.supported)?h('button',{type:'button',className:'stw-btn',disabled:working,'aria-pressed':view.enabled,
+            onClick:()=>void request('configure',!view.enabled)},t(view.enabled?'orchDisable':'orchEnable')):null),
+        view && !view.supported?h('p',{className:'stw-hint'},t('orchUnsupported')):null,
+        view && view.jobs.length?h('details',null,h('summary',null,t('orchHistory')+' · '+view.jobs.length),
+          h('ul',{style:{paddingInlineStart:'1.25em'}},view.jobs.map(j=>h('li',{key:'job:'+j.id,style:wrap},
+            h('strong',null,j.label||j.id),h('small',{className:'stw-hint'},' · '+j.id),h('div',null,j.detail||t('orchNoDetail')))))):null);
     }
 
     function OwnerImages({sid,rows,canSendFeishu}) {
@@ -3344,20 +3444,22 @@ window.__ModuleLoader__.load({
             setSummaryBusy(true);
             setSummaryError(null);
             try {
-              const value = await call('summary', force?{force:true}:{});
-              if (!aliveRef.current) return;
-              const nextSummary = value || null;
-              setSummary(nextSummary);
-              if (nextSummary) {
-                // 0.4.1：把刚生成的结果同步进快照，增量刷新回来时不会因为本地旧值被覆盖而丢失。
-                const base = snapshotRef.current;
-                if (base && typeof base === 'object') {
-                  const merged = { ...base, summary: nextSummary };
-                  snapshotRef.current = merged;
-                  setSnapshot(merged);
+              const receipt = await call('summary.enqueue', {force:force===true});
+              if (aliveRef.current) setNotice({tone:'success',text:receipt.message});
+              // This timer only tracks the summary button; it never holds the chat/send path.
+              if (receipt?.id && localOrchestrationOwner(access)) {
+                const summaryUntil=Date.now()+345000;
+                for (let n=0;Date.now()<summaryUntil && aliveRef.current;n++) {
+                  await new Promise(done=>setTimeout(done,n<5?2000:5000));
+                  if (!aliveRef.current || globalThis.__DSH_LIVESHARE_VIEWER__) return;
+                  const status=await call('summary.status',{});
+                  if(!aliveRef.current || status?.id!==receipt.id) return;
+                  if(status.status==='queued')continue;
+                  if(status.status==='failed'||status.status==='unknown')setSummaryError((status.message||'后台汇总未确认完成')+'。保留上次结果；未自动重试。');
+                  else setNotice({tone:'success',text:'后台汇总已完成，可在摘要页查看。'+(['not-sent','unknown'].includes(status.delivery)?'飞书投递未确认。':'')});
+                  break;
                 }
               }
-              setNotice({ tone: 'success', text: t('summaryTableTitle') });
             } catch (err) {
               if (!aliveRef.current) return;
               setSummaryError(errorMessage(err));
@@ -5310,6 +5412,8 @@ window.__ModuleLoader__.load({
           // 0.3.5：会话的元信息 / 操作 / 头像 / 提纲 / 模型全部迁到「设置」标签页；
           // 对话页只保留聊天、待答提示和发送框。
           const renderSessionSettings = () => {
+            const orchestrationBlock = tab==='settings' && stewardId && localOrchestrationOwner(access)
+              ? cruiseCard('orchestration',h(OwnerOrchestration,{key:'orchestration-settings:'+stewardId,sid:stewardId,access,compact:false,t})) : null;
             // 0.3.13：自动生成提纲与汇总的开关（全局设置；没选中会话时也能改）
             const generationRow = (kind, label) => {
               const selected = generation[kind]?.selection;
@@ -5370,7 +5474,7 @@ window.__ModuleLoader__.load({
             if (!selectedRow) {
               return h('div', { className: 'stw-settings-page stw-cruise-page' },
                 cruiseHeader('02', t('railSettings'), t('railSettingsSub')),
-                cruiseGroup('global', t('railGlobalGroup'), cruiseCard('generation', autoDigestBlock)),
+                cruiseGroup('global', t('railGlobalGroup'), cruiseCard('generation', autoDigestBlock), orchestrationBlock),
                 cruiseGroup('session', t('railSessionGroup'), h('div', { className: 'stw-tab-empty' },
                   h('div', { className: 'stw-note' }, t('settingsHint')),
                   h('div', { className: 'stw-row' },
@@ -5506,7 +5610,7 @@ window.__ModuleLoader__.load({
             return h('div', { className: 'stw-settings-page stw-cruise-page' },
               cruiseHeader('02', t('railSettings'), t('railSettingsSub')),
               cruiseGroup('session', t('railSessionGroup'), cruiseCard('identity',metaBlock), cruiseCard('model',modelBlock), cruiseCard('outline',outlineBlock)),
-              cruiseGroup('global', t('railGlobalGroup'), cruiseCard('generation',autoDigestBlock)),
+              cruiseGroup('global', t('railGlobalGroup'), cruiseCard('generation',autoDigestBlock), orchestrationBlock),
               avatarBlock ? cruiseGroup('avatar', t('railAppearanceGroup'), cruiseCard('avatar',avatarBlock)) : null);
           };
 
@@ -5544,11 +5648,13 @@ window.__ModuleLoader__.load({
               h('div', { className: 'stw-hint' }, t('detailModeHint')),
               isSteward&&snapshot?.settings?.lastSupervisorFailover?.sessionId===stewardId?h('small',{role:'status'},'最近一次兜底：'+snapshot.settings.lastSupervisorFailover.from+' → '+snapshot.settings.lastSupervisorFailover.to+'（第 '+snapshot.settings.lastSupervisorFailover.turn+' 轮）'):null,
               isSteward&&access.mode==='owner'&&modelReply?.sessionId===selected?h('pre',{className:'stw-section',role:'status'},modelReply.message):null,
+              isSteward && tab==='chat' && localOrchestrationOwner(access)?h(OwnerOrchestration,{key:'orchestration-receipt:'+stewardId,sid:stewardId,access,compact:true,t}):null,
               isSteward&&access.mode==='owner'?h(OwnerImages,{key:'owner-images:'+stewardId,sid:stewardId,rows:snapshot?.rows||[],canSendFeishu:!!(snapshot?.feishu?.bound||snapshot?.settings?.feishu?.boundOpenId)}):null,
               isSteward&&access.mode==='owner'&&reportList.length?h('section',{className:'stw-section'},h('strong',null,'子会话报告'),reportList.map(r=>h('div',{className:'stw-row',key:r.id},
-                h('span',null,r.relative+' · '+({pending:'待你确认',checking:'校验中',ready:'已就绪',sent:'已发至原飞书私聊',blocked:'已拦截，请检查敏感内容或重新交付','delivery-unknown':'飞书未确认，请勿重复发送'}[r.status]||r.status)),
+                h('span',null,r.relative+' · '+({pending:'待你确认',checking:'校验中',ready:'已就绪',sent:'飞书已受理；是否可见请到私聊确认','redaction-notifying':'本机拦截原件；等待失败提示回执','redaction-sending':'只提交本机复查通过的脱敏副本','redacted-submitted':'飞书已受理脱敏副本；原件未发送',blocked:'本机检查拦截；请人工核对或脱敏后重新交付','delivery-unknown':'飞书未确认，请勿重复发送'}[r.status]||r.status)),
+                r.localGate==='blocked-original'&&r.notice==='unknown'?h('small',{role:'status'},'未确认飞书提示回执；没有发送附件。'):null,
                 r.status==='pending'?h('button',{type:'button',disabled:busy,onClick:()=>reportAction(r.id,'approve')},r.toFeishu?'确认交付至原飞书私聊':'允许读取到本机面板'):null,
-                r.imageId?h('small',null,'在「图片 · 收发与转交」预览或转发'):['sent','ready','delivery-unknown'].includes(r.status)?h('button',{type:'button',onClick:()=>reportAction(r.id,'download')},'下载附件'):null))):null,
+                r.imageId?h('small',null,'在「图片 · 收发与转交」预览或转发'):['sent','ready','redacted-submitted','delivery-unknown'].includes(r.status)?h('button',{type:'button',onClick:()=>reportAction(r.id,'download')},r.localGate==='derivative-only'?'下载脱敏副本':'下载附件'):null))):null,
               // 0.3.10：更早的上下文在对话顶部加载（拉到最上面才看得到按钮）
               hasMoreTurns ? h('div', { className: 'stw-row stw-chat-older' },
                 h('button', { type: 'button', className: 'stw-btn', disabled: detailLoading, onClick: loadMoreTurns }, t('loadMore')),
@@ -6588,7 +6694,7 @@ window.__ModuleLoader__.load({
           call, openFollowStream, detectAccess,
           activeHeat, cruiseBuckets, cruiseMatches,
           setRuntimeCtx(ctx) { runtimeCtx = ctx; },
-          PanelApp, OwnerImages, SessionActions, StarIcon, PanelIcon, zh, en, CSS,
+          PanelApp, OwnerImages, OwnerOrchestration, orchestrationView, localOrchestrationOwner, SessionActions, StarIcon, PanelIcon, zh, en, CSS,
         };
       },
     };
