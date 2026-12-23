@@ -7,7 +7,8 @@ import { createExportReview } from './export-review.js'
 
 import { recentChat, buildRows, buildDetail, detectAttention, attachDescendants, readEvents, readTitle, collectInteractions, readQuestionState, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
 import { editMemo, memos } from './memo.js'
-import { dispatchLongQuery, statusReply } from './long-query.js'
+import { bounded, dispatchHistory, dispatchLongQuery, investigation, statusReply } from './long-query.js'
+import {control,createHelp,light,proposeHelper} from './dispatch-control.js'
 import { decisionWaitMinutes, validDecisionWait } from './decision.js'
 import { collectBoard } from './board.js'
 import { agenda } from './planner.js'
@@ -440,9 +441,14 @@ export function createOps(deps) {
     }
   }
 
-  async function handle(op, body, {ownerHttp=false} = {}) {
+  async function handle(op, body, {ownerHttp=false,privateOwner=null,routingId=''} = {}) {
     const ctx = getCtx()
     const input = body && typeof body === 'object' ? body : {}
+    const isOwnerCall=()=>{
+      const bound=ledger.snapshot().settings.feishu
+      return ownerHttp || (!!privateOwner && !!bound?.boundOpenId && !!bound.boundChatId && privateOwner.openId===bound.boundOpenId && privateOwner.chatId===bound.boundChatId && privateOwner.appId===bound.appId && privateOwner.boundAt===bound.boundAt)
+    }
+    const ownerCall=isOwnerCall()
 
     switch (op) {
       case 'snapshot':
@@ -485,7 +491,9 @@ export function createOps(deps) {
           const q=parseReport(String(input.text||'').trim())
           const requestId=deps.reports?.issue(input.sessionId,{expected:q.expected})
           if(q.expected&&!requestId)return fail('报告授权不可用，请检查总管家和常用会话设置')
-          return handle('ask',{...input,text:q.text,requestId},{ownerHttp:true})
+          const out=await handle('ask',{...input,text:q.text,requestId:requestId||input.requestId},{ownerHttp:true,routingId:input.requestId})
+          if(input.sessionId===getStewardId() && out.value?.status!=='reserved')deps.reports?.drop?.(requestId)
+          return out
         }catch(err){return fail(err.message)}
       }
       case 'settings.patrol':
@@ -571,9 +579,11 @@ export function createOps(deps) {
       }
 
       case 'session.confirm': {
+        if(!ownerCall)return fail('仅本机所有者或已绑定飞书私聊可确认创建','steward/owner-only')
         const proposal=deps.requests?.get(input.id)
         if(!proposal || proposal.expires<Date.now() || proposal.owner!==getStewardId()) return fail('创建请求已失效')
         deps.requests.delete(input.id)
+        if(proposal.token)await ledger.mutate(s=>{s.helperRequests=[...(s.helperRequests||[]),proposal.token].slice(-500)})
         if(input.accept!==true) return pass({message:'已取消创建'})
         const controller=ctx.get('sessionController')
         try {
@@ -819,10 +829,28 @@ export function createOps(deps) {
         // 可选自定义 requestId：飞书转进来的消息用它认领对应轮的回复（普通面板/工具不传，保持原样）
         const customRequestId = typeof body.requestId === 'string' ? body.requestId.trim().slice(0, 120) : ''
         if (sessionId && sessionId === getStewardId()) {
-          const routed=await dispatchLongQuery({ctx,ledger,owner:sessionId,text,requestId:customRequestId})
-          if(routed)return pass(routed)
-          const answer=await statusReply({ctx,ledger,owner:sessionId,text})
-          if(answer)return pass(answer)
+          if(!ownerCall)return fail('请在所有者面板或已绑定的飞书私聊向总管家派发任务。','steward/owner-only')
+          const command=control(text)
+          const local=message=>pass({statusReply:true,accepted:true,message})
+          if(command?.kind==='history')return local(dispatchHistory(ledger,sessionId))
+          if(command?.kind==='create'){
+            if(!command.cwd)return local(createHelp)
+            try{
+              const {request,message}=proposeHelper({ledger,requests:deps.requests,owner:sessionId,cwd:command.cwd,title:'管家助手 · '+path.basename(command.cwd),requestId:routingId||customRequestId})
+              if(request)void Promise.resolve().then(()=>feishu?.pushCreation?.(request)).catch(()=>{})
+              return local(message)
+            }catch(e){return fail(e.message)}
+          }
+          const salutation=light(text)
+          if(salutation)return local(salutation)
+          const specific=!!investigation(text)
+          if(!specific){
+            const answer=await bounded(statusReply({ctx,ledger,owner:sessionId,text}),400,{statusReply:true,accepted:false,message:'暂时未能核实会话状态；未批准或派发任何操作。'})
+            if(answer)return pass(answer)
+            if(/^(?:现在|目前|当前)?(?:有哪些任务|任务进度|派发进度|进度怎么样了?|任务怎么样了?|助手在忙什么|各会话在忙什么)[？?。！!\s]*$/.test(text.trim()))return local(dispatchHistory(ledger,sessionId))
+          }
+          const transfer=deps.reports?.transfer ? (target,id)=>deps.reports.transfer(sessionId,customRequestId,target,id) : null
+          return pass(await dispatchLongQuery({ctx,ledger,owner:sessionId,text,requestId:routingId||customRequestId,generic:!specific,transfer,canDispatch:isOwnerCall}))
         }
         const controller = ctx.get('sessionController')
         try {

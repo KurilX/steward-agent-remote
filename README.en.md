@@ -4,7 +4,7 @@
 
 Steward (`@local/dsh-steward`) is a session-management plugin for DeepSeek Harness (DSH). Bring frequently used sessions into one workspace, track progress, answer pending questions, and review summaries. Use Feishu or Liveshare to check in from your phone.
 
-Steward follows sessions that are already running. For breaking down and dispatching work, use the orchestrator (`dsh-orchestrator`).
+Work sent to the steward in the owner panel or bound Feishu DM goes to an idle registered helper in the matching workspace. The steward handles quick status checks and coordination without waiting for a worker turn. Use `/tasks` for receipts. If no helper is eligible, use **新建管家助手** or `/helper <absolute workspace path>`, confirm the creation, and resend the task. An unknown handoff is not automatically retried. For more elaborate workflows, use `dsh-orchestrator`.
 
 For task-bound report attachments and API-only supervisor model recovery, see the [delivery and fallback guide (Chinese)](dsh-steward/docs/REPORTS-AND-RECOVERY.md).
 

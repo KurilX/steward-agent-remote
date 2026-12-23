@@ -246,7 +246,8 @@ test('创建会话须明确给出工作目录并由用户确认，确认单不�
   assert.equal(created.length,0)
   const ops=createOps({...deps,requests})
   const id=[...requests.keys()][0]
-  assert.equal((await ops.handle('session.confirm',{id,accept:true})).ok,true)
+  assert.equal((await ops.handle('session.confirm',{id,accept:true})).ok,false,'untrusted callers cannot confirm')
+  assert.equal((await ops.handle('session.confirm',{id,accept:true},{ownerHttp:true})).ok,true)
   assert.equal((await ops.handle('session.confirm',{id,accept:true})).ok,false)
   assert.equal(ledger.state.watch.new.tag,'管家助手')
   assert.equal(created.length,1)

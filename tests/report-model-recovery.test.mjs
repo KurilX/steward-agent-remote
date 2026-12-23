@@ -10,14 +10,14 @@ import {createOps,createRoute} from '../dsh-steward/lib/route.js'
 
 function fixture(root){
   let selected={provider:'p',model:'a'}, cwd=root, state={running:false,queue:[],pendingInput:[]}, http, readCatalog=true
-  const ledger=createLedgerStub({settings:{stewardId:'super',feishu:{enabled:true,appId:'app',boundOpenId:'person',boundChatId:'private',boundAt:'one'}},watch:{helper:{sessionId:'helper'}}})
+  const ledger=createLedgerStub({settings:{stewardId:'super',feishu:{enabled:true,appId:'app',boundOpenId:'person',boundChatId:'private',boundAt:'one'}},watch:{helper:{sessionId:'helper',tag:'管家助手'}}})
   const prompts=[],notifications=[],sent=[],agents=new Map()
   for(const id of ['super','helper'])agents.set(id,{id,session:{id,header:{}},model:{select:v=>{selected=v}}})
   const services={
     agents:{get:id=>agents.get(id)},workingDirectory:{get:()=>cwd,host:()=>undefined},
     llm:{isModelInCatalog:async(p,m)=>p==='p'&&['a','b'].includes(m),resolveCallConfig:async()=>({})},
     modelController:{catalog:async()=>({groups:readCatalog?[{id:'p',models:[{id:'a'},{id:'b'}]}]:[]})},
-    sessionController:{list:async()=>({items:[{sessionId:'super',projections:{values:{modelSelection:{next:selected}}}}]}),state:async()=>state,prompt:async req=>{prompts.push(req);return {accepted:true}},selectModel(){throw Error('must not change global model')}},
+    sessionController:{list:async()=>({items:[{sessionId:'super',projections:{values:{modelSelection:{next:selected}}}},{sessionId:'helper'}]}),state:async()=>state,prompt:async req=>{prompts.push(req);return {accepted:true}},selectModel(){throw Error('must not change global model')}},
     connection:{fetch:{register(def){http=def.fetch}}}
   }
   const getCtx=()=>({get:key=>services[key]})
@@ -38,8 +38,8 @@ test('owner HTTP prompt → delegated helper → host present → owner chat dow
   await fs.writeFile(path.join(root,'report.html'),'<main>Example</main>')
   const f=fixture(root)
   assert.equal((await f.call('owner.ask',{sessionId:'super',text:'/report report.html | summarize'})).ok,true)
-  const request=f.prompts[0];assert.match(request.content[0].text,/present/);enter(f,'super',request.requestId)
-  enter(f,'helper',f.reports.delegate('super','helper'));present(f,path.join(root,'report.html'));await finish(f);await finish(f)
+  const request=f.prompts[0];assert.match(request.content[0].text,/present/);assert.equal(request.sessionId,'helper');enter(f,'helper',request.requestId)
+  present(f,path.join(root,'report.html'));await finish(f);await finish(f)
   const out=await f.call('supervisor.reports',{action:'list'});assert.equal(out.value.length,1);assert.equal(out.value[0].status,'ready')
   for(const op of ['supervisor.reports','supervisor.models','supervisor.fallback','owner.ask'])assert.equal((await f.remote.handle(op,{action:'download',id:out.value[0].id,ownerHttp:true})).error.code,'steward/owner-only')
   const file=await f.call('supervisor.reports',{action:'download',id:out.value[0].id})

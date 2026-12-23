@@ -61,9 +61,18 @@ export function createReports({getCtx,ledger,sendFile,publishImage,deliverImage,
     const project=rootFor(target);if(!project)return null
     const key=requestId||'steward-report-'+randomUUID();tickets.set(key,{owner:owner(),target,parent,project,rev:revision.get(target)||0,to,expected,expires:now()+TTL});return key
   }
-  function delegate(parent,target){
+  // No model round on the steward for an owner-routed job. Rebind only an existing,
+  // still valid ticket; explicit-file authority never crosses project roots.
+  function transfer(ownerId,key,target,id){
+    const t=tickets.get(key)
+    if(!t)return
+    if(t.target!==ownerId||ownerId!==owner()||!valid(t)||(t.expected&&rootFor(target)!==t.project))throw Error('报告授权范围已改变')
+    if(!issue(target,{parent:t,to:t.to,expected:t.expected,requestId:id}))throw Error('助手无法接收报告授权')
+    tickets.delete(key)
+  }
+  function delegate(parent,target,requestId=null){
     const t=turns.get(parent);if(parent===owner()&&t?.request&&valid(t.request)&&!t.mixed&&allowed(target)&&target!==parent)
-      return issue(target,{...t.request,parent:t.request,expected:t.request.project===rootFor(target)?t.request.expected:null})
+      return issue(target,{...t.request,parent:t.request,requestId,expected:t.request.project===rootFor(target)?t.request.expected:null})
     return null
   }
   // A native child must be newly created *inside* this host's subagent tool invocation, not merely have the same parent.
@@ -144,5 +153,5 @@ export function createReports({getCtx,ledger,sendFile,publishImage,deliverImage,
     if(action==='download'&&r.bytes)return {name:r.name,data:r.bytes.toString('base64')}
     throw Error('此报告尚不可下载')
   }
-  return {issue,delegate,event,panel,aroundTool,nativeStart}
+  return {issue,delegate,transfer,drop:key=>tickets.delete(key),event,panel,aroundTool,nativeStart}
 }
