@@ -94,6 +94,7 @@ function createService(deps, ops) {
             return
           }
           const value = delta.value ?? {}
+          if(value.superseded){await sleep(FOLLOW_INTERVAL_MS,signal);continue}
           const cursor = typeof value.cursor === 'string' ? value.cursor : since
           const full = Array.isArray(value.rows)
           const changed = full

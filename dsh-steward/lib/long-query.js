@@ -2,7 +2,8 @@
 import path from 'node:path'
 import {createHelp} from './dispatch-control.js'
 import { createHash, randomUUID } from 'node:crypto'
-import { readEvents, readState, readDecisionProjections, NO_ABORT_SIGNAL } from './observe.js'
+import {createReadLanes} from "./perf-read.js"
+import { readEvents, readState, readDecisionProjections, NO_ABORT_SIGNAL, mapLimited } from './observe.js'
 
 const digest = x => createHash('sha256').update(x).digest('hex').slice(0,32)
 const active = j => ['reserved','queued','unknown'].includes(j.status)
@@ -47,7 +48,7 @@ export function bounded(p,ms,fallback) {
 }
 function receipt(j) {
   const msg=({waiting:'未派发：'+j.reason+'。'+(j.needsHelper?createHelp:'请核对目标后重新发起。'),reserved:'已登记，等待宿主接单；不会重复派发。',unknown:'宿主未确认接单；请检查助手会话，不会自动重试。',queued:'宿主已接受，等待助手回传。',returned:'助手已回传，可在助手会话查看本轮结果。',ended:'助手已结束但没有可核实的正常回传，请查看助手会话。'})[j.status]
-  return {delegation:true,accepted:['queued','returned'].includes(j.status),status:j.status,id:j.id,helper:j.helper||null,needsHelper:!!j.needsHelper,message:(j.generic?'任务 ':'只读调查 ')+j.id.slice(-8)+(j.label?' · '+j.label:'')+'：'+msg+(j.targetNames?.length?' 目标：'+j.targetNames.map((n,i)=>(i+1)+'. '+n).join('、'):'')}
+  return {delegation:true,accepted:['queued','returned'].includes(j.status),status:j.status,id:j.id,helper:j.helper||null,needsHelper:!!j.needsHelper,reasonCode:j.reasonCode||null,message:(j.generic?'任务 ':'只读调查 ')+j.id.slice(-8)+(j.label?' · '+j.label:'')+'：'+msg+(j.targetNames?.length?' 目标：'+j.targetNames.map((n,i)=>(i+1)+'. '+n).join('、'):'')}
 }
 const assistant=e=>e?.tag==='管家助手' || /^长查助手[ABＡＢ](?:$|[ ·（(])/i.test(String(e?.alias||''))
 // A narrowly recognized, named status question must not become an exploratory shell turn.
@@ -73,80 +74,173 @@ export async function statusReply({ctx,ledger,owner,text}) {
 export function dispatchHistory(ledger,owner){
   return (records(ledger.snapshot()).filter(j=>j.owner===owner).slice(-12).reverse().map(j=>receipt(j).message).join('\n')||'暂无派发记录。')
 }
-export async function dispatchLongQuery({ctx,ledger,owner,text,requestId,generic=false,transfer,onlyHelper=null,canDispatch=()=>true}) {
+// Per known host controller, only share concurrent read work; never use an
+// earlier snapshot or stored title as evidence that a helper can accept work.
+const hostReads=new WeakMap()
+function readHost(controller){
+  if(!controller||typeof controller!=='object')return async()=>({state:'error'})
+  if(!hostReads.has(controller))hostReads.set(controller,createReadLanes({limit:48,retryMs:120}))
+  return hostReads.get(controller)
+}
+const reasons={
+  none:'没有登记符合这种任务的管家助手',
+  workspace:'已登记的助手不在这项任务的本地工作区（或运行在另一台执行主机）',
+  busy:'匹配的助手正忙、已有排队消息或正在等你处理',
+  lease:'可用助手有未结的派发记录，请先核对接单和回传',
+  timeout:'等待宿主确认助手或工作区超时，当前无法确认空闲',
+  host:'宿主会话读取失败，当前无法确认空闲',
+  unknown:'宿主没有提供足够的当前状态来确认助手与工作区',
+  scope:'助手不再在允许派发的范围内',
+  target:'没有明确匹配的常用目标',
+  broad:'匹配目标过多，请缩小范围',
+  denied:'当前没有授权派发',
+  refused:'宿主明确拒绝本次接单，未重发',
+}
+const same=(a,b)=>Boolean(a&&b&&path.relative(a,b)==='')
+const inside=(p,base)=>{
+  if(!base)return false
+  const rel=path.relative(base,p)
+  return rel!=='..'&&!rel.startsWith('..'+path.sep)&&!path.isAbsolute(rel)
+}
+const absolute=p=>typeof p==='string'&&path.isAbsolute(p)&&!p.startsWith('//')&&!p.startsWith('\\')?path.normalize(p):null
+function resourceAllowed(ctx,id) {
+  try{const access=ctx.get('remoteAccess');return !access?.allows||access.allows({kind:'session',id})===true}
+  catch{return false}
+}
+function liveLocal(ctx,id){
+  try{
+    const agent=ctx.get('agents')?.get?.(id), session=agent?.session
+    const wd=ctx.get('workingDirectory'), sessions=ctx.get('sessions')
+    // An attached session + resolved local execution host, not a loose tag or
+    // a persisted cwd. Never use WD's deployment default for an unscoped agent.
+    if(!session||session.id!==id||sessions?.get&&sessions.get(id)!==session||!wd?.host||!wd.get)return null
+    if(wd.host(session)!==undefined)return {state:'workspace'}
+    const root=absolute(session.header?.cwd),current=absolute(wd.get(session))
+    if(!root||!current)return null
+    if(!inside(current,root))return {state:'workspace'}
+    return {state:'local',workspace:current}
+  }catch{return null}
+}
+export async function dispatchLongQuery({ctx,ledger,owner,text,requestId,generic=false,transfer,onlyHelper=null,canDispatch=()=>true,perfStats}) {
   if(!generic && !investigation(text)) return null
   const id=(generic?'steward-work-':'long-query-')+digest(owner+'\0'+(requestId||randomUUID()))
-  const old=records(ledger.snapshot()).find(j=>j.id===id)
+  const old=records(ledger.snapshot()).find(j=>j.id===id && j.owner===owner)
   if(old)return receipt(old)
-  const controller=ctx.get('sessionController'), list=await bounded(Promise.resolve().then(()=>controller.list({},NO_ABORT_SIGNAL)).catch(()=>null),750,null)
-  const listed=new Map((list?.items||[]).map(x=>[x.sessionId,x]))
+  const controller=ctx.get('sessionController'), read=readHost(controller)
   const steward=ledger.snapshot(), entries=Object.values(steward.watch||{})
-  const targets=generic?[]:entries.filter(e=>e.sessionId!==owner && !assistant(e) && [e.alias,e.sessionId,listed.get(e.sessionId)?.projections?.values?.title].some(v=>matches(text,v))).map(e=>e.sessionId)
   const allowedHelper=e=>generic?e?.tag==='管家助手':assistant(e)
   const candidates=entries.filter(e=>e.sessionId!==owner && allowedHelper(e) && (!onlyHelper||onlyHelper===e.sessionId))
-  const project=id=>{
-    if(listed.get(id)?.host || listed.get(id)?.remote===true)return null
-    const fromList=listed.get(id)?.cwd
-    if(typeof fromList==='string' && path.isAbsolute(fromList))return path.normalize(fromList)
-    try{const sess=ctx.get('agents')?.get(id)?.session,wd=ctx.get('workingDirectory')
-      if(sess && wd?.host?.(sess)===undefined){const p=wd?.get?.(sess);return typeof p==='string'&&path.isAbsolute(p)?path.normalize(p):null}
-    }catch{}
+  const canRead=id=>canDispatch()&&resourceAllowed(ctx,id)
+  const needList=candidates.length>0 || !generic
+  const readBudget=AbortSignal.timeout(1350)
+  const probe=async(key,fn,ms,signal)=>{
+    const start=performance.now(),r=await read(key,fn,ms,signal)
+    perfStats?.note(key==='directory'?'dispatchDirectory':'dispatchState',performance.now()-start,r.state!=='ready')
+    return r
+  }
+  const catalog=needList&&canRead(owner)?await probe('directory',s=>controller.list({},s),550,readBudget):{state:'skipped'}
+  const listed=new Map((Array.isArray(catalog.value?.items)?catalog.value.items:[]).filter(x=>canRead(x.sessionId)).map(x=>[x.sessionId,x]))
+  const targets=generic?[]:entries.filter(e=>e.sessionId!==owner && !assistant(e) && canRead(e.sessionId) && [e.alias,e.sessionId,listed.get(e.sessionId)?.projections?.values?.title].some(v=>matches(text,v))).map(e=>e.sessionId)
+  // An explicit absolute path selects only a registered local workspace. No
+  // target path (or workspace metadata) goes into the ledger or diagnostics.
+  const paths=generic?[...text.matchAll(/(?:^|[\s"'（(，：:])((?:[A-Za-z]:[\\/]|\/(?!\/))[^\s"'|，。；！？：：）)]+)/g)].map(m=>path.normalize(m[1])):[]
+  const currentProject=id=>{
+    const item=listed.get(id)
+    if(item?.host||item?.remote===true)return {state:'workspace'}
+    const live=liveLocal(ctx,id)
+    if(live)return live
+    const dir=absolute(item?.cwd)
+    return dir?{state:'listed',workspace:dir}:null
+  }
+  const policy=helper=>{
+    if(!canRead(helper))return 'scope'
+    const item=listed.get(helper)
+    const local=liveLocal(ctx,helper)
+    if(item?.remote===true||item?.host||local?.state==='workspace')return 'workspace'
+    if(!item && local?.state!=='local')return catalog.state==='timeout'?'timeout':catalog.state==='error'?'host':'unknown'
+    if(item?.agentAvailable===false&&local?.state!=='local')return 'unknown'
+    if(generic){
+      const project=currentProject(helper), root=paths.length?null:currentProject(owner)
+      if(root?.state==='workspace')return 'workspace'
+      if(!project?.workspace||(!paths.length&&!root?.workspace))return catalog.state==='timeout'?'timeout':catalog.state==='error'?'host':'unknown'
+      if(!(paths.length?paths.every(p=>inside(p,project.workspace)):same(project.workspace,root.workspace)))return 'workspace'
+    }
     return null
   }
-  const same=(a,b)=>Boolean(a&&b&&path.relative(a,b)==='')
-  // For arbitrary work never expose a task to a helper in another/unknown project.
-  // An explicit absolute directory can select a registered workspace; otherwise use the steward's.
-  const paths=generic?[...text.matchAll(/(?:^|[\s"'（(，：:])((?:[A-Za-z]:[\\/]|\/(?!\/))[^\s"'|，。；！？：：）)]+)/g)].map(m=>path.normalize(m[1])):[]
-  const root=project(owner)
-  const eligible=e=>!generic || (paths.length?paths.every(p=>{const base=project(e.sessionId);if(!base)return false;const rel=path.relative(base,p);return !rel.startsWith('..'+path.sep)&&rel!=='..'&&!path.isAbsolute(rel)}):same(project(e.sessionId),root))
-  const confirmedIdle=async sessionId=>{
-    const raw=await bounded(Promise.resolve().then(()=>controller.state({sessionId},NO_ABORT_SIGNAL)).catch(()=>null),750,null)
-    return raw?.running===false && Array.isArray(raw.queue) && raw.queue.length===0 && (!raw.pendingInput||Array.isArray(raw.pendingInput)&&!raw.pendingInput.length)
+  const idle=async(helper,signal,ms)=>{
+    const denied=policy(helper)
+    if(denied)return denied
+    const r=await probe('state:'+helper,s=>controller.state({sessionId:helper},s),ms,signal)
+    if(r.state!=='ready')return r.state==='error'?'host':'timeout'
+    const v=r.value
+    if(v?.running===true || Array.isArray(v?.queue)&&v.queue.length || Array.isArray(v?.pendingInput)&&v.pendingInput.length)return 'busy'
+    if(v?.running!==false||!Array.isArray(v.queue)||(v.pendingInput!=null&&!Array.isArray(v.pendingInput)))return 'unknown'
+    if((!listed.has(helper)||listed.get(helper)?.agentAvailable===false) && (v.active!==true||!Array.isArray(v.pendingInput)||liveLocal(ctx,helper)?.state!=='local'))return 'unknown'
+    if(v.active===false)return 'unknown'
+    return null
   }
-  const ready=(await Promise.all(candidates.map(async e=>{
-    const item=listed.get(e.sessionId)
-    if(!item||item.running===true||item.agentAvailable===false||!eligible(e))return null
-    return await confirmedIdle(e.sessionId)?e:null
-  }))).filter(Boolean)
+  const leased=(s,helper)=>records(s).some(j=>j.helper===helper&&active(j)&&Date.now()-j.at<=86400000)
+  const assess=async key=>{
+    if(leased(ledger.snapshot(),key))return 'lease'
+    if(listed.get(key)?.running===true&&liveLocal(ctx,key)?.state!=='local')return 'busy'
+    const first=await idle(key,readBudget,315)
+    if(!['timeout','host','unknown'].includes(first)||policy(key)||readBudget.aborted)return first
+    await new Promise(r=>setTimeout(r,135))
+    if(readBudget.aborted||leased(ledger.snapshot(),key))return leased(ledger.snapshot(),key)?'lease':first
+    return await idle(key,readBudget,315)
+  }
+  const assessments=(!generic&&(!targets.length||targets.length>4))?[]:await mapLimited(candidates,async e=>{
+    const key=e.sessionId
+    const code=await assess(key)
+    return {e,code}
+  },6)
   const saved=await ledger.mutate(s=>{
     s.longQueries||=[]
     if(s.longQueries.some(j=>j.id===id))return null
     if(s.settings.stewardId!==owner)throw Error('总管家已变更')
     // Retain the old request ID: even when the lease expires it is never replayed.
     for(const j of s.longQueries)if(active(j)&&Date.now()-j.at>86400000){j.status='ended';j.reason='回传超时，请人工核对'}
-    const helper=ready.find(e=>allowedHelper(s.watch?.[e.sessionId])&&!s.longQueries.some(j=>j.helper===e.sessionId && active(j)))
-    const reason=!generic&&!targets.length?'没有明确匹配的常用目标':targets.length>4?'匹配目标过多，请缩小范围':!helper?'没有能确认空闲且工作区匹配的已登记助手':null
-    const j={id,owner,generic,needsHelper:!!reason && (generic||targets.length>0&&targets.length<=4),goal:generic?'用户委托':'只读对照会话事件与环境证据',targets,targetNames:targets.slice(0,4).map(t=>String(s.watch[t]?.alias||listed.get(t)?.projections?.values?.title||t).slice(0,50)),at:Date.now(),status:reason?'waiting':'reserved',reason,helper:reason?null:helper.sessionId,label:reason?'':String(helper.alias||'管家助手').slice(0,60)}
+    const helper=assessments.find(({e,code})=>!code&&canRead(e.sessionId)&&allowedHelper(s.watch?.[e.sessionId])&&!leased(s,e.sessionId))?.e
+    const counts=new Set(assessments.map(({e,code})=>leased(s,e.sessionId)?'lease':!allowedHelper(s.watch?.[e.sessionId])?'scope':code||'unknown'))
+    const code=!canRead(owner)?'denied':!generic&&!targets.length?
+      (catalog.state==='timeout'?'timeout':catalog.state==='error'?'host':'target'):
+      targets.length>4?'broad':helper?null:!candidates.length?'none':
+      ['timeout','host','unknown','lease','busy','workspace','scope'].find(r=>counts.has(r))||'unknown'
+    const j={id,owner,generic,needsHelper:code==='none',goal:generic?'用户委托':'只读对照会话事件与环境证据',targets,targetNames:targets.slice(0,4).map(t=>String(s.watch[t]?.alias||listed.get(t)?.projections?.values?.title||t).slice(0,50)),
+      at:Date.now(),status:code?'waiting':'reserved',reason:code?reasons[code]:null,reasonCode:code,helper:code?null:helper.sessionId,label:code?'':String(helper.alias||'管家助手').slice(0,60)}
     if(s.longQueries.length>=500){const i=s.longQueries.findIndex(x=>!active(x));if(i<0)throw Error('调查记录已满，请人工核对未结调查');s.longQueries.splice(i,1)}
     s.longQueries.push(j);return j
   })
   const job=records(ledger.snapshot()).find(j=>j.id===id)
+  if(!job)throw Error('无法登记派发记录')
   if(!saved || job.status!=='reserved')return receipt(job)
   let sent=false
   const submit=async()=>{try {
     const samples=[],salt=randomUUID()
     for(const [i,target] of targets.entries()){
-      if(!ledger.snapshot().watch?.[target])throw Error('scope changed')
+      if(!ledger.snapshot().watch?.[target]||!canRead(target))throw Error('scope changed')
       samples.push({target:i+1,evidence:evidence(await bounded(readEvents(ctx,target),750,[]),salt)})
     }
-    // External sessions can start while the durable lease is being flushed.
-    if(!await confirmedIdle(job.helper)){
-      await ledger.mutate(()=>{if(job.status==='reserved'){job.status='waiting';job.needsHelper=true;job.reason='助手状态已变化，未发送'}})
+    // Recheck host state and permission after the durable reservation; never
+    // send a prompt against a stale read or auto-replay a timed-out delivery.
+    const code=await idle(job.helper,AbortSignal.timeout(500),460)
+    if(code){
+      await ledger.mutate(()=>{if(job.status==='reserved'){job.status='waiting';job.needsHelper=false;job.reasonCode=code;job.reason=reasons[code]}})
       return
     }
     const s=ledger.snapshot()
-    if(!canDispatch()||s.settings.stewardId!==owner||!allowedHelper(s.watch?.[job.helper])||targets.some(t=>!s.watch?.[t]))throw Error('scope changed')
+    if(!canRead(owner)||s.settings.stewardId!==owner||!canRead(job.helper)||!allowedHelper(s.watch?.[job.helper])||targets.some(t=>!s.watch?.[t]||!canRead(t)))throw Error('scope changed')
     // Scoped investigations contain numeric evidence only; general work uses the exact owner's request.
     const msg=generic?'来自所有者的单项委托（只在本助手的工作区和既有权限内处理，不扩大权限，不自行派生或转派；需要批准的操作仍须向用户确认）。仅以当前任务为范围，不夹带其他会话记录。完成后汇报结果、验证与未完成项。\n'+text:'只读调查：仅分析下列结构化会话证据。不使用工具或执行命令，不接管决策。按目标编号对照端口、进程和时间，指出可证实的事实及未确认项。回合结束不是进程关停；缺少数据请直说，不推断因果。\n'+JSON.stringify(samples)
-    if(generic && !eligible({sessionId:job.helper}))throw Error('scope changed')
+    if(policy(job.helper))throw Error('scope changed')
     if(generic && transfer)transfer(job.helper,id)
     sent=true
     const response=await bounded(controller.prompt({sessionId:job.helper,requestId:id,mode:'queue',content:[{type:'text',text:msg}]},NO_ABORT_SIGNAL),5000,{timeout:true})
     if(response?.timeout)throw Error('unknown')
     if(response?.accepted===false || response?.ok===false) {sent=false;throw Error('refused')}
     await ledger.mutate(()=>{if(job.status==='reserved')job.status='queued'})
-  } catch {
-    await ledger.mutate(()=>{if(job.status==='reserved'){job.status=sent?'unknown':'waiting';job.reason=sent?'接收状态未知':'范围已变更或宿主拒绝接收'}})
+  } catch(e) {
+    await ledger.mutate(()=>{if(job.status==='reserved'){job.status=sent?'unknown':'waiting';job.reasonCode=sent?'ack-unknown':e?.message==='refused'?'refused':'scope';job.reason=sent?'接收状态未知':reasons[job.reasonCode]}})
   }}
   await bounded(submit(),180,null)
   return receipt(job)

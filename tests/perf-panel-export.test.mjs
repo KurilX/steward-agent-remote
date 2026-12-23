@@ -22,12 +22,21 @@ test('slow optional shares do not stall rows; late share result appears, identic
  shares.resolve({shares:[{shareId:'demo',link:'synthetic'}]});await wait(2)
  const fresh=await ops.handle('snapshot',{since:again.value.cursor});assert.equal(fresh.value.shares[0].shareId,'demo');assert.equal(fresh.value.sharesError,null)
 })
-test('hung required host read releases waiters without piling up jobs and recovers when host settles',async()=>{
+test('cold snapshots stay usable, dedupe hung adapters, recover with a bounded probe, ignore very late results',async()=>{
  const host=defer();let calls=0
- const {ops}=setup({sessionController:{list:()=>{calls++;return calls===1?host.promise:{items:[]}}}},{snapshotBudgetMs:30})
- await assert.rejects(()=>ops.handle('snapshot',{}),/超时/);await assert.rejects(()=>ops.handle('snapshot',{}),/超时/)
- assert.equal(calls,1);host.resolve({items:[]});await wait(4)
- assert.ok((await ops.handle('snapshot',{})).ok)
+ const {ops}=setup({sessionController:{list:()=>{
+   calls++;return calls===1?host.promise:{items:[{sessionId:'root',projections:{values:{title:'recovered title'}}}]}
+ },state:()=>({active:true,running:false,queue:[],pendingInput:[]})}},{snapshotStageMs:25,snapshotRetryMs:45},
+ {settings:{stewardId:'root'},watch:{root:{sessionId:'root',alias:'Saved steward'}}})
+ const cold=await ops.handle('snapshot',{});assert.ok(cold.ok)
+ assert.equal(cold.value.rows[0].display,'Saved steward')
+ assert.ok(cold.value.snapshotHealth.includes('snapshotDirectory'))
+ const immediate=await ops.handle('snapshot',{since:cold.value.cursor});assert.ok(immediate.ok);assert.equal(calls,1);assert.deepEqual(immediate.value.removed,[])
+ await wait(65)
+ const fresh=await ops.handle('snapshot',{});assert.equal(fresh.value.rows[0].title,'recovered title');assert.deepEqual(fresh.value.snapshotHealth,[])
+ host.resolve({items:[{sessionId:'root',projections:{values:{title:'stale title'}}}]});await wait(5)
+ const late=await ops.handle('snapshot',{});assert.equal(late.value.rows[0].title,'recovered title')
+ assert.equal(calls,3)
 })
 test('a timed-out source fails closed with progress; retry does not duplicate unresolved reads; a different session still exports',async()=>{
  let calls=0,dispose=0
