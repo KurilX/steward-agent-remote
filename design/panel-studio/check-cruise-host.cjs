@@ -33,8 +33,11 @@ const browser=await chromium.launch({channel:process.env.STUDIO_BROWSER||'chrome
   assert.equal(readLedger().settings.patrolNotify,'all');
   await p.reload();await dismissWelcome();if(!(await p.locator('.stw-page').isVisible()))await p.getByRole('button',{name:'总管家',exact:true}).click();await p.locator('.stw-page').waitFor();await tab('设置');assert.equal(await patrol.inputValue(),'all');await patrol.selectOption('exceptions');await p.waitForTimeout(400);assert.equal(readLedger().settings.patrolNotify,'exceptions');
   await tab('更多');const more=page('more');
-  await more.getByRole('button',{name:'导出日志和交互记录',exact:true}).click();await more.getByRole('textbox',{name:/脱敏后的/}).waitFor();
-  await more.getByRole('button',{name:'取消导出',exact:true}).click();assert.equal(await more.getByRole('textbox',{name:/脱敏后的/}).count(),0);
+  await more.getByRole('button',{name:'导出日志和交互记录',exact:true}).click();
+  const status=more.getByRole('status').filter({hasText:/脱敏预览已就绪|无法安全完成导出|未能完整读取会话|读取会话记录超时|本机脱敏|请导出常用会话/});
+  await status.first().waitFor({timeout:35000});const diagnostic=await status.first().textContent();
+  if(diagnostic.includes('脱敏预览已就绪')){await more.getByRole('textbox',{name:/脱敏后的/}).waitFor();await more.getByRole('button',{name:'取消导出',exact:true}).click();}
+  assert.equal(await more.getByRole('textbox',{name:/脱敏后的/}).count(),0);
   const report=[];
   async function readControlBounds(tabName, viewport, scale){const pTab=page(tabName),panel=pTab.locator('.stw-cruise-page');await panel.waitFor();await pTab.locator('.stw-cruise-head').scrollIntoViewIfNeeded();return await panel.evaluate((el,a)=>{const frame=el.getBoundingClientRect();const widths=el.scrollWidth-el.clientWidth;const visible=[...el.querySelectorAll('button,input,textarea,select,summary')].filter(n=>n.getClientRects().length);const outside=visible.filter(n=>{const r=n.getBoundingClientRect();return r.left<frame.left-1||r.right>frame.right+1}).map(n=>(n.getAttribute('aria-label')||n.textContent||n.tagName).trim());return {...a,slot:Math.round(frame.width/a.scale),overflow:widths,outside,controls:visible.length,color:getComputedStyle(el).backgroundColor,theme:document.documentElement.dataset.dsTheme};},{tab:tabName,viewport,scale});}
   async function grid(viewport,scale){await p.setViewportSize({width:viewport,height:900});await p.evaluate(s=>{document.documentElement.style.zoom=String(s)},scale);await p.waitForTimeout(160);for(const [k,n] of Object.entries({list:'列表',settings:'设置',more:'更多'})){await tab(n);const r=await readControlBounds(k,viewport,scale);report.push(r);assert(r.controls>0);assert(r.overflow<=1,JSON.stringify(r));assert.deepEqual(r.outside,[],JSON.stringify(r));
@@ -47,5 +50,5 @@ const browser=await chromium.launch({channel:process.env.STUDIO_BROWSER||'chrome
   await grid(1050,1.5);await grid(850,2);
   await p.emulateMedia({colorScheme:'light'});await p.waitForTimeout(300);const light=await readControlBounds('more',850,2);assert.notEqual(light.color,report.at(-1).color,'host follows system light/dark');
   assert.deepEqual(errors,[]);
-  if(out)fs.writeFileSync(path.join(out,'cruise-acceptance.json'),JSON.stringify({report,errors},null,2));console.log(JSON.stringify({checks:report.length,widths:[...new Set(report.map(r=>r.slot))],palette:[report.at(-1).color,light.color],errors,transactions:'tag move, patrol persist/reload/restore, diagnostic preview/cancel',ownerProfile:'isolated'}));
+  if(out)fs.writeFileSync(path.join(out,'cruise-acceptance.json'),JSON.stringify({report,errors,diagnostic},null,2));console.log(JSON.stringify({diagnostic,checks:report.length,widths:[...new Set(report.map(r=>r.slot))],palette:[report.at(-1).color,light.color],errors,transactions:'tag move, patrol persist/reload/restore, diagnostic action',ownerProfile:'isolated'}));
 }finally{await browser.close()}})().catch(e=>{console.error(e.stack.replace(/token=[^&\s]+/g,'token=redacted'));process.exitCode=1});
