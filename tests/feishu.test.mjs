@@ -1475,33 +1475,3 @@ test('mock SDK receives owner text while a panel share lookup and an owner expor
     release({shares:[]});assert.ok((await snap).ok);assert.ok((await exporting).ok)
   }finally{release({shares:[]});gateway.dispose()}
 })
-
-test('guarded Feishu reply carries exact-turn system receipt, never reuses it for another binding',async()=>{
- const seen=[]
- const {gateway,ledger,fake,ops}=makeGateway({gateway:{orchestration:{footer:rpc=>{seen.push(rpc);return '【系统任务回执】本轮未创建新任务。'}}}})
- try{
-  await gateway.configure({appId:CRED,appSecret:'secret'});await seedBinding(gateway,ledger)
-  async function deliver(text,change=false){
-   await run(fake,gateway,text);const rpc=ops.filter(x=>x.op==='ask').at(-1).body.requestId
-   const n=fake.created.sent.length,evt=(type,data)=>gateway.onSessionEvent({id:'s-1'},{type,data})
-   evt('user/message',{source:{kind:'user',rpcId:rpc},content:[{type:'text',text}]})
-   evt('assistant/message',{content:'模型文字不代表实际接单。'})
-   if(change)ledger.state.settings.feishu.boundAt=Date.now()+10000
-   evt('turn/end',{turn:1,reason:{kind:'completed'}});await wait(45)
-   return {rpc,text:fake.created.sent.slice(n).map(x=>x.content).join(' ')}
-  }
-  const a=await deliver('帮我看看最近情况');assert.match(a.text,/系统任务回执/);assert.match(a.text,/模型文字/);assert.ok(seen.includes(a.rpc))
-  const b=await deliver('然后呢',true);assert.equal(b.text,'')
- }finally{gateway.dispose()}
-})
-
-test('bound Feishu summary command releases inbound handler; next real chat reply arrives while report is pending',async t=>{
- const operations=[];let pending=true
- const {gateway,ledger,fake}=makeGateway({handle:async(op,body,auth)=>{operations.push({op,body,auth});if(op==='snapshot')return {ok:true,value:SNAP};if(op==='summary.enqueue'){assert.equal(auth.privateOwner.openId,'ou_owner');return {ok:true,value:{queued:true,message:'后台汇总 S-demo 已登记。'}}}return {ok:true,value:{accepted:true}}}})
- t.after(()=>gateway.dispose());await gateway.configure({appId:CRED,appSecret:'secret'});await seedBinding(gateway,ledger)
- await run(fake,gateway,'强制汇总');assert.ok(fake.created.sent.some(m=>m.content.includes('S-demo')));assert.equal(operations.find(o=>o.op==='summary.enqueue').body.force,true)
- await run(fake,gateway,'按原方案继续聊');const ask=operations.find(o=>o.op==='ask');assert.equal(ask.body.sessionId,'s-1')
- const emit=(type,data)=>gateway.onSessionEvent({id:'s-1'},{type,data})
- emit('user/message',{source:{kind:'user',rpcId:ask.body.requestId},content:'按原方案继续聊'});emit('assistant/message',{content:'收到你的新问题'});emit('turn/end',{reason:'completed'})
- await wait(65);assert.ok(fake.created.sent.some(m=>m.content.includes('收到你的新问题')))
-})

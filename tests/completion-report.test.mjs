@@ -82,15 +82,15 @@ test('real registered-assistant dispatch path reports its return without a secon
  assert.equal(f.calls.length,1);assert.equal(f.reports.length,1)
  assert.match(agenda(f.ledger.snapshot())[0].note,/已执行/)
 })
-test('unset runs isolated fallback; phone-only/direct children and scheduled notices never use this model',async t=>{
- const f=fixture();t.after(()=>f.notify.dispose());f.event();await f.notify.flush();await f.notify.settleReports();assert.equal(f.prompts.length,0);assert.equal(f.calls.length,0);assert.equal(f.raw.length,0);assert.equal(f.reports.length,1)
+test('unset retains previous steward reply flow; phone-only/direct children and scheduled notices never use this model',async t=>{
+ const f=fixture();t.after(()=>f.notify.dispose());f.event();await f.notify.flush();assert.equal(f.prompts.length,1);assert.equal(f.calls.length,0);assert.equal(f.raw.length,1)
  await f.save(selected)
  f.notify.onSubagentEnd({id:'direct',parentSessionId:chief,stopReason:'completed',lastAssistantMessage:'direct completion'});await f.notify.flush()
  // Failing scheduled patrol has a known exception and needs no classifier model.
  f.notify.onSessionEvent({id:'b'},{type:'user/message',data:{source:{kind:'schedule',taskId:'schedule1'},content:'巡查'}})
  f.notify.onSessionEvent({id:'b'},{type:'turn/end',time:2,data:{turn:3,reason:'error'}})
- await f.notify.flush();await f.notify.settleReports();assert.equal(f.calls.length,0);assert.equal(f.reports.length,1)
- assert.ok(f.raw.flat().some(i=>i.sessionId==='direct'));assert.equal(f.prompts.length,0)
+ await f.notify.flush();await f.notify.settleReports();assert.equal(f.calls.length,0);assert.equal(f.reports.length,0)
+ assert.ok(f.raw.flat().some(i=>i.sessionId==='direct'));assert.ok(f.prompts.some(p=>p.content[0].text.includes('定时巡查')))
 })
 test('catalog outage, partial stream failure, and absent evidence keep marked snippets, no hidden fallback/replay',async t=>{
  for(const mode of ['catalog','finish','empty']){
@@ -107,9 +107,9 @@ test('slow report leaves ordinary queue free; reset or rebind cannot deliver sta
  for(let i=0;i<30 && !f.calls.length;i++)await new Promise(r=>setImmediate(r))
  assert.equal(f.calls.length,1)
  if(change==='binding') f.ledger.state.settings.feishu.boundOpenId='different'
- if(change==='selection'){await f.save(null);f.event(f.notify,'b',2);await f.notify.flush();assert.equal(f.prompts.length,0)}
+ if(change==='selection'){await f.save(null);f.event(f.notify,'b',2);await f.notify.flush();assert.equal(f.prompts.length,1)}
  if(change==='owner')f.ledger.state.settings.stewardId='different'
  if(change==='dispose')f.notify.dispose()
- release();await f.notify.settleReports();assert.equal(f.reports.length,change==="selection"?1:0);assert.equal(f.calls.length,1)
+ release();await f.notify.settleReports();assert.equal(f.reports.length,0);assert.equal(f.calls.length,1)
  }
 })

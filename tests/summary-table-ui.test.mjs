@@ -171,7 +171,7 @@ test('0.3.7 客户端：点「生成汇总」调用 summary op 并用表格展�
   globalThis.fetch = async (url, options) => {
     const payload = JSON.parse(String(options && options.body))
     calls.push(payload)
-    return { ok: true, json: async () => ({ ok: true, value: payload.op === 'summary.enqueue' ? {queued:true,message:'后台汇总已登记'} : null }) }
+    return { ok: true, json: async () => ({ ok: true, value: payload.op === 'summary' ? SUMMARY : null }) }
   }
   try {
     app.render()
@@ -183,9 +183,7 @@ test('0.3.7 客户端：点「生成汇总」调用 summary op 并用表格展�
     gen.props.onClick()
     await new Promise((resolve) => setTimeout(resolve, 10))
     tree = app.render()
-    assert.equal(calls.filter((item) => item.op === 'summary.enqueue').length, 1, '应登记后台汇总')
-    assert.equal(byType(panel(tree,'summary'),'table').length,0,'排队回执不是已生成的表格')
-    app.set(0,{...SNAPSHOT,summary:SUMMARY});tree=app.render()
+    assert.equal(calls.filter((item) => item.op === 'summary').length, 1, '应调用 summary op')
     const after = panel(tree, 'summary')
     const table = byType(after, 'table')
     assert.equal(table.length, 1, '应渲染汇总表格')

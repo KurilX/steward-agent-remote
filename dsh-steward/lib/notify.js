@@ -5,7 +5,7 @@
 //   - 目标是总管家名下常用的会话，或它们的 agent 子会话（subagents.listDescendants）；
 //   - 总管家自己的回合结束不触发（否则会自己通知自己，形成循环）；
 //   - 同一会话在冷却时间内只通知一次；短时间多个会话完成时合并成一条通知；
-//   - 完成报告经独立后台生成；下一轮读取已登记事实，不向主管家队列写入模拟用户消息。
+//   - 通知通过 sessionController.prompt 以 queue 模式发给总管家会话，由总管家决定是否调工具去看、去总结。
 // 默认开启；台账 settings.autoNotify.enabled === false 时关闭。
 
 import { captureSummaryRecipient, runCompletionReport } from './completion-report.js'
@@ -65,11 +65,12 @@ export function formatCompletionNotice(items) {
   return lines.join('\n')
 }
 
-export function createAutoNotify({ getCtx, ledger, logger, pushCompletions, pushPatrol, pushReport,scoped }) {
+export function createAutoNotify({ getCtx, ledger, logger, pushCompletions, pushPatrol, pushReport }) {
   let timer = null
   let flushing = false
   let reports = Promise.resolve(), queuedReports = 0
   const stopReports = new AbortController()
+  let lastPromptAt = 0
   const pending = new Map()
   const lastNotified = new Map()
   const lastAssistant = new Map()
@@ -154,6 +155,7 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions, push
         pending.clear()
         return
       }
+      const controller = getService(ctx, 'sessionController')
 
       const { ids: allowed, names, roots, phoneOnly } = await watchedTargets(ctx)
       if (stewardId) allowed.add(stewardId)
@@ -220,11 +222,11 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions, push
         if (signal.notifyNormal || !patrolMode(ledger.snapshot().settings)) notifyItems.push(item)
       }
       // Replace only an ordinary task summary; scheduled and phone-only notices stay on their normal path.
-      const dedicated = new Set(stewardId && (selection || pushReport || !pushCompletions)
+      const dedicated = new Set(stewardId && selection
         ? notifyItems.filter(item => !item.schedule && !item.phoneOnly) : [])
       const original = notifyItems.filter(item => !dedicated.has(item))
       if (pushCompletions && !disposed && original.length) {
-        Promise.resolve().then(() => pushCompletions(original,recipient)).catch(err =>
+        Promise.resolve().then(() => pushCompletions(original)).catch(err =>
           logger?.warn?.('steward: 飞书完成通知失败 ' + err.message))
       }
       if (pushPatrol && !disposed && patrolMode(ledger.snapshot().settings)) {
@@ -252,9 +254,33 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions, push
           reports = reports.then(()=>runCompletionReport(job)).catch(()=>logger?.warn?.('steward: 完成总结记录写入失败')).finally(()=>{queuedReports--})
         }
       }
-      // No synthetic user prompts. Return facts through the next real owner turn.
-      if(!disposed && stewardId && ledger.snapshot().settings.stewardId===stewardId)
-        await ledger.audit({action:'auto-notify',target:stewardId,after:{sessions:items.map(i=>i.sessionId),delivery:'background'},confirmation:'n/a'}).catch(()=>{})
+      if (disposed || !stewardId || !controller?.prompt || ledger.snapshot().settings.stewardId !== stewardId) return
+      const text = formatCompletionNotice(original.filter(item => !item.phoneOnly).concat(patrolItems.filter(r=>r.transition && patrolMode(ledger.snapshot().settings)).map(r=>({sessionId:r.incident.sessionId,label:r.incident.title,reason:'定时巡查 '+r.incident.status+' · '+r.incident.detail}))))
+      if (text === '') return
+      // 两次通知之间留出间隔，避免连续轰炸总管家
+      const wait = Math.max(0, lastPromptAt + NOTIFY_GAP_MS - Date.now())
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait))
+      if (disposed) return
+      lastPromptAt = Date.now()
+      try {
+        await controller.prompt(
+          {
+            requestId: `steward-auto-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+            sessionId: stewardId,
+            mode: 'queue',
+            content: [{ type: 'text', text }],
+            clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          },
+          NO_ABORT_SIGNAL,
+        )
+        try {
+          await ledger.audit({ action: 'auto-notify', target: stewardId, after: { sessions: items.map((item) => item.sessionId) }, confirmation: 'n/a' })
+        } catch {
+          /* 审计失败不影响通知 */
+        }
+      } catch (err) {
+        logger?.warn?.(`steward: auto-notify failed: ${err?.message ?? String(err)}`)
+      }
     } catch (err) {
       logger?.warn?.(`steward: auto-notify flush failed: ${err?.message ?? String(err)}`)
     } finally {
@@ -286,7 +312,6 @@ export function createAutoNotify({ getCtx, ledger, logger, pushCompletions, push
     }
     if (event.type !== 'turn/end') return
     const rpc=turnSource.get(sessionId)?.mixedSource ? null : turnSource.get(sessionId)?.runId
-    if(scoped?.(sessionId,rpc)){turnSource.delete(sessionId);lastAssistant.delete(sessionId);pending.delete(sessionId);return}
     void finishLongQuery(ledger,sessionId,rpc,event.data?.turn??null,reasonKind(event.data?.reason),Boolean(lastAssistant.get(sessionId))).catch(e=>logger?.warn?.(e.message))
     if (!enabled()) {turnSource.delete(sessionId);lastAssistant.delete(sessionId);return}
     const turn = typeof event.data?.turn === 'number' ? event.data.turn : null
