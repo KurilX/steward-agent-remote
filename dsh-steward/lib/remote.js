@@ -188,7 +188,7 @@ function descriptors() {
  * @returns 清理函数（卸载时撤销 provide / typert.register）
  */
 export function createRemote(deps) {
-  const ops = createOps(deps)
+  const ops = deps.ops ?? createOps(deps)
   const svc = createService(deps, ops)
   const status = { at: null, provide: null, register: null, visible: null, catalog: null }
 

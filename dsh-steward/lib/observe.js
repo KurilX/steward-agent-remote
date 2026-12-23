@@ -182,25 +182,28 @@ export function recentChat(events) {
 }
 
 /** 读一份事件的扁平数组，失败返回 [] */
-export async function readEvents(ctx, sessionId) {
+export async function readEvents(ctx, sessionId, {strict=false,signal}={}) {
   const query = getService(ctx, 'sessionQuery')
-  if (!query) return []
-  try {
-    const obs = await query.observeSession(sessionId, { projectionMode: 'none' })
-    const source = obs?.events
-    const events = Array.isArray(source) ? source.slice() : []
-    disposeObservation(obs)
-    return events
-  } catch {
-    /* 落到 readSession */
+  if (query) {
+    let obs
+    try {
+      signal?.throwIfAborted()
+      obs = await query.observeSession(sessionId, {projectionMode:'none',...(signal?{signal}:{})})
+      signal?.throwIfAborted()
+      const source=obs?.events
+      if(Array.isArray(source))return source.slice()
+    } catch { /* fall back to persisted data */ }
+    finally { disposeObservation(obs) }
+    signal?.throwIfAborted()
+    try {
+      const snap=await query.readSession(sessionId)
+      signal?.throwIfAborted()
+      const events=snap?.events ?? snap?.session?.events
+      if(Array.isArray(events))return events.slice()
+    } catch { /* report unavailable for export; keep legacy UI fallback */ }
   }
-  try {
-    const snap = await query.readSession(sessionId)
-    const events = snap?.events ?? snap?.session?.events ?? []
-    return Array.isArray(events) ? events.slice() : []
-  } catch {
-    return []
-  }
+  if(strict)throw Error('未能完整读取会话，未生成导出；可重试或选择单个会话')
+  return []
 }
 
 /** 标题：readTitleSnapshot 拿不到就退回 undefined */
@@ -219,11 +222,11 @@ export async function readTitle(ctx, sessionId, fallback) {
 }
 
 /** 运行态：只对 live 会话可信，读不到就当未知 */
-export async function readState(ctx, sessionId) {
+export async function readState(ctx, sessionId, signal = NO_ABORT_SIGNAL) {
   const controller = getService(ctx, 'sessionController')
   if (!controller) return null
   try {
-    const state = await controller.state({ sessionId }, NO_ABORT_SIGNAL)
+    const state = await controller.state({ sessionId }, signal)
     if (!state) return null
     const pending = Array.isArray(state.pendingInput) ? state.pendingInput : []
     const queue = Array.isArray(state.queue) ? state.queue : []
@@ -246,12 +249,12 @@ export async function readState(ctx, sessionId) {
  *   actionCards   —— 挂起中的「行动卡」（propose_action），带 verb 和 details
  * 读投影不会唤醒冷会话（宿主走 usingObservation({projection:true})），所以冷会话也能看到。
  */
-export async function readDecisionProjections(ctx, sessionId) {
+export async function readDecisionProjections(ctx, sessionId, signal = NO_ABORT_SIGNAL) {
   const controller = getService(ctx, 'sessionController')
   if (!controller?.projections) return { questions: [], cards: [], settled: [] }
   let values = null
   try {
-    const value = await controller.projections({ sessionId }, NO_ABORT_SIGNAL)
+    const value = await controller.projections({ sessionId }, signal)
     values = value?.values ?? value?.projections?.values ?? null
   } catch {
     return { questions: [], cards: [], settled: [] }
@@ -389,11 +392,11 @@ export async function mapLimited(list, fn, limit = 6) {
   return result
 }
 
-export async function buildRows(ctx, entries, directory = new Map()) {
+export async function buildRows(ctx, entries, directory = new Map(), signal) {
   const controller = getService(ctx, 'sessionController')
   if (!directory.has('items') && controller) {
     try {
-      const value = await controller.list({}, NO_ABORT_SIGNAL)
+      const value = await controller.list({}, signal ?? NO_ABORT_SIGNAL)
       const items = Array.isArray(value?.items) ? value.items : []
       directory.set('items', items)
     } catch {
@@ -404,11 +407,12 @@ export async function buildRows(ctx, entries, directory = new Map()) {
   if(!directory.has('scheduled')) directory.set('scheduled',await scheduleTargets(ctx))
   const byId = new Map((directory.get('items') || []).map(item=>[item.sessionId,item]))
   const rows = await mapLimited(entries, async entry => {
+    signal?.throwIfAborted()
     const summary = byId.get(entry.sessionId) ?? null
     const [state,title,decisions,background] = await Promise.all([
-      readState(ctx, entry.sessionId),
-      readTitle(ctx, entry.sessionId, summary?.projections?.values?.title),
-      readDecisionProjections(ctx, entry.sessionId),
+      readState(ctx, entry.sessionId, signal),
+      typeof summary?.projections?.values?.title==='string' && summary.projections.values.title.trim() || readTitle(ctx, entry.sessionId),
+      readDecisionProjections(ctx, entry.sessionId, signal),
       backgroundReason(ctx,entry.sessionId,directory.get('scheduled')),
     ])
     const pressure = decisions.pressure ?? null
@@ -476,14 +480,15 @@ export async function buildRows(ctx, entries, directory = new Map()) {
  * 用 subagents.listDescendants —— 只读目录，不唤醒任何 Agent。
  * 子会话的行跟主会话行同一形状，外加 depth / parentId / activity。
  */
-export async function attachDescendants(ctx, rows) {
+export async function attachDescendants(ctx, rows, signal) {
   const subagents = getService(ctx, 'subagents')
   await mapLimited(rows, async row => {
+    signal?.throwIfAborted()
     row.children = []
     if (!subagents?.listDescendants) return
     let entries = []
     try {
-      entries = await subagents.listDescendants(row.sessionId, NO_ABORT_SIGNAL)
+      entries = await subagents.listDescendants(row.sessionId, signal ?? NO_ABORT_SIGNAL)
     } catch {
       entries = []
     }
@@ -503,7 +508,7 @@ export async function attachDescendants(ctx, rows) {
 }
 
 /** 把事件流压成「人类能扫的细节」 */
-export async function buildDetail(ctx, sessionId, { turns = 6, includeTools = false, events: preloaded } = {}) {
+export async function buildDetail(ctx, sessionId, { turns = 6, includeTools = false, events: preloaded, signal } = {}) {
   const events = Array.isArray(preloaded) ? preloaded : await readEvents(ctx, sessionId)
   // 0.3.10：面板默认读最近 20 轮、可继续加载更早上下文，这里不再把上限锁死在 20；
   // 仍留一个保护上限，避免一次把超长会话整个读出来。
@@ -514,9 +519,12 @@ export async function buildDetail(ctx, sessionId, { turns = 6, includeTools = fa
   // 要看它落在哪一轮，只能跟着事件流里的 turn/start 走（见 0.3.2 修复）。
   // 兼容旧数据：事件自带 data.turn 时仍以它为准；没有任何 turn/start 时归到第 0 轮。
   const byTurn = new Map()
+  let scanned=0
+  const yieldIO=()=>new Promise(resolve=>setImmediate(resolve))
   const explicitTurns = new Set()
   let currentTurn = 0
   for (const event of events) {
+    if((++scanned & 2047)===0){await yieldIO();signal?.throwIfAborted()}
     const type = event?.type
     if (type === 'turn/start' || type === 'turn/end') {
       explicitTurns.add(typeof event?.data?.turn === 'number' ? event.data.turn : currentTurn)
@@ -601,10 +609,12 @@ export async function buildDetail(ctx, sessionId, { turns = 6, includeTools = fa
   }
 
   for (const turn of keep) {
+    if((++scanned & 15)===0){await yieldIO();signal?.throwIfAborted()}
     const turnBlocks = []
     const legacy = []
     push(`\n— 第 ${turn} 轮 —`)
     for (const event of byTurn.get(turn)) {
+      if((++scanned & 255)===0){await yieldIO();signal?.throwIfAborted()}
       eventTime = event?.time
       const type = event?.type
       if (type === 'user/message') {
@@ -755,11 +765,14 @@ export async function collectInteractions(ctx, events, { resolveName, maxTargets
     } else turn = currentTurn
     turnOf.set(event, turn)
   }
-  const isMeaningfulTurn = (turn) => explicitTurns.has(turn)
-    || list.some((event) => turnOf.get(event) === turn && (event?.type === 'user/message' || event?.type === 'assistant/message'))
-  const meaningfulTurns = [...new Set(turnOf.values())].filter(isMeaningfulTurn).sort((a, b) => a - b)
-  const latestTurn = meaningfulTurns.length > 0 ? meaningfulTurns[meaningfulTurns.length - 1] : null
-  const scopeToLatest = Boolean(latestTurn !== null) && latestOnly
+  let latestTurn=null
+  if(latestOnly)for(const event of list){
+    const turn=turnOf.get(event)
+    if(explicitTurns.has(turn)||event?.type==='user/message'||event?.type==='assistant/message'){
+      if(latestTurn===null || turn>latestTurn)latestTurn=turn
+    }
+  }
+  const scopeToLatest = latestOnly && latestTurn!==null
   const results = new Map()
   for (const event of list) {
     if (event?.type !== 'tool/result') continue

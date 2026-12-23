@@ -1,5 +1,5 @@
 import {scrub} from './export-review.js'
-import {buildDetail, readTitle, cleanVisibleText, readEvents} from './observe.js'
+import {buildDetail, readTitle, cleanVisibleText, readEvents, mapLimited} from './observe.js'
 import {resolveOutlineModel, resolveLlmService} from './outline.js'
 import {meteredStream} from './usage.js'
 
@@ -83,26 +83,38 @@ export function diagnosticLogger(sink) {
   return logger
 }
 
-export async function diagnostics(ctx,ledger,sessionId,logger) {
+export async function diagnostics(ctx,ledger,sessionId,logger,{signal,onProgress=()=>{},source,title}={}) {
   const state=ledger.snapshot()
   const ids=new Set(Object.keys(state.watch))
   if(state.settings.stewardId) ids.add(state.settings.stewardId)
   if(sessionId && !ids.has(sessionId)) throw Error('请导出常用会话或总管家的记录')
-  const sessions=[]
-  for(const id of sessionId?[sessionId]:ids) {
-    const events=await readEvents(ctx,id)
-    const detail=await buildDetail(ctx,id,{turns:100,events})
-    const interactions=events.filter(e=>e.type==='tool/call'||e.type==='tool/result').slice(-500).map(e=>({
-      at:e.time,type:e.type,name:e.data?.name,callId:e.data?.callId||e.data?.message?.toolCallId,error:e.data?.error?.code,
-      failed:Boolean(e.data?.error||e.data?.message?.isError),
-    }))
-    sessions.push({interactions,sessionId:id,tag:state.watch[id]?.tag,title:await readTitle(ctx,id,id),totalTurns:detail.totalTurns,
+  const list=sessionId?[sessionId]:[...ids], logs=logger?.records?.slice()||[]
+  let completed=0
+  onProgress({stage:'collect',done:0,total:list.length})
+  const sessions=await mapLimited(list,async id=>{
+    await new Promise(r=>setImmediate(r))
+    signal?.throwIfAborted()
+    const events=source?await source(id,signal):await readEvents(ctx,id,{strict:true,signal})
+    signal?.throwIfAborted()
+    const detail=await buildDetail(ctx,id,{turns:100,events,signal})
+    const interactions=[]
+    for(let i=events.length-1;i>=0&&interactions.length<500;i--){
+      const e=events[i]
+      if(e?.type==='tool/call'||e?.type==='tool/result')interactions.push({
+        at:e.time,type:e.type,name:e.data?.name,callId:e.data?.callId||e.data?.message?.toolCallId,error:e.data?.error?.code,
+        failed:Boolean(e.data?.error||e.data?.message?.isError)})
+      if((i & 4095)===0){await new Promise(r=>setImmediate(r));signal?.throwIfAborted()}
+    }
+    interactions.reverse()
+    const record={interactions,sessionId:id,tag:state.watch[id]?.tag,title:title?await title(id):await readTitle(ctx,id,id),totalTurns:detail.totalTurns,
       turns:detail.transcript.map(t=>({turn:t.turn,blocks:t.blocks.filter(b=>['assistant','user','note','auto-notify'].includes(b.kind))
-        .map(b=>({kind:b.kind,at:b.at,text:cleanVisibleText(b.text).slice(0,4000)}))}))})
-  }
+        .map(b=>({kind:b.kind,at:b.at,text:cleanVisibleText(b.text).slice(0,4000)}))}))}
+    onProgress({stage:'collect',done:++completed,total:list.length})
+    return record
+  },2)
   const audit=state.audit.filter(a=>!sessionId || a.target===sessionId).map(({at,action,target,after})=>({
     at,action,target,status:after?.status,callId:after?.callId,error:after?.error,model:after?.model,
   }))
-  return {exportedAt:new Date().toISOString(),logs:logger?.records?.slice()||[],audit,sessions,
+  return {exportedAt:new Date().toISOString(),logs,audit,sessions,
     decisions:(state.decisions||[]).filter(d=>d.owner===state.settings.stewardId && (!sessionId||d.sessionId===sessionId))}
 }

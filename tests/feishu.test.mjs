@@ -1444,3 +1444,26 @@ test('registered Feishu inbound path recognizes standalone and captioned user im
     assert.ok(fake.created.sent.some(p=>p.content.includes('多图未投递')))
   }finally{gateway.dispose()}
 })
+
+test('mock SDK receives owner text while a panel share lookup and an owner export are in flight',async()=>{
+  const {createOps}=await import('../dsh-steward/lib/route.js')
+  const {createConfirmsStub}=await import('./helpers.mjs')
+  let release,entered,accepted;const pending=new Promise(r=>release=r),seen=new Promise(r=>entered=r),ticket=new Promise(r=>accepted=r)
+  const deps={getCtx:()=>({get:k=>k==='liveshareShares'?{list:()=>{entered();return pending}}:null}),
+    ledger:createLedgerStub(),confirms:createConfirmsStub(),getStewardId:()=>null,
+    logger:{records:Array.from({length:1200},(_,i)=>({message:('synthetic note '+i+' ').repeat(40)}))}}
+  const panel=createOps(deps),snap=panel.handle('snapshot',{});await seen
+  const {gateway,ledger,fake}=makeGateway({gateway:{getStewardId:()=>'s-1'},handle:async(op)=>{
+    assert.equal(op,'ask');accepted();return {ok:true,value:{accepted:true}}}})
+  try{
+    await gateway.configure({appId:CRED,appSecret:'secret'});await seedBinding(gateway,ledger)
+    const exporting=panel.handle('diagnostics',{action:'preview',token:'test',paged:true},{ownerHttp:true})
+    const deliver=fake.created.dispatchers.at(-1).handlers['im.message.receive_v1']
+    const ack=deliver({sender:{sender_id:{open_id:'ou_owner'},sender_type:'user'},message:{
+      message_id:'synthetic-check',chat_id:'oc_chat_1',chat_type:'p2p',message_type:'text',content:JSON.stringify({text:'请检查进度'})}})
+    assert.equal(ack,undefined)
+    await ticket
+    assert.notEqual((await panel.handle('diagnostics',{action:'status',token:'test'},{ownerHttp:true})).value.stage,'idle')
+    release({shares:[]});assert.ok((await snap).ok);assert.ok((await exporting).ok)
+  }finally{release({shares:[]});gateway.dispose()}
+})

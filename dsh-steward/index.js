@@ -1,3 +1,4 @@
+import {createPerfStats} from './lib/perf-read.js'
 // dsh-steward / index.js —— 宿主半
 // 只用 node 内置模块，没有第三方依赖（config 目前为空，见 loadSet）。
 
@@ -7,7 +8,7 @@ import { createSupervisorModels } from './lib/supervisor-models.js'
 import { createLedger } from './lib/ledger.js'
 import { createConfirmStore } from './lib/confirm.js'
 import { createTools } from './lib/tools.js'
-import { createRoute } from './lib/route.js'
+import { createRoute, createOps } from './lib/route.js'
 import { createRemote } from './lib/remote.js'
 import { renderOverview } from './lib/overview.js'
 import { diagnosticLogger } from './lib/groups.js'
@@ -72,6 +73,7 @@ export function apply(ctx, config) {
   const switches = createSwitches({getCtx,ledger,logger})
   ctx.effect(()=>switches.start(),'steward: model queue')
   const revisions = new Map()
+  const perfStats=createPerfStats()
   // 尚未落为 assistant/message 的可见增量只保留短尾部，不存推理内容。
   const liveText = new Map()
   const requests=new Map()
@@ -81,7 +83,7 @@ export function apply(ctx, config) {
   const images=createImageRelay({getCtx,ledger,reports,sendImage:(...args)=>feishu.sendOwnerImage(...args)})
   const models=createSupervisorModels({getCtx,ledger,switches,notify:(...args)=>feishu.notifyModel(...args)})
   const feishu = createFeishuGateway({
-    reports,models,images,getStewardId,
+    reports,models,images,getStewardId,perfStats,
     managedQuestions:true,
     getCtx,
     ledger,
@@ -155,40 +157,14 @@ export function apply(ctx, config) {
     }
   }, 'steward: tools')
 
-  // ── 面板接口（桌面端 HTTP）──
-  ctx.effect(() => {
-    const register = createRoute({
-      planner,
-      getCtx,
-      ledger,
-      confirms,
-      getStewardId,
-      logger,
-      feishu,
-      opsRef,
-      switches,inbox,revisions,liveText,requests,reports,models,images,
-      renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
-    })
-    return register()
-  }, 'steward: panel route')
-
+  // HTTP、飞书和 Typert 共用相同的只读快照与游标；所有者标记仍逐请求校验。
+  const panelDeps = { perfStats,planner,getCtx,ledger,confirms,getStewardId,logger,feishu,opsRef,
+    switches,inbox,revisions,liveText,requests,reports,models,images,
+    renderOverview:(rows,options)=>renderOverview(rows,{...options,ctx}) }
+  const ops = createOps(panelDeps)
+  ctx.effect(() => createRoute({...panelDeps,ops})(), 'steward: panel route')
   ctx.effect(() => planner.start(), 'steward: planner')
-
-  // ── 面板接口（Typert Remote：手机 Liveshare viewer 用这一条；桌面端也能用）──
-  ctx.effect(() => {
-    const register = createRemote({
-      planner,
-      getCtx,
-      ledger,
-      confirms,
-      getStewardId,
-      logger,
-      feishu,
-      switches,inbox,revisions,liveText,requests,reports,models,images,
-      renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
-    })
-    return register()
-  }, 'steward: panel remote')
+  ctx.effect(() => createRemote({...panelDeps,ops})(), 'steward: panel remote')
 
   // ── 总管家专属系统提示段 ──
   // 只在总管家会话里生效：其它会话拿到空字符串，等于没有这段。
