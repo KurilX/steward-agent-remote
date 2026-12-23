@@ -138,6 +138,32 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
     // ───────────────────────────── 文案 ─────────────────────────────
 
     const zh = {
+      railList: "会话巡航",
+      railListSub: "优先看待你处理，其余会话按进度分组。",
+      railSearch: "搜索会话、编号、模型或标签",
+      railAll: "全部状态",
+      railAction: "待你处理",
+      railWorking: "运行与排队",
+      railQuiet: "空闲与未启动",
+      railUnknown: "状态未同步",
+      railByStatus: "按状态",
+      railByTag: "按标签",
+      railTagTools: "标签管理",
+      railNone: "没有符合条件的会话",
+      railSeen: "显示 {shown} / {total} 个常用会话",
+      railMetadata: "会话资料",
+      railSettings: "会话与全局偏好",
+      railSettingsSub: "会话操作和全局配置分开，不影响其他设置。",
+      railSessionGroup: "当前会话",
+      railGlobalGroup: "全局配置",
+      railAppearanceGroup: "管家头像",
+      railMoreSub: "按本机维护、连接共享和会话管理查找工具。",
+      railMaintenance: "维护与诊断",
+      railConnections: "连接与共享",
+      railSessions: "会话管理",
+      railDiagnostics: "诊断日志",
+      railFilterLabel: "会话状态",
+      railViewLabel: "列表分组方式",
       panel: '总管家',
       title: '总管家 · 常用会话总览',
       subtitle: '状态 · 详情 · 提纲 · 待拍板',
@@ -549,6 +575,32 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
     };
 
     const en = {
+      railList: "Session Watch",
+      railListSub: "Review items that need you first, then scan the remaining sessions.",
+      railSearch: "Search sessions, IDs, models or tags",
+      railAll: "All statuses",
+      railAction: "Needs you",
+      railWorking: "Running and queued",
+      railQuiet: "Idle or not started",
+      railUnknown: "Status not synced",
+      railByStatus: "By status",
+      railByTag: "By tag",
+      railTagTools: "Manage tags",
+      railNone: "No sessions match",
+      railSeen: "Showing {shown} / {total} watched sessions",
+      railMetadata: "Session information",
+      railSettings: "Session and global preferences",
+      railSettingsSub: "Session controls are separated from global preferences.",
+      railSessionGroup: "Current session",
+      railGlobalGroup: "Global preferences",
+      railAppearanceGroup: "Steward avatar",
+      railMoreSub: "Find tools for local maintenance, connections and session management.",
+      railMaintenance: "Maintenance and diagnostics",
+      railConnections: "Connections and sharing",
+      railSessions: "Manage sessions",
+      railDiagnostics: "Diagnostic logs",
+      railFilterLabel: "Session status",
+      railViewLabel: "Group sessions",
       panel: 'Steward',
       title: 'Steward · watched sessions',
       subtitle: 'state · detail · outline · decisions',
@@ -955,6 +1007,7 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
     // ───────────────────────────── 样式 ─────────────────────────────
 
     const CSS = [
+      "/* Scoped to the three Cruise pages: host drawer, summary, chat, and sidebar keep their own tokens. */\n.stw-cruise-page{color-scheme:light dark;--stw-cr-bg:light-dark(#f4f5fb,#14161e);--stw-cr-surface:light-dark(#fff,#202430);--stw-cr-ink:light-dark(#202744,#ecedff);--stw-cr-muted:light-dark(#4b536d,#b6b9cd);--stw-cr-line:light-dark(#c8cce2,#414459);--stw-cr-accent:light-dark(#4759ba,#b9c4ff);--stw-cr-tint:light-dark(#e6e9fb,#30354b);--stw-cr-amber:light-dark(#844718,#ffd486);--stw-cr-amber-bg:light-dark(#fff0d1,#4a352b);--stw-cr-soft:light-dark(#f0f1fa,#181b27);--stw-border:var(--stw-cr-line);--stw-border-soft:var(--stw-cr-line);--stw-tertiary:var(--stw-cr-muted);--stw-ink:var(--stw-cr-ink);--stw-wash:var(--stw-cr-tint);--stw-hover:var(--stw-cr-tint);--stw-active:var(--stw-cr-tint);color:var(--stw-cr-ink);background:var(--stw-cr-bg);min-width:0;align-items:stretch;gap:12px;padding:clamp(9px,2cqw,20px);overflow-wrap:anywhere}\nhtml[data-ds-theme=dark] .stw-cruise-page{color-scheme:dark}html[data-ds-theme=light] .stw-cruise-page{color-scheme:light}\n.stw-cruise-page :where(.stw-hint,.stw-cruise-head p,small){color:var(--stw-cr-muted)}\n.stw-cruise-head{min-width:0;border:1px solid var(--stw-cr-line);border-radius:12px;padding:13px clamp(10px,3cqw,19px);background:var(--stw-cr-surface);box-shadow:inset 3px 0 var(--stw-cr-accent)}\n.stw-cruise-head :is(h3,p){margin:3px 0 0}.stw-cruise-head h3{font-size:clamp(17px,3cqw,23px);line-height:1.28;letter-spacing:.01em}.stw-cruise-kicker{font:700 10px/1.3 ui-monospace,monospace;letter-spacing:.17em;color:var(--stw-cr-accent)!important}\n.stw-cruise-toolbar,.stw-cruise-group,.stw-cruise-tag-tools,.stw-cruise-lane,.stw-cruise-tags>.stw-tag-section{border:1px solid var(--stw-cr-line);border-radius:9px;padding:10px;background:var(--stw-cr-surface);min-width:0}\n.stw-cruise-toolbar,.stw-cruise-group,.stw-cruise-tool,.stw-cruise-session-info,.stw-cruise-lane,.stw-cruise-tags{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;min-width:0}\n.stw-cruise-tool{padding:10px;background:var(--stw-cr-soft);border:1px solid var(--stw-cr-line);border-radius:7px;justify-items:start}\n.stw-cruise-tool :is(p,pre){margin:0;min-width:0;max-width:100%}.stw-cruise-tool>:is(.stw-settings-section,.stw-section,textarea,label){width:100%;min-width:0}\n.stw-cruise-group>.stw-section{border-radius:7px;background:var(--stw-cr-soft)}\n.stw-cruise-group-title,.stw-cruise-lane h4{font-size:13px;line-height:1.4;margin:0;color:var(--stw-cr-ink)}\n.stw-cruise-group-title{display:flex;align-items:center;gap:6px;padding-bottom:7px;border-bottom:1px solid var(--stw-cr-line)}\n.stw-cruise-group-title::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--stw-cr-accent)}\n.stw-cruise-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,255px),1fr));gap:9px;align-items:start;min-width:0}\n.stw-cruise-lane-head{display:flex;gap:6px;align-items:center;justify-content:space-between;padding:4px 3px;min-width:0}\n.stw-cruise-lane-head span{border-radius:50px;padding:2px 7px;background:var(--stw-cr-tint);color:var(--stw-cr-accent);font:700 11px/1.5 ui-monospace,monospace}\n.stw-cruise-lane[data-stw-lane=action] .stw-cruise-lane-head span{background:var(--stw-cr-amber-bg);color:var(--stw-cr-amber)}\n.stw-cruise-session{padding:6px!important;border:1px solid var(--stw-cr-line)!important;border-radius:8px!important;background:var(--stw-cr-soft)!important}\n.stw-cruise-session .stw-card{min-width:0;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px;align-items:start;background:var(--stw-cr-surface);padding:5px}\n.stw-cruise-session .stw-card>.stw-badge{grid-column:1/-1;justify-self:start}\n.stw-cruise-session .stw-card-main{min-width:0;border-radius:7px;padding:5px;overflow-wrap:anywhere}\n.stw-cruise-session .stw-card-active,.stw-cruise-session .stw-card-main:hover{background:var(--stw-cr-tint)}\n.stw-cruise-session .stw-card-top{display:flex;flex-wrap:wrap;min-width:0;gap:4px}.stw-cruise-session .stw-name{flex:1 1 64px;min-width:0;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}\n.stw-cruise-session .stw-edit-title{flex:none;min-width:34px;min-height:36px}\n.stw-cruise-session-tag,.stw-cruise-count{color:var(--stw-cr-muted);font-size:12px;min-width:0;overflow-wrap:anywhere}\n.stw-cruise-count{margin-inline-start:auto}\n.stw-cruise-session-info{padding:0 5px}.stw-cruise-session-info:not([open]),.stw-cruise-tag-tools{display:block}\n.stw-cruise-page summary{cursor:pointer;padding-block:3px;color:var(--stw-cr-accent);min-width:0;overflow-wrap:anywhere}\n.stw-cruise-page summary:focus-visible,.stw-cruise-page :is(input,select,textarea,button):focus-visible{outline:2px solid var(--stw-cr-accent);outline-offset:0}\n.stw-cruise-page .stw-btn:not(.stw-btn-danger,.stw-btn-primary,.stw-btn-warn){color:var(--stw-cr-ink);background:var(--stw-cr-surface);border-color:var(--stw-cr-line)}\n.stw-cruise-page :is(.stw-input,.stw-select,.stw-textarea){color:var(--stw-cr-ink);background:var(--stw-cr-surface);border-color:var(--stw-cr-line)}\n.stw-cruise-page :is(.stw-btn-primary,.stw-btn-primary:hover:not(:disabled)){background:var(--stw-cr-accent);color:var(--stw-cr-bg)}\n.stw-cruise-page :is(.stw-cruise-filter,.stw-cruise-view){min-height:34px;font-size:12px;padding:5px 8px}\n.stw-cruise-page .stw-btn[aria-pressed=true]:is(.stw-cruise-filter,.stw-cruise-view){color:var(--stw-cr-accent);border-color:var(--stw-cr-accent);background:var(--stw-cr-tint);font-weight:700}\n.stw-cruise-tool :is(button,input,select,textarea){min-width:0;max-width:100%}\n.stw-cruise-tool :is(button,select):not([class]){font:inherit;color:var(--stw-cr-ink);background:var(--stw-cr-surface);border:1px solid var(--stw-cr-line);border-radius:7px;padding:5px 8px}\n.stw-cruise-tool button:not([class]):disabled{opacity:.55}\n.stw-cruise-tool :is(input:not([type]),textarea){border:1px solid var(--stw-cr-line);border-radius:6px;padding:4px;color:var(--stw-cr-ink);background:var(--stw-cr-surface)}\n.stw-cruise-tool textarea,.stw-cruise-tool pre{width:100%}\n@container steward-panel (max-width:460px){.stw-cruise-page{gap:8px;padding:8px}.stw-cruise-grid{grid-template-columns:minmax(0,1fr)}.stw-cruise-count{margin-inline-start:0}.stw-cruise-group{padding:8px}.stw-cruise-tool{padding:8px}.stw-cruise-page .stw-btn[aria-pressed]{min-height:36px}}\n",
       // live 主题 token 之外的别名一律走 --stw-* 兜底（0.3：不再引用不存在的 token）
       '.stw-page{--stw-border:var(--dsw-alias-border-l2,#d0d7e2);--stw-border-soft:var(--dsw-alias-border-l1,#e5e8ef);--stw-hover:rgba(128,128,128,0.12);--stw-active:rgba(78,134,200,0.14);--stw-tertiary:var(--dsw-alias-label-secondary,#5b6472);--stw-skeleton:rgba(128,128,128,0.08)}',
       '.stw-page *,.stw-page *::before,.stw-page *::after,.stw-actions *{box-sizing:border-box}',
@@ -1499,7 +1552,7 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
       // 旧记录批量归档只使用宿主 owner-only HTTP，不走 viewer 可见的 Typert Remote。
       const ownerMemoArchive=op==='memo' && ['archive.preview','archive','archive.restore'].includes(body?.action);
       const ownerCompletionModel = op === 'settings.generation' && body?.kind === 'completion';
-      if (rpc && !ownerMemoArchive && !ownerCompletionModel && op!=='diagnostics' && op!=='owner.ask' && op!=='session.confirm' && !op.startsWith('supervisor.')) {
+      if (rpc && !ownerMemoArchive && !ownerCompletionModel && op!=='settings.patrol' && op!=='diagnostics' && op!=='owner.ask' && op!=='session.confirm' && !op.startsWith('supervisor.')) {
         let result;
         try {
           result = await rpc.call('/api', 'steward/call', { args: { request } }, signal);
@@ -2256,6 +2309,23 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
         && svg.trim().startsWith('<svg')
         && !/<script/i.test(svg)
         && !/\son\w+\s*=/i.test(svg);
+    }
+
+    // Status is presentation only; never rewrite session state or treat an unknown as idle.
+    function cruiseBuckets(row) {
+      if (row?.status === 'needs-you' || row?.pendingQuestions > 0 || row?.pendingCards > 0) return 'action';
+      if (row?.status === 'working' || row?.status === 'queued' || row?.queueCount > 0) return 'working';
+      if (row?.status === 'idle' || row?.status === 'cold') return 'quiet';
+      return 'unknown';
+    }
+
+    function cruiseMatches(row, query) {
+      const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      if (!terms.length) return true;
+      const summary = [row, ...(Array.isArray(row.children) ? row.children : [])].map(r =>
+        [r?.display, r?.alias, r?.title, r?.sessionId, r?.tag, r?.model?.label, r?.model?.provider, r?.model?.model].filter(Boolean).join(' ')
+      ).join(' ').toLowerCase();
+      return terms.every(term => summary.includes(term));
     }
 
     const STATUS_META = {
@@ -4723,7 +4793,13 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
             }));
           };
 
-          const renderRowCard = (row, index) => {
+          const cruiseHeader = (code, title, subtitle) => h('header', { className:'stw-cruise-head' },
+            h('small', { className:'stw-cruise-kicker' }, 'STEWARD / '+code),
+            h('h3', null, title), h('p', null, subtitle));
+          const cruiseGroup = (id,title,...blocks) => h('section', { className:'stw-cruise-group', 'data-stw-group':id },
+            h('h4', { className:'stw-cruise-group-title' }, title), ...blocks);
+          const cruiseCard = (id,...blocks) => h('div', { className:'stw-cruise-tool', 'data-stw-tool':id },...blocks);
+          const renderRowCard = (row, index, byTag = false) => {
             if (!row || typeof row !== 'object') return null;
             const forest = buildChildTree(row.children, row.sessionId);
             const totalKids = forest.reduce((sum, node) => sum + 1 + countSubtree(node), 0);
@@ -4732,37 +4808,39 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
             const pend = pendingSummary(row);
             const lines = rowPendingLines(row);
             const display = row.display || row.alias || row.title || row.sessionId;
-            return h('div', { key: row.sessionId || 'row-' + index, className: 'stw-section',
+            return h('div', { key: row.sessionId || 'row-' + index, className: 'stw-section stw-cruise-session',
               draggable:!access.readOnly && row.sessionId!==stewardId,
               onDragStart:e=>e.dataTransfer.setData('application/x-steward-session',row.sessionId) },
-              tags.length && row.sessionId!==stewardId ? h('select',{className:'stw-select',value:row.tag||'',disabled:busy||access.readOnly,'aria-label':'分组 · '+display,
+              byTag && tags.length && row.sessionId!==stewardId ? h('select',{className:'stw-select',value:row.tag||'',disabled:busy||access.readOnly,'aria-label':'分组 · '+display,
                 onChange:e=>writeTags({action:'assign',changes:[{sessionId:row.sessionId,tag:e.target.value}]})},
                 h('option',{value:''},'未分组'),tags.map(tag=>h('option',{key:tag,value:tag},tag))) : null,
               h('div', { className: 'stw-card' + (isActive ? ' stw-card-active' : '') },
                 row.pinned ? h('span', { className: 'stw-badge', style: { alignSelf: 'flex-start', color: 'var(--dsw-alias-brand-primary)' } },
                   h(StarIcon, { filled: true }), h('span', null, t('pinnedTag'))) : null,
                 h('button', {
-                  type: 'button', className: 'stw-card-main',
+                  type: 'button', className: 'stw-card-main', 'data-cruise-session':row.sessionId,
                   'aria-current': isActive ? 'true' : undefined,
                   onClick: () => selectSession(row.sessionId),
                 },
                 h('div', { className: 'stw-card-top' },
                   row.sessionId === stewardId ? renderAvatar(stewardAvatar, 'sm') : null,
-                  h('span', { className: 'stw-name' }, String(display)),
+                  h('span', { className: 'stw-name', title:String(display) }, String(display)),
                   statusBadge(row.status)),
-                h('div', { className: 'stw-code' }, String(row.sessionId)),
-                row.alias && row.title ? h('div', { className: 'stw-chip' }, String(row.title)) : null,
-                h('div', { className: 'stw-row' },
-                  modelLabelOf(row) ? h('span', { className: 'stw-chip' }, t('model') + ': ' + modelLabelOf(row)) : null,
-                  row.updatedAt !== null && row.updatedAt !== undefined ? h('span', { className: 'stw-chip' }, formatTime(row.updatedAt)) : null),
-                pend.length > 0 ? h('div', { className: 'stw-pending' }, pend.join(' · ')) : null,
-                lines.map((line, i) => h('div', { key: 'pl-' + i, className: 'stw-chip' }, line)),
-                row.outlineFirstLine ? h('div', { className: 'stw-chip' }, t('colOutline') + ': ' + String(row.outlineFirstLine)) : null),
+                row.tag ? h('span', { className: 'stw-cruise-session-tag' }, row.tag) : null,
+                pend.length > 0 ? h('div', { className: 'stw-pending' }, pend.join(' · ')) : null),
               rowMenuButton(row),
               totalKids > 0 ? h('button', {
                 type: 'button', className: 'stw-btn', 'aria-expanded': isOpen ? 'true' : 'false',
                 onClick: () => setCollapsed((prev) => ({ ...prev, [row.sessionId]: isOpen })),
               }, (isOpen ? '▾ ' : '▸ ') + (isOpen ? t('collapse') : t('expand')) + ' · ' + fmt(t('childrenCount'), { n: totalKids })) : null),
+              h('details', {className:'stw-cruise-session-info'}, h('summary',null,t('railMetadata')),
+                h('div', { className: 'stw-code' }, String(row.sessionId)),
+                row.alias && row.title ? h('div', { className: 'stw-chip' }, String(row.title)) : null,
+                h('div', { className: 'stw-row' },
+                  modelLabelOf(row) ? h('span', { className: 'stw-chip' }, t('model') + ': ' + modelLabelOf(row)) : null,
+                  row.updatedAt !== null && row.updatedAt !== undefined ? h('span', { className: 'stw-chip' }, formatTime(row.updatedAt)) : null),
+                lines.map((line, i) => h('div', { key: 'pl-' + i, className: 'stw-chip' }, line)),
+                row.outlineFirstLine ? h('div', { className: 'stw-chip' }, t('colOutline') + ': ' + String(row.outlineFirstLine)) : null),
               totalKids > 0 && isOpen ? renderChildTree(forest, row.sessionId) : null);
           };
 
@@ -5336,13 +5414,13 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
                   h('option',{value:'all'},'每轮通知'))),
               h('div',{className:'stw-hint'},'仅对实际定时巡查生效；正常结果保留在历史中，结论未知不会被当作正常。真实交付与待拍板仍通知。'));
             if (!selectedRow) {
-              return h('div', { className: 'stw-settings-page' },
-                h('div', { className: 'stw-settings' },
-                  h('div', { className: 'stw-tab-empty' },
-                    h('div', { className: 'stw-note' }, t('settingsHint')),
-                    h('div', { className: 'stw-row' },
-                      h('button', { type: 'button', className: 'stw-btn stw-btn-primary', onClick: () => setTab('list') }, t('tabList')))),
-                  autoDigestBlock));
+              return h('div', { className: 'stw-settings-page stw-cruise-page' },
+                cruiseHeader('02', t('railSettings'), t('railSettingsSub')),
+                cruiseGroup('global', t('railGlobalGroup'), cruiseCard('generation', autoDigestBlock)),
+                cruiseGroup('session', t('railSessionGroup'), h('div', { className: 'stw-tab-empty' },
+                  h('div', { className: 'stw-note' }, t('settingsHint')),
+                  h('div', { className: 'stw-row' },
+                    h('button', { type: 'button', className: 'stw-btn stw-btn-primary', onClick: () => setTab('list') }, t('tabList'))))));
             }
             const row = selectedRow;
             const display = row ? (row.display || row.alias || row.title || row.sessionId) : String(selected || '');
@@ -5471,13 +5549,11 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
                   },
                 }, t('modelSet'))),
               h('div', { className: 'stw-hint' }, rowIsSubagent ? t('modelSubagentWarn') : t('modelGlobalWarn')));
-            return h('div', { className: 'stw-settings-page' },
-              h('div', { className: 'stw-settings' },
-                metaBlock,
-                avatarBlock,
-                autoDigestBlock,
-                outlineBlock,
-                modelBlock));
+            return h('div', { className: 'stw-settings-page stw-cruise-page' },
+              cruiseHeader('02', t('railSettings'), t('railSettingsSub')),
+              cruiseGroup('session', t('railSessionGroup'), cruiseCard('identity',metaBlock), cruiseCard('model',modelBlock), cruiseCard('outline',outlineBlock)),
+              cruiseGroup('global', t('railGlobalGroup'), cruiseCard('generation',autoDigestBlock)),
+              avatarBlock ? cruiseGroup('avatar', t('railAppearanceGroup'), cruiseCard('avatar',avatarBlock)) : null);
           };
 
           const renderDetail = () => {
@@ -5797,6 +5873,9 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
           const exportLock=React.useRef(false);
           const [exportScope,setExportScope]=React.useState('');
           const [studioOpen,setStudioOpen] = React.useState(false);
+          const [cruiseQuery,setCruiseQuery] = React.useState('');
+          const [cruiseFilter,setCruiseFilter] = React.useState('all');
+          const [cruiseView,setCruiseView] = React.useState('status');
 
           const renderUsage = (usage) => {
             if (!usage?.length) return h('span',{className:'stw-hint'},'暂无用量记录');
@@ -6023,13 +6102,14 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
           const renderMorePage = () => {
             const lastOverview = lastOverviewRecord();
             const lastOverviewPath = lastOverview && typeof lastOverview.path === 'string' ? lastOverview.path : '';
-            return h('div', { className: 'stw-more-page' },
-            access.mode==='owner'?h('div',{className:'stw-section'},
+            const fallbackBlock = access.mode==='owner'?cruiseCard('fallback',
               h('strong',null,'总管家模型兜底'),
               h('p',null,'当前兜底：'+(snapshot?.settings?.supervisorFallback?.sessionId===stewardId && snapshot?.settings?.supervisorFallback?.model?snapshot.settings.supervisorFallback.provider+'/'+snapshot.settings.supervisorFallback.model:'关闭')+'。仅在宿主重试耗尽后切换；不改变宿主全局默认。'),
               h('button',{type:'button',disabled:busy||!stewardId,onClick:()=>run(async()=>{const m=await call('supervisor.models',{});setModelList(m.choices);setFallbackKey(m.fallback?m.fallback.provider+'/'+m.fallback.model:'')})},'读取已配置模型'),
               modelList.length?h('select',{value:fallbackKey,onChange:e=>setFallbackKey(e.target.value),'aria-label':'兜底模型'},h('option',{value:''},'关闭兜底'),modelList.map(m=>h('option',{key:JSON.stringify(m),value:m.provider+'/'+m.model},m.provider+'/'+m.model))):null,
-              modelList.length?h('button',{type:'button',disabled:busy,onClick:()=>run(async()=>{await call('supervisor.fallback',{key:fallbackKey});await refresh({force:true,silent:true})},'兜底设置已保存')},'保存兜底'):null,
+              modelList.length?h('button',{type:'button',disabled:busy,onClick:()=>run(async()=>{await call('supervisor.fallback',{key:fallbackKey});await refresh({force:true,silent:true})},'兜底设置已保存')},'保存兜底'):null):null;
+            const diagnosticsBlock = access.mode==='owner'?cruiseCard('diagnostics',
+              h('strong',null,t('railDiagnostics')),
               h('label',null,'诊断范围 ',h('select',{value:exportScope,disabled:exportBusy,'aria-label':'诊断范围',onChange:e=>setExportScope(e.target.value)},
                 h('option',{value:''},'全部常用会话'),[...new Set([stewardId,...rows.map(r=>r.sessionId)].filter(Boolean))].map(id=>h('option',{key:id,value:id},rows.find(r=>r.sessionId===id)?.display||id)))),
               h('button',{type:'button',className:'stw-btn',disabled:exportBusy,onClick:exportRecords},'导出日志和交互记录'),
@@ -6048,13 +6128,9 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
                 h('input',{value:maskTerm,placeholder:'输入需追加遮盖的文本',onChange:e=>setMaskTerm(e.target.value)}),
                 h('button',{type:'button',disabled:exportBusy||!maskTerm.trim(),onClick:()=>changeExport('literal',{term:maskTerm})},'遮盖所有匹配文本'),
                 h('button',{type:'button',disabled:exportBusy||(exportView.suggest||[]).length>0,onClick:downloadExport},'下载此预览 JSON'),
-                h('button',{type:'button',disabled:exportBusy,onClick:()=>{setExportView(null);setMaskTerm('')}},'取消导出')):null):null,
-            h('div', { className: 'stw-row' },
-              h('span', { className: 'stw-section-title' }, t('morePageTitle')),
-              h('span', { className: 'stw-space' }),
-              h('button', { type: 'button', className: 'stw-btn', disabled: busy || overviewBusy, onClick: () => { void exportOverviewImage(); } }, t('exportImage'))),
-            // 0.3.9：总览图生成位置 + 一键打开 / 打开所在文件夹
-            h('div', { className: 'stw-section' },
+                h('button',{type:'button',disabled:exportBusy,onClick:()=>{setExportView(null);setMaskTerm('')}},'取消导出')):null):null;
+            const overviewBlock = cruiseCard('overview',
+              h('button', { type: 'button', className: 'stw-btn', disabled: busy || overviewBusy, onClick: () => { void exportOverviewImage(); } }, t('exportImage')),
               h('div', { className: 'stw-section-title' }, t('overviewLastAt')),
               lastOverviewPath !== ''
                 ? h('div', null,
@@ -6070,11 +6146,8 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
                         disabled: busy || access.readOnly,
                         onClick: () => { void openOverviewArtifact('reveal'); },
                       }, t('overviewOpenFolder'))))
-                : h('div', { className: 'stw-hint' }, t('overviewNoneYet'))),
-            snapshot === null ? h('div', { className: 'stw-note', role: 'status' }, t('loading')) : renderShares(),
-            snapshot === null ? null : renderFeishu(),
-            snapshot === null ? null : renderSuggestions(),
-            h('div', { className: 'stw-section' },
+                : h('div', { className: 'stw-hint' }, t('overviewNoneYet')));
+            const addBlock = cruiseCard('manual-add',
               h('div', { className: 'stw-section-title' }, t('manualAddTitle')),
               h('div', { className: 'stw-row' },
                 h('input', {
@@ -6085,7 +6158,14 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
                 }),
                 h('button', { type: 'button', className: 'stw-btn', disabled: busy || addId.trim() === '' || access.readOnly, onClick: () => { const raw = addId; void addWatch(raw, () => setAddId('')); } }, t('addSession'))),
               h('datalist', { id: 'stw-session-options' },
-                (snapshot && Array.isArray(snapshot.suggestPool) ? snapshot.suggestPool : []).map((item) => h('option', { key: item.sessionId, value: item.sessionId }, String(item.title || item.sessionId))))));
+                (snapshot && Array.isArray(snapshot.suggestPool) ? snapshot.suggestPool : []).map((item) => h('option', { key: item.sessionId, value: item.sessionId }, String(item.title || item.sessionId)))));
+            return h('div', { className:'stw-more-page stw-cruise-page' },
+              cruiseHeader('03', t('morePageTitle'), t('railMoreSub')),
+              cruiseGroup('maintenance',t('railMaintenance'),diagnosticsBlock,fallbackBlock,overviewBlock),
+              cruiseGroup('connections',t('railConnections'),
+                snapshot === null ? h('div', { className:'stw-note',role:'status' },t('loading')) : renderShares(),
+                snapshot === null ? null : renderFeishu()),
+              cruiseGroup('watch',t('railSessions'),addBlock,snapshot === null ? null : renderSuggestions()));
           };
 
           const tags=Array.from(new Set(['管家助手',...(snapshot?.settings?.tags||[])]));
@@ -6246,12 +6326,38 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
             const a=document.createElement('a');a.href=url;a.download='steward-'+Date.now()+'.json';a.click();
             setTimeout(()=>URL.revokeObjectURL(url),30000);if(aliveRef.current)setExportNote('已下载此脱敏预览');
           });
-          const renderTabPages = () => h('div', { className: 'stw-main' },
-            tabPanel('summary', 'stw-summary-page', renderSummaryPage()),
-            tabPanel('list', 'stw-list-page', h('div', { className: 'stw-list' },
+          const renderCruiseList = () => {
+            const groups=[['action','railAction'],['working','railWorking'],['quiet','railQuiet'],['unknown','railUnknown']];
+            const matches=rows.filter(row=>cruiseMatches(row,cruiseQuery));
+            const shown=matches.filter(row=>cruiseFilter==='all'||cruiseBuckets(row)===cruiseFilter);
+            const filtering=Boolean(cruiseQuery.trim()||cruiseFilter!=='all');
+            const editor=tagEditor();
+            return h('div',{className:'stw-list stw-cruise-page'},
+              cruiseHeader('01',t('railList'),t('railListSub')),
+              h('div',{className:'stw-cruise-toolbar'},
+                h('input',{className:'stw-input',type:'search',value:cruiseQuery,placeholder:t('railSearch'),'aria-label':t('railSearch'),onChange:e=>setCruiseQuery(e.target.value)}),
+                h('div',{className:'stw-row',role:'group','aria-label':t('railFilterLabel')},
+                  [['all','railAll'],...groups].map(([key,label])=>h('button',{type:'button',key,className:'stw-btn stw-cruise-filter','aria-pressed':cruiseFilter===key,
+                    onClick:()=>setCruiseFilter(key)},t(label)+' · '+(key==='all'?matches.length:matches.filter(row=>cruiseBuckets(row)===key).length)))),
+                h('div',{className:'stw-row',role:'group','aria-label':t('railViewLabel')},
+                  [['status','railByStatus'],['tag','railByTag']].map(([key,label])=>h('button',{type:'button',key,className:'stw-btn stw-cruise-view','aria-pressed':cruiseView===key,
+                    onClick:()=>setCruiseView(key)},t(label))),
+                  h('small',{className:'stw-cruise-count',role:'status'},fmt(t('railSeen'),{shown:shown.length,total:rows.length})))),
+              editor ? h('details',{className:'stw-cruise-tag-tools'},h('summary',null,t('railTagTools')),editor) : null,
               snapshot === null && error === null ? h('div', { className: 'stw-note', role: 'status' }, t('loading')) : null,
               snapshot !== null && rows.length === 0 ? h('div', { className: 'stw-note' }, t('empty')) : null,
-              tagEditor(), renderRowGroups(rows,group=>group.map(renderRowCard),true))),
+              rows.length>0 && !shown.length ? h('div',{className:'stw-note'},t('railNone')):null,
+              cruiseView==='tag'
+                ? h('div',{className:'stw-cruise-tags'},renderRowGroups(shown,group=>group.map((row,i)=>renderRowCard(row,i,true)),!filtering))
+                : h('div',{className:'stw-cruise-grid'},groups.map(([key,label])=>{
+                    const group=shown.filter(row=>cruiseBuckets(row)===key);
+                    return group.length ? h('section',{className:'stw-cruise-lane',key,'data-stw-lane':key},
+                      h('div',{className:'stw-cruise-lane-head'},h('h4',null,t(label)),h('span',null,group.length)),group.map((row,i)=>renderRowCard(row,i))) : null;
+                  })));
+          };
+          const renderTabPages = () => h('div', { className: 'stw-main' },
+            tabPanel('summary', 'stw-summary-page', renderSummaryPage()),
+            tabPanel('list', 'stw-list-page', renderCruiseList()),
             tabPanel('chat', 'stw-chat-page', selected !== null
               ? renderDetail()
               : h('div', { className: 'stw-tab-empty' },
@@ -6528,7 +6634,7 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
           refreshSidebarUnread, SidebarTrailing, iconUnread, sidebarView, sidebarCheck,
           autoStewardSelection,
           call, openFollowStream, detectAccess,
-          activeHeat,
+          activeHeat, cruiseBuckets, cruiseMatches,
           setRuntimeCtx(ctx) { runtimeCtx = ctx; },
           PanelApp, OwnerImages, DispatchControls, SessionActions, StarIcon, PanelIcon, zh, en, CSS,
         };

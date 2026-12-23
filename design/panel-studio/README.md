@@ -12,3 +12,9 @@
 
 ## 正式宿主验收
 在临时的 DSH_HOME 内启动本机官方 web profile，以本地包安装总管家，核对安装的 client.js 与此分支 SHA256 相同；只监听 127.0.0.1 并使用 --no-open。不要用生产资料目录。普通浏览器的独立静态页不能替代此项。设置 STUDIO_TEST_URL 为隔离实例临时登录 URL（不要记录在仓库）；STUDIO_PLAYWRIGHT 为 Playwright 安装位置，如需保存图片再设置 STUDIO_TEST_OUTPUT 为已有目录。运行 `node design/panel-studio/check-host.cjs`。测试不使用真实凭证、不请求模型、不收发飞书。
+
+## 已选定：巡航排版 + 指令索引蓝紫
+
+正式「列表 / 设置 / 更多」使用巡航布局和蓝紫色。列表同时保留按标签入口、原会话菜单、子会话和资料展开。按状态不重写实际状态：待问题或批准归到需你处理；运行、待排队；空闲、尚未启动；无法判断独立显示。搜索只用本地已加载的简短元信息。全局设置和当前会话设置分开。更多的兜底、诊断、飞书、共享、常用管理调用依旧是原先的权限和流程。
+
+运行 `check-cruise-host.cjs` 需要、且只能使用隔离测试 DSH 的回环 URL。额外设 `STUDIO_LEDGER` 为该测试资料下的插件设置文件、`STUDIO_TEST_OUTPUT` 为已创建输出目录；脚本会在该测试档案里移动再还原虚构标签、切换再还原测试巡查设置。勿指向正式 DSH。截图确认后执行 `node design/panel-studio/render-cruise-review.mjs <验收目录> <输出 HTML>`。三方向样机（不写配置）仍可通过「界面选型」回看。

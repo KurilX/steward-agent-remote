@@ -157,7 +157,7 @@ test('日程可切换排班、时间线并从历史派单', () => {
 test('owner chat displays the /models interface receipt without an optimistic LLM dispatch',async()=>{
   const app=loadClient(),calls=[],old=globalThis.fetch
   globalThis.fetch=async(_url,options)=>{const req=JSON.parse(options.body);calls.push(req);return {ok:true,json:async()=>({ok:true,value:req.op==='supervisor.models'?{message:'当前模型 · stub/test'}:null})}}
-  try{app.render();app.set(0,SNAPSHOT);let tree=app.render();byClass(tree,c=>c.includes('stw-card-main'))[0].props.onClick();await new Promise(r=>setTimeout(r,5));app.set(6,DETAIL);app.set(15,'/models');tree=app.render();
+  try{app.render();app.set(0,SNAPSHOT);let tree=app.render();byClass(tree,c=>c.includes('stw-card-main')).find(n=>n.props['data-cruise-session']===STEWARD).props.onClick();await new Promise(r=>setTimeout(r,5));app.set(6,DETAIL);app.set(15,'/models');tree=app.render();
     const ta=byType(tree,'textarea').find(n=>String(n.props.className).includes('stw-textarea')||typeof n.props.onKeyDown==='function'&&n.props.value==='/models');ta.props.onKeyDown({key:'Enter',preventDefault(){}});await new Promise(r=>setTimeout(r,5));
     assert.ok(calls.some(x=>x.op==='supervisor.models'));assert.ok(!calls.some(x=>['ask','owner.ask'].includes(x.op)));assert.ok(texts(app.render()).includes('当前模型 · stub/test'))
   }finally{globalThis.fetch=old}
@@ -244,7 +244,7 @@ test('0.3.4 客户端：在列表里点会话卡片会切到对话标签页', ()
   let tree = app.render()
   const cards = byClass(tree, (c) => c.includes('stw-card-main'))
   assert.ok(cards.length >= 2)
-  cards[1].props.onClick()
+  cards.find(n=>n.props['data-cruise-session']===CHILD).props.onClick()
   tree = app.render()
   const panels = byClass(tree, (c) => c.includes('stw-tabpanel'))
   assert.equal(panels.find((node) => node.props['data-tab'] === 'chat').props.hidden, undefined, '选中会话后应切到对话页')
@@ -345,7 +345,7 @@ test('0.3.4 客户端：Enter 发送、Shift+Enter 换行、输入法 composing 
     app.set(0, SNAPSHOT)
     let tree = app.render()
     // 通过点会话卡片进入选中态（selectedRef 由 selectSession 设置，直接注入槽位 5 不会设 ref）
-    byClass(tree, (c) => c.includes('stw-card-main'))[0].props.onClick()
+    byClass(tree, (c) => c.includes('stw-card-main')).find(n=>n.props['data-cruise-session']===STEWARD).props.onClick()
     await new Promise((resolve) => setTimeout(resolve, 10))
     app.set(6, DETAIL)
     app.set(15, '需要发出去的话')
@@ -504,6 +504,8 @@ test('面板标签、悬浮时间、恢复侧栏与提问队列',()=>{
   assert.ok(texts(tree).includes('AI 建议分组'))
   assert.ok(texts(tree).includes('强制汇总'))
   assert.ok(texts(tree).includes('导出日志和交互记录'))
+  findByText(byType(tree,'button'),'按标签').props.onClick()
+  tree=app.render()
   assert.ok(byClass(tree,c=>c==='stw-tag-section').length>=3)
   assert.equal(byClass(tree,c=>c.includes('stw-msg-row-')).filter(x=>x.props.title===new Date(at).toLocaleString()).length,2)
   const collapse=byType(byClass(tree,c=>c==='stw-side-head')[0],'button')[0]
@@ -540,4 +542,48 @@ test('owner export button opens a reviewed snapshot before download; AI is opt-i
     button('下载此预览 JSON').props.onClick();assert.equal(await blob[0].text(),json)
     button('取消导出').props.onClick();assert.ok(!button('下载此预览 JSON'))
   } finally {if(prev===undefined)delete globalThis.document;else globalThis.document=prev}
+})
+
+test('巡航分组不把状态未知当空闲；查询覆盖长会话名、标签、模型、子代',()=>{
+  const {cruiseBuckets,cruiseMatches}=loadClient().internals
+  assert.equal(cruiseBuckets({status:'working',pendingCards:1}),'action')
+  assert.equal(cruiseBuckets({status:'needs-you'}),'action')
+  assert.equal(cruiseBuckets({status:'queued'}),'working')
+  assert.equal(cruiseBuckets({status:'cold',queueCount:1}),'working')
+  assert.equal(cruiseBuckets({status:'cold'}),'quiet')
+  assert.equal(cruiseBuckets({}),'unknown')
+  const row={sessionId:'p-'+('session'.repeat(35)),tag:'美术',display:'窄屏测试',model:{provider:'NoOp',model:'Visual-Test'},children:[{alias:'模拟助理'}]}
+  assert.equal(cruiseMatches(row,' 模拟助理  VISUAL-Test '),true)
+  assert.equal(cruiseMatches(row,'p-session 美术'),true)
+  assert.equal(cruiseMatches(row,'窄屏测试 other'),false)
+  assert.equal(cruiseMatches(row,'  '),true)
+})
+
+test('巡航把诊断、共享、常用管理分组，按真实项目筛选并可回到标签视图',()=>{
+  const app=openStewardDetail()
+  app.set(0,{...SNAPSHOT,rows:SNAPSHOT.rows.map(r=>r.sessionId===CHILD?{...r,tag:'美术',title:'窄屏检查'}:r)})
+  let tree=app.render()
+  let btn=byType(tree,'button')
+  const status=byType(tree,'section').filter(n=>n.props['data-stw-lane'])
+  assert.ok(status.length)
+  for(const id of ['maintenance','connections','watch','session','global'])assert.ok(byType(tree,'section').some(n=>n.props['data-stw-group']===id),id)
+  byType(tree,'input').find(n=>n.props.type==='search'&&n.props['aria-label']==='搜索会话、编号、模型或标签').props.onChange({target:{value:'窄屏 美术'}})
+  tree=app.render()
+  assert.deepEqual(byClass(tree,c=>c==='stw-card-main').map(n=>n.props['data-cruise-session']),[CHILD])
+  btn=byType(tree,'button')
+  findByText(btn,'按标签').props.onClick()
+  tree=app.render()
+  assert.ok(byClass(tree,c=>c==='stw-cruise-tags').length)
+  assert.ok(byType(tree,'select').some(n=>String(n.props['aria-label']).startsWith('分组 · ')))
+})
+
+test('定时巡查设置只走已有的 owner HTTP，不能误发可被 viewer 拒绝的 RPC',async t=>{
+  const app=loadClient()
+  app.ctx.get=k=>k==='connection'?{rpc:{call(){throw Error('settings.patrol must not use RPC')}}}:undefined
+  t.mock.method(globalThis,'fetch',async (url,options)=>{
+    assert.equal(url,'/api/steward')
+    assert.deepEqual(JSON.parse(options.body),{op:'settings.patrol',body:{mode:'all'}})
+    return {ok:true,json:async()=>({ok:true,value:{settings:{patrolNotify:'all'}}})}
+  })
+  assert.equal((await app.internals.call('settings.patrol',{mode:'all'})).settings.patrolNotify,'all')
 })
