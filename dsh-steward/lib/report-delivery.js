@@ -4,8 +4,9 @@ import fs from 'node:fs/promises'
 import {constants} from 'node:fs'
 import {randomUUID,createHash} from 'node:crypto'
 import {AsyncLocalStorage} from 'node:async_hooks'
-import {naturalQuery,candidates,modelRequest,sameVersion,presentedVersion} from './natural-reports.js'
+import {naturalQuery,candidates,modelRequest,sameVersion,presentedVersion,fileVersion} from './natural-reports.js'
 import {scrub} from './export-review.js'
+import {inspectLocalText,validReceiptId} from './report-local-safety.js'
 import {createReadLanes} from './perf-read.js'
 import {IMAGE_LIMIT,rasterType} from './image-relay.js'
 const imgMime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}
@@ -23,10 +24,10 @@ export function parseReport(text){
   if(!/^\/report(?:\s|$)/i.test(text))return {text}
   const m=text.match(/^\/report\s+([^|\r\n]+?)\s*\|\s*([\s\S]+)$/i), file=relativeName(m?.[1]?.trim())
   if(!file||!m[2].trim())throw Error('用法：/report reports/result.md | 任务。请指定工作区内的 md/html/txt 或 png/jpeg/webp 相对路径。')
-  return {expected:file,text:m[2].trim()+'\n本次请将最终报告保存到 '+file+' 并用宿主 present 正式交付。'}
+  return {expected:file,text:m[2].trim()+'\n本次请将最终报告保存到 '+file+' 并用宿主 present 正式交付。请勿把文件正文抄到回复中。只能说明已交给宿主，不得声称飞书已收到附件。'}
 }
 // Check each component and the open file identity before reading; no scanning, glob, or following links.
-async function bytes(root,rel,version) {
+async function bytes(root,rel,version,includeCopy=false) {
   if(!relativeName(rel)||!path.isAbsolute(root)||samePath(root,path.parse(root).root)||!samePath(await fs.realpath(root),root))throw Error('无效的本机项目目录')
   let p=root
   for(const seg of rel.split('/')){
@@ -43,10 +44,11 @@ async function bytes(root,rel,version) {
     const contents=Buffer.alloc(Number(st.size));let offset=0
     while(offset<contents.length){const r=await fd.read(contents,offset,contents.length-offset,offset);if(!r.bytesRead)throw Error('报告已变更');offset+=r.bytesRead}
     const end=await fd.stat({bigint:true});if(!sameVersion(end,version)||end.size!==st.size||end.ctimeNs!==st.ctimeNs||end.nlink!==1n)throw Error('报告已变更')
-    if(imageOf(rel)){if(rasterType(contents)!==imageOf(rel))throw Error('图片类型不符');return contents}
-    const text=new TextDecoder('utf-8',{fatal:true}).decode(contents)
-    if(text.includes('\0')||scrub(text)!==text)throw Error('报告可能包含敏感数据，请先脱敏后重新交付')
-    return contents
+    if(scrub(path.basename(rel))!==path.basename(rel))throw Error('报告文件名可能包含敏感数据')
+    if(imageOf(rel)){if(rasterType(contents)!==imageOf(rel))throw Error('图片类型不符');return {data:contents,safety:{kind:'clear'},version:fileVersion(st)}}
+    const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(contents)
+    const safety=inspectLocalText(rel,text,includeCopy)
+    return {data:safety.kind==='clear'?contents:null,safety,version:fileVersion(st)}
   }finally{await fd.close()}
 }
 export function createReports({getCtx,ledger,sendFile,notify,publishImage,deliverImage,now=Date.now}){
@@ -172,13 +174,58 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
     const wd=getCtx().get('workingDirectory');if(typeof wd?.host!=='function'||wd.host(session)!==undefined||typeof wd.get!=='function')return null
     const root=wd.get(session);return typeof root==='string'&&path.isAbsolute(root)&&!root.startsWith('\\\\')?root:null
   }
+  async function notice(r,text,key='notice'){
+    if(!r.to||r[key]||!valid(r))return false
+    r[key]='pending'
+    try{
+      const outcome=await notify?.(text,r.to,()=>valid(r))
+      r[key]=outcome?.state==='sent'?'platform-accepted':'unknown'
+    }catch{r[key]='unknown'}
+    return r[key]==='platform-accepted'&&valid(r)
+  }
+  async function localBlock(r){
+    r.status='blocked';r.bytes=null
+    if(r.notice==='platform-accepted'&&r.localGate==='blocked-original')
+      await notice(r,'脱敏副本复查未通过，最终未发送任何附件。请在本机核对报告。','terminalNotice')
+    else await notice(r,'附件未发出：总管家本机安全检查没有通过。请在本机核对文件或脱敏后重新交付；原件不会重发。')
+  }
   async function release(r){
     if(!valid(r))throw Error('任务、私聊绑定或授权已失效')
     if(r.status!=='pending')return
     r.status='checking'
     try{
-      const data=await bytes(r.root,r.relative,r.version)
-      if(!valid(r))throw Error('任务或绑定已失效')
+      const scanned=await bytes(r.root,r.relative,r.version)
+      if(!valid(r)){r.status='blocked';return}
+      if(scanned.safety.kind!=='clear'){
+        // Only command-authorized, already presented reports may get the one derivative.
+        // Approval of an unrelated attachment, a local panel request, or a model's text
+        // cannot confer policy permission for this automatic path.
+        if(scanned.safety.kind!=='derivable'||!r.to||!(r.lookup||r.expected===r.relative)){await localBlock(r);return}
+        r.localGate='blocked-original'
+        r.status='redaction-notifying'
+        const ok=await notice(r,'总管家本机敏感检查已拦截原报告，原件未发出。只有脱敏副本复查通过后才会另发一份，不会重发原件。')
+        if(!ok){r.status='blocked';return}
+        // Reopen only the originally inspected version. Bind the derivative to that
+        // artifact, not any same-name replacement created while waiting for Feishu.
+        const reprobe=await bytes(r.root,r.relative,scanned.version,true)
+        if(!valid(r)||reprobe.safety.kind!=='derivable'||reprobe.safety.proof!==scanned.safety.proof){
+          await localBlock(r);return
+        }
+        const name='报告-已脱敏'+path.extname(r.relative)
+        const sanitized=reprobe.safety.sanitized
+        if(inspectLocalText(name,sanitized).kind!=='clear'){await localBlock(r);return}
+        const derived=Buffer.from(sanitized,'utf8')
+        if(derived.length>LIMIT||!valid(r)){await localBlock(r);return}
+        r.name=name;r.bytes=derived;r.localGate='derivative-only'
+        r.status='redaction-sending'
+        try{
+          const receipt=await sendFile(r.to,name,derived,()=>valid(r))
+          r.status=validReceiptId(receipt)?'redacted-submitted':'delivery-unknown'
+        }catch{r.status='delivery-unknown'}
+        if(r.status==='delivery-unknown')await notice(r,'脱敏副本未获得飞书文件消息回执。请先查看原私聊；不会自动重发。','terminalNotice')
+        return
+      }
+      const data=scanned.data
       if(imageOf(r.relative)){
         const v=await publishImage({source:'子会话交付：'+r.name,mediaType:imageOf(r.relative),read:()=>data,to:r.to,guard:()=>valid(r)})
         if(!valid(r))throw Error('授权已改变')
@@ -187,8 +234,10 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
         return
       }
       r.bytes=data;r.status='ready'
-      if(r.to){try{await sendFile(r.to,r.name,data,()=>valid(r));r.status='sent'}catch{r.status='delivery-unknown'}}
-    }catch{r.status='blocked';r.bytes=null}
+      if(r.to){try{
+        const receipt=await sendFile(r.to,r.name,data,()=>valid(r));r.status=validReceiptId(receipt)?'sent':'delivery-unknown'
+      }catch{r.status='delivery-unknown'}}
+    }catch{await localBlock(r)}
   }
   async function event(session,e){
     const s=session?.id,d=e?.data||{};if(!s)return
@@ -241,7 +290,7 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
       if(records.size>=48){await note('blocked');return}
       const id=randomUUID(),r={...t.request,...f,id,name:path.basename(f.relative),status:'pending',version:match.version,presentedVersion:match.version,at:match.date}
       records.set(id,r);await release(r)
-      if(r.status==='blocked')await note('blocked')
+      if(r.status==='blocked'&&!r.notice)await note('blocked')
       if(r.status==='delivery-unknown')await note('unknown')
       return
     }
@@ -255,7 +304,7 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
   }
   async function panel(action,id){
     prune()
-    if(action==='list')return Array.from(records.values(),r=>({id:r.id,name:r.name,relative:r.relative,status:r.status,toFeishu:!!r.to,sessionId:r.target,imageId:r.imageId}))
+    if(action==='list')return Array.from(records.values(),r=>({id:r.id,name:r.name,relative:r.relative,status:r.status,localGate:r.localGate,notice:r.notice,terminalNotice:r.terminalNotice,toFeishu:!!r.to,sessionId:r.target,imageId:r.imageId}))
     const r=records.get(id);if(!valid(r))throw Error('报告不存在或已过期')
     if(action==='approve'){await release(r);return {status:r.status}}
     if(action==='download'&&r.bytes)return {name:r.name,data:r.bytes.toString('base64')}

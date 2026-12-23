@@ -23,6 +23,7 @@ import { createRequire } from 'node:module'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import {validReceiptId} from './report-local-safety.js'
 import {targetsOf,resolveView,ordinalOf} from './feishu-view.js'
 import { parseReport } from './report-delivery.js'
 import { randomBytes } from 'node:crypto'
@@ -3161,16 +3162,30 @@ export function createFeishuGateway(deps) {
     push,
     async sendOwnerImage(to,data,valid,uuid){return sendPrivateImage({client:await withClient(),to,data,valid,uuid,current:()=>imageBinding(ledger.snapshot().settings)})},
     async sendReportFile(to,name,data,valid){
-      const same=()=>valid() && settingsOf().enabled && settingsOf().boundOpenId===to.openId && settingsOf().boundChatId===to.chatId && settingsOf().appId===to.appId
+      const binding={...to,boundAt:to.boundAt??settingsOf().boundAt}
+      const same=()=>valid()&&samePrivateBinding(binding)
       if(!same())throw Error('绑定已变更')
       const client=await withClient();if(!same()||!client?.im?.file?.create)throw Error('飞书文件接口不可用')
       const res=await client.im.file.create({data:{file_type:'stream',file_name:name,file:data}})
       const key=res?.data?.file_key??res?.file_key
-      if((res?.code!==undefined&&res.code!==0)||typeof key!=='string'||!key||!same())throw Error('文件上传未确认')
-      if(!await sendRaw(client,to.openId,'file',JSON.stringify({file_key:key}),{receiveIdType:'open_id'}))throw Error('发送回执缺少 message_id')
+      if((res?.code!==undefined&&res.code!==0)||!validReceiptId(key)||!same())throw Error('文件上传未确认')
+      // For report attachments, require the SDK's success code and an opaque message ID.
+      const sent=await client.im.message.create({params:{receive_id_type:'open_id'},data:{receive_id:to.openId,msg_type:'file',content:JSON.stringify({file_key:key})}})
+      const id=sent?.data?.message_id
+      if(sent?.code!==0||!validReceiptId(id))throw Error('附件未获得有效的飞书文件消息回执')
+      return id
+    },
+    async notifyReportSafety(text,to,stillValid=()=>true){
+      const valid=()=>samePrivateBinding(to)&&stillValid()
+      if(!valid())return {state:'scope'}
+      const client=await withClient();if(!client||!valid())return {state:valid()?'not-sent':'scope'}
+      try{
+        const v=await client.im.message.create({params:{receive_id_type:'open_id'},data:{receive_id:to.openId,msg_type:'text',content:JSON.stringify({text})}})
+        return {state:v?.code===0&&validReceiptId(v.data?.message_id)?'sent':'unknown'}
+      }catch{return {state:'unknown'}}
     },
     async notifyOrchestration(text,to){
-      const valid=()=>{const c=settingsOf();return !!(to&&c.enabled&&to.openId===c.boundOpenId&&to.chatId===c.boundChatId&&to.appId===c.appId&&to.boundAt===c.boundAt)}
+      const valid=()=>samePrivateBinding(to)
       if(!valid())return {state:'scope'}
       const client=await withClient();if(!client||!valid())return {state:valid()?'not-sent':'scope'}
       try{const id=await sendRaw(client,to.openId,'text',JSON.stringify({text}),{receiveIdType:'open_id'});return {state:id?'sent':'unknown'}}catch{return {state:'unknown'}}

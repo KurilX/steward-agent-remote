@@ -71,14 +71,15 @@ async function make(t,opts={}){
     async request(){return {bot:{open_id:BOT,app_name:'Synthetic bot'}}}
     im={
       message:{create:async p=>{const wire=p.data,tag=wire.msg_type,row={wire,type:p.params.receive_id_type,to:wire.receive_id,tag,json:JSON.parse(wire.content)}
-        sent.push(row);if(opts.rejectCard===true&&tag==='interactive')return {code:230099,msg:'card rejected'}
+        sent.push(row);if(opts.onMessage){const v=await opts.onMessage(row,ledger);if(v!==undefined)return v}
+        if(opts.rejectCard===true&&tag==='interactive')return {code:230099,msg:'card rejected'}
         if(opts.rejectCode&&tag==='interactive')return {code:opts.rejectCode,msg:'synthetic rejected'}
         if(opts.noReceipt===tag)return {code:0}
         return {code:0,data:{message_id:'qa-out-'+sent.length}}},
         patch:async p=>{patches.push(p);return {code:0}}},
       messageResource:{get:async p=>{downloads.push(p);return {getReadableStream:()=> (async function*(){yield Buffer.from('synthetic image')})()}}},
       image:{create:async p=>{uploads.push(p);return {code:0,data:{image_key:'img-qa'}}}},
-      file:{create:async p=>{uploads.push(p);return {code:0,data:{file_key:'doc-qa'}}}}
+      file:{create:async p=>{uploads.push(p);if(opts.onUpload){const v=await opts.onUpload(p,ledger);if(v!==undefined)return v}return {code:0,data:{file_key:'doc-qa'}}}}
     }
   }
   class EventDispatcher{register(h){dispatchers.push(h);return this}}
@@ -174,6 +175,87 @@ test('natural reports: no SDK message receipt → status unknown + honest DM, ne
   const [r]=await svc.panel('list');assert.equal(r.status,'delivery-unknown');assert.match(content(h.sent),/投递状态未知/)
   await svc.panel('approve',r.id);assert.equal(h.uploads.length,1)
 })
+
+test('internal report gate confirms notice, then sends only a separately rescanned textual derivative',async t=>{
+  for(const [mode,command] of [['legacy','/report reports/验收.md | 交付这份报告'],['natural','/reports 把最近完成的验收报告发给我']]){
+    await t.test(mode,async st=>{
+      const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-local-redact-'));st.after(()=>fs.rm(root,{recursive:true,force:true}))
+      const dir=path.join(root,'reports');await fs.mkdir(dir);const file=path.join(dir,'验收.md')
+      const original='# 合成验收\r\n- 联络 qa-artifact@example.org\r\n- 测试网段 10.2.3.4\r\n'
+      await fs.writeFile(file,original)
+      let svc, notices=0, uploads=0
+      const h=await make(st,{gateway:{reports:{issue:(...a)=>svc.issue(...a),prepare:(...a)=>svc.prepare(...a)}},
+        onMessage:r=>{if(r.tag==='text'&&r.json.text.includes('本机敏感检查已拦截原报告'))notices++},
+        onUpload:p=>{uploads++;assert.equal(notices,1,'do not upload before the failure notice has a receipt');assert.equal(p.data.file_name,'报告-已脱敏.md')}
+      })
+      const session={id:ROOT,header:{cwd:root}}
+      svc=createReports({ledger:h.ledger,getCtx:()=>({get:k=>k==='agents'?{get:()=>({session})}:{host:()=>undefined,get:()=>root}}),
+        sendFile:(...a)=>h.gateway.sendReportFile(...a),notify:(...a)=>h.gateway.notifyReportSafety(...a)})
+      await h.msg(command)
+      const req=h.calls.find(c=>c.op==='ask').body.requestId
+      const e=(type,data)=>svc.event(session,{type,data})
+      await e('turn/start',{turn:7});await e('user/message',{source:{kind:'user',rpcId:req}})
+      await e('deliverables/presented',{turn:7,callId:'p',files:[{path:file}]});await e('turn/end',{turn:7,reason:{kind:'completed'}})
+      const [after]=await svc.panel('list')
+      assert.equal(after.status,'redacted-submitted');assert.equal(after.notice,'platform-accepted')
+      assert.equal(after.localGate,'derivative-only');assert.equal(after.name,'报告-已脱敏.md')
+      assert.equal(notices,1);assert.equal(uploads,1)
+      const redacted='# 合成验收\r\n- 联络 [REDACTED]\r\n- 测试网段 [REDACTED]\r\n'
+      assert.equal(h.uploads[0].data.file.toString(),redacted)
+      assert.equal(Buffer.from((await svc.panel('download',after.id)).data,'base64').toString(),redacted)
+      assert.deepEqual(await fs.readdir(dir),['验收.md']);assert.equal(await fs.readFile(file,'utf8'),original)
+      assert.doesNotMatch(content(h.sent),/qa-artifact@example|10\.2\.3\.4|验收\.md/)
+      assert.equal(h.sent.find(r=>r.tag==='file').to,OWNER)
+      await svc.panel('approve',after.id);await e('turn/end',{turn:7,reason:{kind:'completed'}})
+      assert.equal(h.uploads.length,1);assert.equal(h.sent.filter(r=>r.tag==='file').length,1)
+    })
+  }
+})
+test('internal report gate stops on absent/contradictory notice, file substitution, rebinding, or unsupported/secret content',async t=>{
+ for(const mode of ['noNoticeReceipt','badNoticeCode','sourceChanged','bindingChanged','secret','html','complexMarkdown','unsafeName','manual','fileUnknown']){
+  await t.test(mode,async st=>{
+   const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-local-dlp-stop-'));st.after(()=>fs.rm(root,{recursive:true,force:true}))
+   const name=mode==='html'?'check.html':mode==='unsafeName'?'qa-artifact@example.org.md':'check.md',file=path.join(root,name)
+   const sample='QA report contact qa-artifact@example.org'
+   const original=mode==='html'?'<a href="mailto:qa-artifact@example.org">QA report</a>':
+     mode==='secret'?sample+'\napi_key=never-share-synthetic':mode==='complexMarkdown'?sample+'\n[open](mailto:qa-artifact@example.org)':sample
+   await fs.writeFile(file,original)
+   let svc
+   const h=await make(st,{gateway:{reports:{issue:(...a)=>svc.issue(...a),prepare:(...a)=>svc.prepare(...a)}},noReceipt:mode==='fileUnknown'?'file':undefined,
+     onMessage:async(row,ledger)=>{
+       if(row.tag!=='text'||!row.json.text.includes('本机敏感检查已拦截原报告'))return
+       if(mode==='noNoticeReceipt')return {code:0}
+       if(mode==='badNoticeCode')return {code:230028,data:{message_id:'misleading-marker'}}
+       if(mode==='sourceChanged')await fs.writeFile(file,'this replacement was not authorized')
+       if(mode==='bindingChanged')ledger.state.settings.feishu.boundAt='changed'
+     }})
+   const session={id:ROOT,header:{cwd:root}}
+   svc=createReports({ledger:h.ledger,getCtx:()=>({get:k=>k==='agents'?{get:()=>({session})}:{host:()=>undefined,get:()=>root}}),
+     sendFile:(...a)=>h.gateway.sendReportFile(...a),notify:(...a)=>h.gateway.notifyReportSafety(...a)})
+   await h.msg(mode==='manual'?'看看本机报告':'/report '+name+' | 交付')
+   const req=h.calls.find(c=>c.op==='ask').body.requestId,e=(type,data)=>svc.event(session,{type,data})
+   await e('turn/start',{turn:1});await e('user/message',{source:{kind:'user',rpcId:req}})
+   await e('deliverables/presented',{turn:1,callId:'p',files:[{path:file}]});await e('turn/end',{turn:1,reason:{kind:'completed'}})
+   const [record]=await svc.panel('list')
+   if(mode==='manual'){
+     assert.equal(record.status,'pending')
+     await svc.panel('approve',record.id)
+   }
+   if(mode==='bindingChanged')assert.equal(record,undefined)
+   else {
+     const [after]=await svc.panel('list')
+     assert.equal(after.status,mode==='fileUnknown'?'delivery-unknown':'blocked')
+     if(mode==='fileUnknown'){
+       await svc.panel('approve',after.id)
+       assert.match(content(h.sent),/未获得飞书文件消息回执/)
+     }else await assert.rejects(()=>svc.panel('download',after.id),/不可下载/)
+   }
+   if(mode==='sourceChanged')assert.match(content(h.sent),/复查未通过/)
+   assert.equal(h.uploads.length,mode==='fileUnknown'?1:0);assert.doesNotMatch(content(h.sent),/qa-artifact@example|never-share-synthetic/)
+  })
+ }
+})
+
 const card=(arr)=>arr.findLast(r=>r.tag==='interactive')?.json
 const title=arr=>card(arr)?.header?.title?.content
 const content=arr=>arr.map(plain).join('\n')

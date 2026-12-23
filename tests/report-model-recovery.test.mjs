@@ -22,7 +22,7 @@ function fixture(root){
   }
   const getCtx=()=>({get:key=>services[key]})
   const deps={getCtx,ledger,confirms:createConfirmsStub(),getStewardId:()=>ledger.state.settings.stewardId}
-  const reports=createReports({...deps,sendFile:async(to,name,bytes,valid)=>{assert.ok(valid());sent.push({to,name,bytes})}})
+  const reports=createReports({...deps,sendFile:async(to,name,bytes,valid)=>{assert.ok(valid());sent.push({to,name,bytes});return 'report-fixture-'+sent.length}})
   const models=createSupervisorModels({...deps,notify:(...args)=>notifications.push(args)})
   createRoute({...deps,reports,models})()
   async function call(op,body){return (await http(new Request('https://test.invalid/api/steward',{method:'POST',body:JSON.stringify({op,body})}))).json()}
