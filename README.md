@@ -81,3 +81,11 @@ node tests/validate-preview.mjs
 | [`tests/`](tests/) | 契约、行为和界面回归测试。 |
 
 更多资料：[使用手册](dsh-steward/README.md) · [技术细节](dsh-steward/docs/DETAIL.md) · [变更记录](dsh-steward/CHANGELOG.md)。
+
+### 总管家收图与转图
+
+- 飞书：在**已绑定的机器人单聊**中发一张 PNG、JPEG 或 WebP（最多 3 MiB）。单图富文本可带 2000 字以内的说明。总管家收到的是宿主图片消息，不是文件路径。可引用原图直接发 `转图 子会话名称 | 可选说明`；重名时使用回执的目标码。飞书回执会给出图片编号和目标码；发送 `转图 图片编号 目标码 | 可选说明` 将原图交给对应的常用会话或在线直属子会话。多图请分条发送。
+- 本机：打开**总管家 → 对话 → 图片 · 收发与转交**。可以添加或预览暂存图片，选择总管家、子会话或「我的飞书私聊」后发送。共享面板和群聊不能读取暂存。飞书需要收取消息和获取消息资源、上传图片和发消息的机器人权限。
+- 子会话交付的 PNG/JPEG/WebP 复用原有报告授权：必须通过宿主正式交付；没有按路径预授权的文件要由本机所有者先确认。文字中的文件路径不会自动读取或转发。
+- 暂存只在内存中保存 30 分钟，重启清空，不影响 DSH / 飞书已经接收的消息。显示「宿主已接收」不代表视觉模型已理解或已答复；模型不支持图片时请换模型。缺少明确回执不自动重发。
+- 飞书接口依据：[获取消息中的资源文件](https://open.feishu.cn/document/server-docs/im-v1/message/get-2) · [上传图片](https://open.feishu.cn/document/server-docs/im-v1/image/create) · [发送消息](https://open.feishu.cn/document/server-docs/im-v1/message/create)。

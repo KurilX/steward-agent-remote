@@ -1,6 +1,7 @@
 // dsh-steward / index.js —— 宿主半
 // 只用 node 内置模块，没有第三方依赖（config 目前为空，见 loadSet）。
 
+import { createImageRelay } from './lib/image-relay.js'
 import { createReports } from './lib/report-delivery.js'
 import { createSupervisorModels } from './lib/supervisor-models.js'
 import { createLedger } from './lib/ledger.js'
@@ -76,10 +77,11 @@ export function apply(ctx, config) {
   const requests=new Map()
   const opsRef = { handle: null }
   const planner = createPlanner({ ledger, getCtx, logger, handle: (op, body) => opsRef.handle(op, body) })
-  const reports=createReports({getCtx,ledger,sendFile:(...args)=>feishu.sendReportFile(...args)})
+  const reports=createReports({getCtx,ledger,sendFile:(...args)=>feishu.sendReportFile(...args),publishImage:(args)=>images.stage(args),deliverImage:id=>images.deliver({id,target:'@feishu'})})
+  const images=createImageRelay({getCtx,ledger,reports,sendImage:(...args)=>feishu.sendOwnerImage(...args)})
   const models=createSupervisorModels({getCtx,ledger,switches,notify:(...args)=>feishu.notifyModel(...args)})
   const feishu = createFeishuGateway({
-    reports,models,
+    reports,models,images,
     managedQuestions:true,
     getCtx,
     ledger,
@@ -125,6 +127,7 @@ export function apply(ctx, config) {
         try { offSession() } catch { /* 卸载时忽略 */ }
       }
       for(const off of [offError,offReportTool,offNativeReport])if(typeof off==='function')off()
+      images.dispose()
       feishu.dispose()
     }
   }, 'steward: feishu gateway')
@@ -143,7 +146,7 @@ export function apply(ctx, config) {
       setStewardId,
       logger,
       feishu,
-      switches,inbox,revisions,liveText,requests,reports,models,
+      switches,inbox,revisions,liveText,requests,reports,models,images,
       renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
     })
     return () => {
@@ -163,7 +166,7 @@ export function apply(ctx, config) {
       logger,
       feishu,
       opsRef,
-      switches,inbox,revisions,liveText,requests,reports,models,
+      switches,inbox,revisions,liveText,requests,reports,models,images,
       renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
     })
     return register()
@@ -181,7 +184,7 @@ export function apply(ctx, config) {
       getStewardId,
       logger,
       feishu,
-      switches,inbox,revisions,liveText,requests,reports,models,
+      switches,inbox,revisions,liveText,requests,reports,models,images,
       renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
     })
     return register()

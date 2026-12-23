@@ -1340,6 +1340,51 @@ window.__ModuleLoader__.load({
       ].filter(Boolean).join('\n');
     }
 
+    function OwnerImages({sid,rows,canSendFeishu}) {
+      const [open,setOpen]=React.useState(false),[items,setItems]=React.useState([]),[id,pick]=React.useState('');
+      const [uri,setUri]=React.useState(''),[target,setTarget]=React.useState(''),[caption,describe]=React.useState('');
+      const [msg,note]=React.useState(''),[busy,working]=React.useState(false);
+      const request=(action,more={})=>call('supervisor.images',{action,...more});
+      React.useEffect(()=>{
+        if(!open)return;
+        let live=true;
+        const load=()=>request('list').then(v=>{if(live)setItems(v)}).catch(()=>{if(live)note('无法读取图片列表')});
+        load();const tick=setInterval(load,8000);return()=>{live=false;clearInterval(tick)};
+      },[open,sid]);
+      const active=items.find(r=>r.id===id);
+      React.useEffect(()=>{
+        let live=true;setUri('');
+        if(open&&active)request('preview',{id}).then(v=>{if(live&&['image/png','image/jpeg','image/webp'].includes(v.mediaType))setUri('data:'+v.mediaType+';base64,'+v.data)}).catch(()=>{if(live)note('图片已过期或权限已变化')});
+        return()=>{live=false};
+      },[open,id,!!active,sid]);
+      const unique=new Map([[sid,'总管家']]);
+      for(const r of (rows||[]).flatMap(x=>[x,...(x.children||[])])){
+        if(r?.sessionId&&r.sessionId!==sid)unique.set(r.sessionId,r.display||r.alias||r.title||r.sessionId);
+      }
+      const task=async fn=>{working(true);note('');try{await fn();setItems(await request('list'))}catch(e){note(e.message||'操作失败')}finally{working(false)}};
+      return h('details',{className:'stw-section',onToggle:e=>setOpen(e.currentTarget.open)},
+        h('summary',null,'图片 · 收发与转交'),
+        open?h('div',null,
+          h('p',{className:'stw-hint'},'仅本机所有者。飞书私聊来图会出现在这里。PNG、JPEG、WebP，单张最多 3 MiB，暂存 30 分钟。'),
+          h('label',null,'添加图片 ',h('input',{type:'file',accept:'image/png,image/jpeg,image/webp',disabled:busy,onChange:e=>{
+            const f=e.target.files?.[0];e.target.value='';if(!f)return;
+            void task(async()=>{if(f.size>3145728)throw Error('单张图片最多 3 MiB');
+              const data=await new Promise((ok,no)=>{const reader=new FileReader();reader.onload=()=>ok(String(reader.result).split(',')[1]);reader.onerror=()=>no(Error('读取失败'));reader.readAsDataURL(f)});
+              const v=await request('upload',{data,mediaType:f.type});pick(v.id);note('图片已添加，尚未发送')});
+          }})),
+          h('div',null,h('label',null,'暂存图片 ',h('select',{value:id,onChange:e=>{pick(e.target.value);note('')}},h('option',{value:''},'选择图片'),items.map(r=>h('option',{key:r.id,value:r.id},r.source+' · '+r.id.slice(-6)))))),
+          uri&&active?h('img',{src:uri,alt:'当前图片预览',style:{display:'block',maxWidth:'100%',maxHeight:'180px',objectFit:'contain'}}):null,
+          active?h('div',null,
+            h('label',null,'发送到 ',h('select',{value:target,onChange:e=>{setTarget(e.target.value);note('')},disabled:busy},h('option',{value:''},'请选择目标'),[...unique].map(([k,v])=>h('option',{key:k,value:k},v)),canSendFeishu?h('option',{value:'@feishu'},'我的飞书私聊'):null)),
+            target!=='@feishu'?h('input',{'aria-label':'图片说明',placeholder:'附带说明（可选）',maxLength:2000,value:caption,onChange:e=>describe(e.target.value)}):null,
+            h('button',{type:'button',className:'stw-btn',disabled:busy||!target,onClick:()=>task(async()=>{
+              const v=await request('send',{id,target,caption:target==='@feishu'?'':caption});
+              note(({accepted:'宿主已接收图片',sent:'飞书已返回消息回执',sending:'正在投递，请勿重复',unknown:'投递结果未知，不会自动重发'})[v.state]||v.state);
+            })},'发送图片'),
+            h('button',{type:'button',className:'stw-btn',disabled:busy,onClick:()=>task(async()=>{await request('remove',{id});pick('');note('已移除暂存，不影响已经发送的图片')})},'移除暂存')):null,
+          msg?h('p',{role:'status'},msg):null):null);
+    }
+
     function normalizeError(err) {
       if (err instanceof Error) return err;
       if (typeof err === 'string') return new Error(err);
@@ -5375,10 +5420,11 @@ window.__ModuleLoader__.load({
               h('div', { className: 'stw-hint' }, t('detailModeHint')),
               isSteward&&snapshot?.settings?.lastSupervisorFailover?.sessionId===stewardId?h('small',{role:'status'},'最近一次兜底：'+snapshot.settings.lastSupervisorFailover.from+' → '+snapshot.settings.lastSupervisorFailover.to+'（第 '+snapshot.settings.lastSupervisorFailover.turn+' 轮）'):null,
               isSteward&&access.mode==='owner'&&modelReply?.sessionId===selected?h('pre',{className:'stw-section',role:'status'},modelReply.message):null,
+              isSteward&&access.mode==='owner'?h(OwnerImages,{key:stewardId,sid:stewardId,rows:snapshot?.rows||[],canSendFeishu:!!(snapshot?.feishu?.bound||snapshot?.settings?.feishu?.boundOpenId)}):null,
               isSteward&&access.mode==='owner'&&reportList.length?h('section',{className:'stw-section'},h('strong',null,'子会话报告'),reportList.map(r=>h('div',{className:'stw-row',key:r.id},
                 h('span',null,r.relative+' · '+({pending:'待你确认',checking:'校验中',ready:'已就绪',sent:'已发至原飞书私聊',blocked:'已拦截，请检查敏感内容或重新交付','delivery-unknown':'飞书未确认，请勿重复发送'}[r.status]||r.status)),
                 r.status==='pending'?h('button',{type:'button',disabled:busy,onClick:()=>reportAction(r.id,'approve')},r.toFeishu?'确认交付至原飞书私聊':'允许读取到本机面板'):null,
-                ['sent','ready','delivery-unknown'].includes(r.status)?h('button',{type:'button',onClick:()=>reportAction(r.id,'download')},'下载附件'):null))):null,
+                r.imageId?h('small',null,'在「图片 · 收发与转交」预览或转发'):['sent','ready','delivery-unknown'].includes(r.status)?h('button',{type:'button',onClick:()=>reportAction(r.id,'download')},'下载附件'):null))):null,
               // 0.3.10：更早的上下文在对话顶部加载（拉到最上面才看得到按钮）
               hasMoreTurns ? h('div', { className: 'stw-row stw-chat-older' },
                 h('button', { type: 'button', className: 'stw-btn', disabled: detailLoading, onClick: loadMoreTurns }, t('loadMore')),
@@ -6346,7 +6392,7 @@ window.__ModuleLoader__.load({
           call, openFollowStream, detectAccess,
           activeHeat,
           setRuntimeCtx(ctx) { runtimeCtx = ctx; },
-          PanelApp, SessionActions, StarIcon, PanelIcon, zh, en, CSS,
+          PanelApp, OwnerImages, SessionActions, StarIcon, PanelIcon, zh, en, CSS,
         };
       },
     };
