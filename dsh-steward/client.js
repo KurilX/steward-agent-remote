@@ -162,6 +162,9 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
       railConnections: "连接与共享",
       railSessions: "会话管理",
       railDiagnostics: "诊断日志",
+      railCompletionScope: '仅用于完成通知',
+      railCompletionDefault: '跟随总管家对话（默认）',
+      railCompletionHelp: '选定独立模型后，只使用本轮完成摘录生成总结，写入时间线并通知已绑定的飞书。总管家对话不新增一轮，也不会切换对话模型。',
       railFilterLabel: "会话状态",
       railViewLabel: "列表分组方式",
       panel: '总管家',
@@ -599,6 +602,9 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
       railConnections: "Connections and sharing",
       railSessions: "Manage sessions",
       railDiagnostics: "Diagnostic logs",
+      railCompletionScope: 'Completion notifications only',
+      railCompletionDefault: 'Use the steward conversation (default)',
+      railCompletionHelp: 'A separate model summarizes only the just-completed excerpt, then posts to the timeline and any bound Feishu chat. It neither adds a new turn nor changes the steward’s conversation model.',
       railFilterLabel: "Session status",
       railViewLabel: "Group sessions",
       panel: 'Steward',
@@ -1007,6 +1013,7 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
     // ───────────────────────────── 样式 ─────────────────────────────
 
     const CSS = [
+      "\n.stw-cruise-page .stw-generation-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));min-width:0}\n.stw-cruise-page .stw-generation-row{min-width:0;max-width:100%;border-color:var(--stw-cr-line);background:var(--stw-cr-surface)}\n.stw-cruise-page .stw-cruise-completion{width:100%;padding:10px;border:1px solid var(--stw-cr-line);border-inline-start:3px solid var(--stw-cr-accent);border-radius:8px;background:var(--stw-cr-surface);display:grid;grid-template-columns:minmax(0,1fr);gap:6px}\n.stw-cruise-completion>.stw-row{gap:4px 8px}\n.stw-cruise-completion>.stw-row .stw-space{display:none}\n.stw-cruise-completion-badge{background:var(--stw-cr-tint);color:var(--stw-cr-accent);border-radius:20px;padding:2px 7px;font-size:11px;line-height:1.4;max-width:100%;overflow-wrap:anywhere}\n.stw-cruise-model-ident{font:11px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}\n",
       "/* Scoped to the three Cruise pages: host drawer, summary, chat, and sidebar keep their own tokens. */\n.stw-cruise-page{color-scheme:light dark;--stw-cr-bg:light-dark(#f4f5fb,#14161e);--stw-cr-surface:light-dark(#fff,#202430);--stw-cr-ink:light-dark(#202744,#ecedff);--stw-cr-muted:light-dark(#4b536d,#b6b9cd);--stw-cr-line:light-dark(#c8cce2,#414459);--stw-cr-accent:light-dark(#4759ba,#b9c4ff);--stw-cr-tint:light-dark(#e6e9fb,#30354b);--stw-cr-amber:light-dark(#844718,#ffd486);--stw-cr-amber-bg:light-dark(#fff0d1,#4a352b);--stw-cr-soft:light-dark(#f0f1fa,#181b27);--stw-border:var(--stw-cr-line);--stw-border-soft:var(--stw-cr-line);--stw-tertiary:var(--stw-cr-muted);--stw-ink:var(--stw-cr-ink);--stw-wash:var(--stw-cr-tint);--stw-hover:var(--stw-cr-tint);--stw-active:var(--stw-cr-tint);color:var(--stw-cr-ink);background:var(--stw-cr-bg);min-width:0;align-items:stretch;gap:12px;padding:clamp(9px,2cqw,20px);overflow-wrap:anywhere}\nhtml[data-ds-theme=dark] .stw-cruise-page{color-scheme:dark}html[data-ds-theme=light] .stw-cruise-page{color-scheme:light}\n.stw-cruise-page :where(.stw-hint,.stw-cruise-head p,small){color:var(--stw-cr-muted)}\n.stw-cruise-head{min-width:0;border:1px solid var(--stw-cr-line);border-radius:12px;padding:13px clamp(10px,3cqw,19px);background:var(--stw-cr-surface);box-shadow:inset 3px 0 var(--stw-cr-accent)}\n.stw-cruise-head :is(h3,p){margin:3px 0 0}.stw-cruise-head h3{font-size:clamp(17px,3cqw,23px);line-height:1.28;letter-spacing:.01em}.stw-cruise-kicker{font:700 10px/1.3 ui-monospace,monospace;letter-spacing:.17em;color:var(--stw-cr-accent)!important}\n.stw-cruise-toolbar,.stw-cruise-group,.stw-cruise-tag-tools,.stw-cruise-lane,.stw-cruise-tags>.stw-tag-section{border:1px solid var(--stw-cr-line);border-radius:9px;padding:10px;background:var(--stw-cr-surface);min-width:0}\n.stw-cruise-toolbar,.stw-cruise-group,.stw-cruise-tool,.stw-cruise-session-info,.stw-cruise-lane,.stw-cruise-tags{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;min-width:0}\n.stw-cruise-tool{padding:10px;background:var(--stw-cr-soft);border:1px solid var(--stw-cr-line);border-radius:7px;justify-items:start}\n.stw-cruise-tool :is(p,pre){margin:0;min-width:0;max-width:100%}.stw-cruise-tool>:is(.stw-settings-section,.stw-section,textarea,label){width:100%;min-width:0}\n.stw-cruise-group>.stw-section{border-radius:7px;background:var(--stw-cr-soft)}\n.stw-cruise-group-title,.stw-cruise-lane h4{font-size:13px;line-height:1.4;margin:0;color:var(--stw-cr-ink)}\n.stw-cruise-group-title{display:flex;align-items:center;gap:6px;padding-bottom:7px;border-bottom:1px solid var(--stw-cr-line)}\n.stw-cruise-group-title::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--stw-cr-accent)}\n.stw-cruise-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,255px),1fr));gap:9px;align-items:start;min-width:0}\n.stw-cruise-lane-head{display:flex;gap:6px;align-items:center;justify-content:space-between;padding:4px 3px;min-width:0}\n.stw-cruise-lane-head span{border-radius:50px;padding:2px 7px;background:var(--stw-cr-tint);color:var(--stw-cr-accent);font:700 11px/1.5 ui-monospace,monospace}\n.stw-cruise-lane[data-stw-lane=action] .stw-cruise-lane-head span{background:var(--stw-cr-amber-bg);color:var(--stw-cr-amber)}\n.stw-cruise-session{padding:6px!important;border:1px solid var(--stw-cr-line)!important;border-radius:8px!important;background:var(--stw-cr-soft)!important}\n.stw-cruise-session .stw-card{min-width:0;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px;align-items:start;background:var(--stw-cr-surface);padding:5px}\n.stw-cruise-session .stw-card>.stw-badge{grid-column:1/-1;justify-self:start}\n.stw-cruise-session .stw-card-main{min-width:0;border-radius:7px;padding:5px;overflow-wrap:anywhere}\n.stw-cruise-session .stw-card-active,.stw-cruise-session .stw-card-main:hover{background:var(--stw-cr-tint)}\n.stw-cruise-session .stw-card-top{display:flex;flex-wrap:wrap;min-width:0;gap:4px}.stw-cruise-session .stw-name{flex:1 1 64px;min-width:0;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}\n.stw-cruise-session .stw-edit-title{flex:none;min-width:34px;min-height:36px}\n.stw-cruise-session-tag,.stw-cruise-count{color:var(--stw-cr-muted);font-size:12px;min-width:0;overflow-wrap:anywhere}\n.stw-cruise-count{margin-inline-start:auto}\n.stw-cruise-session-info{padding:0 5px}.stw-cruise-session-info:not([open]),.stw-cruise-tag-tools{display:block}\n.stw-cruise-page summary{cursor:pointer;padding-block:3px;color:var(--stw-cr-accent);min-width:0;overflow-wrap:anywhere}\n.stw-cruise-page summary:focus-visible,.stw-cruise-page :is(input,select,textarea,button):focus-visible{outline:2px solid var(--stw-cr-accent);outline-offset:0}\n.stw-cruise-page .stw-btn:not(.stw-btn-danger,.stw-btn-primary,.stw-btn-warn){color:var(--stw-cr-ink);background:var(--stw-cr-surface);border-color:var(--stw-cr-line)}\n.stw-cruise-page :is(.stw-input,.stw-select,.stw-textarea){color:var(--stw-cr-ink);background:var(--stw-cr-surface);border-color:var(--stw-cr-line)}\n.stw-cruise-page :is(.stw-btn-primary,.stw-btn-primary:hover:not(:disabled)){background:var(--stw-cr-accent);color:var(--stw-cr-bg)}\n.stw-cruise-page :is(.stw-cruise-filter,.stw-cruise-view){min-height:34px;font-size:12px;padding:5px 8px}\n.stw-cruise-page .stw-btn[aria-pressed=true]:is(.stw-cruise-filter,.stw-cruise-view){color:var(--stw-cr-accent);border-color:var(--stw-cr-accent);background:var(--stw-cr-tint);font-weight:700}\n.stw-cruise-tool :is(button,input,select,textarea){min-width:0;max-width:100%}\n.stw-cruise-tool :is(button,select):not([class]){font:inherit;color:var(--stw-cr-ink);background:var(--stw-cr-surface);border:1px solid var(--stw-cr-line);border-radius:7px;padding:5px 8px}\n.stw-cruise-tool button:not([class]):disabled{opacity:.55}\n.stw-cruise-tool :is(input:not([type]),textarea){border:1px solid var(--stw-cr-line);border-radius:6px;padding:4px;color:var(--stw-cr-ink);background:var(--stw-cr-surface)}\n.stw-cruise-tool textarea,.stw-cruise-tool pre{width:100%}\n@container steward-panel (max-width:460px){.stw-cruise-page{gap:8px;padding:8px}.stw-cruise-grid{grid-template-columns:minmax(0,1fr)}.stw-cruise-count{margin-inline-start:0}.stw-cruise-group{padding:8px}.stw-cruise-tool{padding:8px}.stw-cruise-page .stw-btn[aria-pressed]{min-height:36px}}\n",
       // live 主题 token 之外的别名一律走 --stw-* 兜底（0.3：不再引用不存在的 token）
       '.stw-page{--stw-border:var(--dsw-alias-border-l2,#d0d7e2);--stw-border-soft:var(--dsw-alias-border-l1,#e5e8ef);--stw-hover:rgba(128,128,128,0.12);--stw-active:rgba(78,134,200,0.14);--stw-tertiary:var(--dsw-alias-label-secondary,#5b6472);--stw-skeleton:rgba(128,128,128,0.08)}',
@@ -5364,25 +5371,29 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
             const generationRow = (kind, label) => {
               const selected = generation[kind]?.selection;
               const hit = selected && modelOptions.find(o=>o.provider===selected.provider && o.model===selected.model);
-              const disabled = busy || access.readOnly || !snapshot || (kind === 'completion' && access.mode !== 'owner');
-              return h('div',{className:'stw-generation-row',key:kind},
+              const completion = kind === 'completion';
+              const disabled = busy || access.readOnly || !snapshot || (completion && access.mode !== 'owner');
+              return h('div',{className:'stw-generation-row'+(completion?' stw-cruise-completion':''),key:kind,'data-stw-generation':kind},
                 h('div',{className:'stw-row'},
                   h('strong',null,label),
                   h('span',{className:'stw-space'}),
-                  kind === 'completion' ? null : h('label',{className:'stw-row'},
+                  completion ? h('span',{className:'stw-cruise-completion-badge'},t('railCompletionScope')) : h('label',{className:'stw-row'},
                     h('input',{type:'checkbox',checked:autoFor(kind),disabled,'aria-label':'自动生成'+label,
                       onChange:e=>saveGeneration(kind,{auto:e.target.checked})}),
                     '自动生成')),
                 h('select',{className:'stw-select','aria-label':label+'生成模型',disabled,
+                  'aria-describedby':completion?'stw-completion-model-help':undefined,
                   value:hit?.value || (selected?'missing':''),
                   onChange:e=>{
                     const option = modelOptions.find(o=>o.value===e.target.value);
                     void saveGeneration(kind,{selection:option?{provider:option.provider,model:option.model}:null});
                   }},
-                  h('option',{value:''},kind==='outline'?'跟随目标会话模型':'跟随总管家模型'),
+                  h('option',{value:''},completion?t('railCompletionDefault'):kind==='outline'?'跟随目标会话模型':'跟随总管家模型'),
                   selected && !hit ? h('option',{value:'missing',disabled:true},
                     selected.provider+'/'+selected.model+(catalog?'（目录中不可用）':'')) : null,
-                  modelOptions.map(o=>h('option',{key:o.value,value:o.value},o.label))));
+                  modelOptions.map(o=>h('option',{key:o.value,value:o.value},o.label))),
+                completion && selected ? h('small',{className:'stw-cruise-model-ident',title:selected.provider+'/'+selected.model},selected.provider+'/'+selected.model) : null,
+                completion ? h('p',{id:'stw-completion-model-help',className:'stw-hint'},t('railCompletionHelp')) : null);
             };
             const autoDigestBlock = h('div', { className: 'stw-settings-section' },
               h('div',{className:'stw-row'},
@@ -5394,8 +5405,8 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
                 !catalog ? h('div',{className:'stw-hint'},t('loading')) :
                 !modelOptions.length ? h('div',{className:'stw-hint'},t('modelCatalogEmpty')) : null,
               h('div',{className:'stw-generation-grid'},
-                generationRow('timeline','时间线'),generationRow('outline','提纲'),generationRow('summary','汇总'),generationRow('completion','任务完成总结')),
-              h('div',{className:'stw-hint'},'任务完成总结：默认由总管家在对话中总结。选定模型后，只把本轮完成摘录交给它生成，总结写入时间线并通知已绑定的飞书；不会在总管家对话里新增一轮，也不会切换对话模型。'),
+                generationRow('timeline','时间线'),generationRow('outline','提纲'),generationRow('summary','汇总')),
+              generationRow('completion','任务完成总结'),
               h('div', { className: 'stw-row' },
                 h('span', { className: 'stw-section-title' }, t('autoDigestTitle')),
                 h('span', { className: 'stw-chip' }, autoFor('outline') !== autoFor('summary') ? '部分开启' : autoDigestEnabled ? t('autoDigestOn') : t('autoDigestOff')),
