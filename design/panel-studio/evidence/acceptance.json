@@ -1,0 +1,277 @@
+{
+  "host": "DeepSeek Harness · installed web profile",
+  "cells": 45,
+  "results": [
+    {
+      "viewport": 1440,
+      "mode": "A",
+      "page": "list",
+      "slot": 891
+    },
+    {
+      "viewport": 1440,
+      "mode": "A",
+      "page": "settings",
+      "slot": 891
+    },
+    {
+      "viewport": 1440,
+      "mode": "A",
+      "page": "more",
+      "slot": 891
+    },
+    {
+      "viewport": 1440,
+      "mode": "B",
+      "page": "list",
+      "slot": 891
+    },
+    {
+      "viewport": 1440,
+      "mode": "B",
+      "page": "settings",
+      "slot": 891
+    },
+    {
+      "viewport": 1440,
+      "mode": "B",
+      "page": "more",
+      "slot": 891
+    },
+    {
+      "viewport": 1440,
+      "mode": "C",
+      "page": "list",
+      "slot": 891
+    },
+    {
+      "viewport": 1440,
+      "mode": "C",
+      "page": "settings",
+      "slot": 891
+    },
+    {
+      "viewport": 1440,
+      "mode": "C",
+      "page": "more",
+      "slot": 891
+    },
+    {
+      "viewport": 1080,
+      "mode": "A",
+      "page": "list",
+      "slot": 545
+    },
+    {
+      "viewport": 1080,
+      "mode": "A",
+      "page": "settings",
+      "slot": 545
+    },
+    {
+      "viewport": 1080,
+      "mode": "A",
+      "page": "more",
+      "slot": 545
+    },
+    {
+      "viewport": 1080,
+      "mode": "B",
+      "page": "list",
+      "slot": 545
+    },
+    {
+      "viewport": 1080,
+      "mode": "B",
+      "page": "settings",
+      "slot": 545
+    },
+    {
+      "viewport": 1080,
+      "mode": "B",
+      "page": "more",
+      "slot": 545
+    },
+    {
+      "viewport": 1080,
+      "mode": "C",
+      "page": "list",
+      "slot": 545
+    },
+    {
+      "viewport": 1080,
+      "mode": "C",
+      "page": "settings",
+      "slot": 545
+    },
+    {
+      "viewport": 1080,
+      "mode": "C",
+      "page": "more",
+      "slot": 545
+    },
+    {
+      "viewport": 850,
+      "mode": "A",
+      "page": "list",
+      "slot": 540
+    },
+    {
+      "viewport": 850,
+      "mode": "A",
+      "page": "settings",
+      "slot": 540
+    },
+    {
+      "viewport": 850,
+      "mode": "A",
+      "page": "more",
+      "slot": 540
+    },
+    {
+      "viewport": 850,
+      "mode": "B",
+      "page": "list",
+      "slot": 540
+    },
+    {
+      "viewport": 850,
+      "mode": "B",
+      "page": "settings",
+      "slot": 540
+    },
+    {
+      "viewport": 850,
+      "mode": "B",
+      "page": "more",
+      "slot": 540
+    },
+    {
+      "viewport": 850,
+      "mode": "C",
+      "page": "list",
+      "slot": 540
+    },
+    {
+      "viewport": 850,
+      "mode": "C",
+      "page": "settings",
+      "slot": 540
+    },
+    {
+      "viewport": 850,
+      "mode": "C",
+      "page": "more",
+      "slot": 540
+    },
+    {
+      "viewport": 390,
+      "mode": "A",
+      "page": "list",
+      "slot": 374
+    },
+    {
+      "viewport": 390,
+      "mode": "A",
+      "page": "settings",
+      "slot": 374
+    },
+    {
+      "viewport": 390,
+      "mode": "A",
+      "page": "more",
+      "slot": 374
+    },
+    {
+      "viewport": 390,
+      "mode": "B",
+      "page": "list",
+      "slot": 374
+    },
+    {
+      "viewport": 390,
+      "mode": "B",
+      "page": "settings",
+      "slot": 374
+    },
+    {
+      "viewport": 390,
+      "mode": "B",
+      "page": "more",
+      "slot": 374
+    },
+    {
+      "viewport": 390,
+      "mode": "C",
+      "page": "list",
+      "slot": 374
+    },
+    {
+      "viewport": 390,
+      "mode": "C",
+      "page": "settings",
+      "slot": 374
+    },
+    {
+      "viewport": 390,
+      "mode": "C",
+      "page": "more",
+      "slot": 374
+    },
+    {
+      "viewport": 320,
+      "mode": "A",
+      "page": "list",
+      "slot": 304
+    },
+    {
+      "viewport": 320,
+      "mode": "A",
+      "page": "settings",
+      "slot": 304
+    },
+    {
+      "viewport": 320,
+      "mode": "A",
+      "page": "more",
+      "slot": 304
+    },
+    {
+      "viewport": 320,
+      "mode": "B",
+      "page": "list",
+      "slot": 304
+    },
+    {
+      "viewport": 320,
+      "mode": "B",
+      "page": "settings",
+      "slot": 304
+    },
+    {
+      "viewport": 320,
+      "mode": "B",
+      "page": "more",
+      "slot": 304
+    },
+    {
+      "viewport": 320,
+      "mode": "C",
+      "page": "list",
+      "slot": 304
+    },
+    {
+      "viewport": 320,
+      "mode": "C",
+      "page": "settings",
+      "slot": 304
+    },
+    {
+      "viewport": 320,
+      "mode": "C",
+      "page": "more",
+      "slot": 304
+    }
+  ],
+  "pageErrors": []
+}

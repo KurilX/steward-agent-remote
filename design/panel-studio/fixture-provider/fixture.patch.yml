@@ -1,0 +1,3 @@
+- insert:
+    - id: steward-catalog-fixture
+      name: '@local/steward-catalog-fixture'
