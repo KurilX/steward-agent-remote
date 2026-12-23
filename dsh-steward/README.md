@@ -77,7 +77,9 @@
 
 **从仓库安装**：仓库根目录已有 DSH bundle 清单，在 DSH 插件页「添加插件」输入 `github:KurilX/steward-agent-remote` 即可，不需要再写 `#path:/dsh-steward`。也可以使用 `git+https://github.com/KurilX/steward-agent-remote.git` 或 `https://github.com/KurilX/steward-agent-remote`。旧的子目录写法 `github:KurilX/steward-agent-remote#path:/dsh-steward` 仍可用。
 
-当前版本 **0.7.2**，适配 **DSH 0.3.0-rc.2**（`package.json` 的 `engines.dsh` 为 `^0.3.0-rc.2`；另外导出 `./client`、`./locale/*.json`、`./icon`）。
+当前版本 **0.8.0**，适配 **DSH 0.3.0-rc.2**（`package.json` 的 `engines.dsh` 为 `^0.3.0-rc.2`；另外导出 `./client`、`./locale/*.json`、`./icon`）。
+
+> **0.8.0 更新**：蓝紫巡航面板，登记助手异步派发，任务完成总结可单独选模型，并支持飞书图片、授权报告和本机脱敏诊断。请先阅读 [0.8.0 变更记录](CHANGELOG.md#080)，尤其是派发默认行为、报告权限与诊断审查限制。
 
 > **0.7.2 更新**：修复重启 DSH 后飞书机器人提示「当前回调服务未在线」的问题。插件加载时凭据服务或网络尚未就绪不再静默放弃，改为按指数退避自动重连（默认 2s 起、最长 60s、最多 20 次）；长连接状态以 SDK 真正握手完成（`onReady`）为准，`start()` 返回后先显示「连接中」，30s 握手超时或终止性错误记为失败并自动重试；手动连接/保存配置后即保持重连，主动断开或清空 App ID 后不再自动拉起。
 
