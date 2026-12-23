@@ -6,6 +6,7 @@ import {randomUUID,createHash} from 'node:crypto'
 import {AsyncLocalStorage} from 'node:async_hooks'
 import {naturalQuery,candidates,modelRequest,sameVersion,presentedVersion} from './natural-reports.js'
 import {scrub} from './export-review.js'
+import {createReadLanes} from './perf-read.js'
 import {IMAGE_LIMIT,rasterType} from './image-relay.js'
 const imgMime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}
 const imageOf=rel=>imgMime[path.extname(rel).toLowerCase()]
@@ -54,8 +55,46 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
   const allowed=s=>s===owner()||Object.hasOwn(state().watch||{},s)||(native.get(s)?.expires>now())
   const rootFor=id=>{try{const session=getCtx().get('agents')?.get?.(id)?.session||native.get(id)?.session;return session?rootOf(session):null}catch{return null}}
   const revision=new Map()
+  const readCold=createReadLanes({limit:6})
+  const localPath=value=>typeof value==='string'&&path.isAbsolute(value)&&!/^[\\/]{2}/.test(value)&&!samePath(value,path.parse(value).root)
+  function attached(target){
+    try{return getCtx().get('agents')?.get?.(target)||null}catch{return null}
+  }
+  function naturalRoot(target){
+    if(!allowed(target))return null
+    try{
+      const access=getCtx().get('remoteAccess')
+      if(access?.allows&&access.allows({kind:'session',id:target})!==true)return null
+      const session=attached(target)?.session||native.get(target)?.session,root=rootFor(target)
+      return session?.id===target&&localPath(session.header?.cwd)&&localPath(root)?root:null
+    }catch{return null}
+  }
+  function bindingValid(to) {
+    const f=state().settings.feishu
+    return !to||(f?.enabled!==false&&f?.boundOpenId===to.openId&&f?.boundChatId===to.chatId&&f?.appId===to.appId&&f?.boundAt===to.boundAt)
+  }
+  async function ensureReportTarget(target,to){
+    const originalOwner=owner(),rev=revision.get(target)||0
+    function inScope(){
+      if(!originalOwner||owner()!==originalOwner||!allowed(target)||!bindingValid(to)||(revision.get(target)||0)!==rev)return false
+      try{const access=getCtx().get('remoteAccess');return !access?.allows||access.allows({kind:'session',id:target})===true}catch{return false}
+    }
+    const denied='无法确认当前会话的本机工作区，未发送。请确认会话仍在常用列表且工作区可用。'
+    if(!inScope())throw Error(denied)
+    if(naturalRoot(target))return
+    if(attached(target))throw Error(denied) // Live but unsafe (not local or unavailable); never fall back to saved cwd.
+    const ctx=getCtx(),controller=ctx.get('sessionController')
+    if(typeof controller?.resolveAgent!=='function')throw Error(denied)
+    // Official host resume only: a verified, registered session, never a guessed workspace or default directory.
+    const state=await readCold(target,()=>controller.resolveAgent(target),5000)
+    if(state.state==='timeout')throw Error('恢复会话以检查报告工作区超时，未发送；请稍后重试。')
+    const agent=state.value?.error?null:state.value?.agent||state.value
+    const session=agent?.session, next=attached(target)?.session
+    if(!inScope()||session?.id!==target||session!==next||!naturalRoot(target))
+      throw Error(denied)
+  }
   const valid=t=>t && !t.revoked && (!t.parent || valid(t.parent)) && t.owner===owner() && t.expires>now() && allowed(t.target) && t.project===rootFor(t.target) && (revision.get(t.target)||0)===t.rev &&
-    (!t.to||(state().settings.feishu?.enabled!==false && state().settings.feishu?.boundOpenId===t.to.openId && state().settings.feishu?.boundChatId===t.to.chatId && state().settings.feishu?.appId===t.to.appId && state().settings.feishu?.boundAt===t.to.boundAt))
+    bindingValid(t.to) && (!t.lookup||t.project===naturalRoot(t.target))
   function prune(){for(const [id,c] of native)if(c.expires<=now())native.delete(id);for(const m of [records,tickets])for(const [k,v] of m)if(!valid(v))m.delete(k)}
   function issue(target,{expected=null,to=null,parent=null,requestId=null,lookup=null}={}){
     prune();if(!owner()||!allowed(target)||tickets.size>=250)return null
@@ -71,6 +110,7 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
       if(q.expected&&!requestId)throw Error('不能授权此会话交付报告')
       return {...q,requestId}
     }
+    await ensureReportTarget(target,to)
     const requestId=issue(target,{to}),t=tickets.get(requestId)
     if(!valid(t))throw Error('报告授权不可用，请检查工作区及会话绑定。')
     try{
@@ -89,7 +129,7 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
         (!t.to?!r.to:r.to?.appId===t.to.appId&&r.to?.chatId===t.to.chatId&&r.to?.openId===t.to.openId&&r.to?.boundAt===t.to.boundAt)&&
         !['blocked','delivery-unknown'].includes(r.status)).reverse()
       const list=await candidates(t.project,prior,q.query,relativeName)
-      if(!valid(t))throw Error('工作区或绑定已变化，未发送。')
+      if(!valid(t)||naturalRoot(target)!==t.project)throw Error('工作区或绑定已变化，未发送。')
       if(!list.length)throw Error('没有找到匹配的已完成报告，未发送。可补充报告主题，或在产生报告的会话中重试。')
       t.lookup={files:new Map(list.map(v=>[v.relative,v])),used:false,notice:false,delegated:false}
       return {...q,text:modelRequest(q.query,list),requestId}

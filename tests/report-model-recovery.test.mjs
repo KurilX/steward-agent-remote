@@ -131,6 +131,43 @@ test('a past presentation outside reports/ is not a permanent grant for a replac
  assert.equal(f.sent.length,1)
 })
 
+
+test('cold report access requires the official host to restore each exact registered local agent',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-report-cold-'));t.after(()=>fs.rm(root,{recursive:true,force:true}))
+ const dir=path.join(root,'reports');await fs.mkdir(dir)
+ const file=path.join(dir,'验收绿舟.md');await fs.writeFile(file,'Fixture')
+ for(const [target,scenario] of [['super','allowed'],['helper','allowed'],['helper','root-fallback'],['helper','wrong-id'],['helper','remote'],['helper','revoked'],['helper','rebound'],['helper','host-error'],['outsider','outside-scope']]){
+   const env=fixture(root),get=env.services.agents.get.bind(env.services.agents)
+   let warm=false,calls=0
+   env.services.agents.get=id=>warm?get(id):undefined
+   env.services.sessionController.resolveAgent=async id=>{
+     calls++;assert.equal(id,target);assert.equal(env.services.agents.get(id),undefined)
+     warm=true
+     const agent=env.services.agents.get(id)
+     if(scenario==='root-fallback')agent.session.header.cwd=undefined
+     if(scenario==='wrong-id')agent.session.id='unrelated'
+     if(scenario==='remote')env.services.workingDirectory.host=()=>({id:'other-host'})
+     if(scenario==='revoked')delete env.ledger.state.watch.helper
+     if(scenario==='rebound')env.ledger.state.settings.feishu.boundAt='new'
+     if(scenario==='host-error')return {error:{code:'host-stub-refused'}}
+     return {agent}
+   }
+   const prepare=()=>env.reports.prepare(target,'/reports 把最近的验收报告发给我',from,'cold-'+scenario+target)
+   if(scenario==='allowed'){
+     const q=await prepare(),reply=await env.remote.handle('ask',{sessionId:target,text:q.text,requestId:q.requestId},{privateOwner:from})
+     assert.equal(reply.ok,true);assert.equal(env.prompts[0].sessionId,target)
+     enter(env,target,q.requestId)
+     env.emit(env.reports,target,'deliverables/presented',{turn:2,callId:'native-fixture',files:[{path:file}]})
+     await env.emit(env.reports,target,'turn/end',{turn:2,reason:{kind:'completed'}})
+     assert.equal(env.sent.length,1)
+   }else{
+     await assert.rejects(prepare,/无法确认当前会话的本机工作区/)
+     assert.equal(env.sent.length,0)
+   }
+   assert.equal(calls,scenario==='outside-scope'?0:1)
+ }
+})
+
 test('owner model entry point is API only; catalogue validation, session-only selection, independent probe, never replay',async()=>{
   const f=fixture('unused'),command=text=>f.call('owner.ask',{sessionId:'super',text})
   assert.match((await command('/models')).value.message,/p\/a/);assert.equal(f.prompts.length,0)

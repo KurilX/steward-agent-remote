@@ -135,7 +135,7 @@ test('natural reports: direct private input and addressed helper → model instr
   await fs.writeFile(path.join(root,'reports','熔炉部署报告.md'),'部署成功')
   let svc
   const h=await make(t,{gateway:{reports:{prepare:(...args)=>svc.prepare(...args)}}})
-  const sessions=new Map([ROOT,FOCUS].map(id=>[id,{id}]))
+  const sessions=new Map([ROOT,FOCUS].map(id=>[id,{id,header:{cwd:root}}]))
   svc=createReports({ledger:h.ledger,getCtx:()=>({get:k=>k==='agents'?{get:id=>({session:sessions.get(id)})}:{host:()=>undefined,get:()=>root}}),
     sendFile:(...args)=>h.gateway.sendReportFile(...args),notify:(...args)=>h.gateway.notifyOrchestration(...args)})
   for(const [who,msg,id] of [[ROOT,'/reports 把最近完成的验收报告发给我','nl1'],[FOCUS,'问 样稿A /reports+把绿舟验收报告发给我','nl2']]){
@@ -164,7 +164,7 @@ test('natural reports: no SDK message receipt → status unknown + honest DM, ne
   await fs.mkdir(path.join(root,'reports'));const fp=path.join(root,'reports','acceptance.md');await fs.writeFile(fp,'Synthetic only')
   let svc
   const h=await make(t,{noReceipt:'file',gateway:{reports:{prepare:(...a)=>svc.prepare(...a)}}})
-  const session={id:ROOT}
+  const session={id:ROOT,header:{cwd:root}}
   svc=createReports({ledger:h.ledger,getCtx:()=>({get:k=>k==='agents'?{get:()=>({session})}:{host:()=>undefined,get:()=>root}}),
     sendFile:(...a)=>h.gateway.sendReportFile(...a),notify:(...a)=>h.gateway.notifyOrchestration(...a)})
   await h.msg('/reports 把最近完成的验收报告发给我');const req=h.calls.find(c=>c.op==='ask').body.requestId
