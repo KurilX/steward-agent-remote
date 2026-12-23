@@ -1952,7 +1952,10 @@ export function createFeishuGateway(deps) {
     const reason = typeof event.data?.reason === 'string'
       ? event.data.reason
       : (typeof event.data?.reason?.kind === 'string' ? event.data.reason.kind : '')
-    const body = text !== '' ? text : (reason !== '' && reason !== 'completed' ? `（总管家这一轮结束了，原因：${reason}）` : '')
+    const prose = text !== '' ? text : (reason !== '' && reason !== 'completed' ? `（总管家这一轮结束了，原因：${reason}）` : '')
+    const footer=deps.orchestration?.footer?.(requestId)||''
+    const body=[prose,footer].filter(Boolean).join('\n\n')
+    if(entry.ownerBinding){const to=entry.ownerBinding,c=settingsOf();if(!c.enabled||to.appId!==c.appId||to.openId!==c.boundOpenId||to.chatId!==c.boundChatId||to.boundAt!==c.boundAt)return}
     if(entry.privateImageTo){
       const to=entry.privateImageTo, valid=()=>{const b=imageBinding(ledger.snapshot().settings);return b&&b.appId===to.appId&&b.openId===to.openId&&b.chatId===to.chatId&&b.boundAt===to.boundAt}
       if(valid())void withClient().then(c=>valid()&&c?sendRaw(c,to.openId,'text',JSON.stringify({text:(body||'本轮未返回文字，请查看会话详情。').slice(0,3000)}),{receiveIdType:'open_id'}):null).catch(()=>{})
@@ -2291,7 +2294,7 @@ export function createFeishuGateway(deps) {
     images:deps.images,settings:()=>ledger.snapshot().settings,client:withClient,live:isCurrent,
     snapshot:()=>callOp('snapshot',{}),
     reply:async (to,text,valid)=>{const c=await withClient();if(c&&valid())await sendRaw(c,to,'text',JSON.stringify({text}),{receiveIdType:'open_id'})},
-    watchRequest:(sid,id,to)=>{relayStewardId=sid;pruneRelays(Date.now());replyRelays.set(id,{chatId:to.chatId,privateImageTo:to,at:Date.now(),active:false,assistant:''})}
+    watchRequest:(sid,id,to,caption,source)=>{if(caption)deps.orchestration?.remember(id,{text:caption,sourceId:'feishu-image:'+source,to});relayStewardId=sid;pruneRelays(Date.now());replyRelays.set(id,{chatId:to.chatId,privateImageTo:to,at:Date.now(),active:false,assistant:''})}
   })
   const received = new Map()
   async function handleInbound(data, gen) {
@@ -2389,7 +2392,7 @@ export function createFeishuGateway(deps) {
       const delivery=reportRequest(stewardId,value)
       const requestId = delivery.requestId || (ctx.messageId ? 'steward-feishu-'+ctx.messageId : `steward-feishu-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`)
       pruneRelays(Date.now())
-      replyRelays.set(requestId, { chatId, at: Date.now(), active: false, assistant: '' })
+      replyRelays.set(requestId, { chatId, ownerBinding:currentOwner, at: Date.now(), active: false, assistant: '' })
       try {
         const result=await callOp('ask', { sessionId: stewardId, text: delivery.text, mode, requestId },{privateOwner:currentOwner,routingId:ctx.messageId?'feishu:'+ctx.messageId:requestId,explicitReport:!!delivery.expected})
         if(result?.delegation||result?.statusReply){if(result.status!=='reserved')deps.reports?.drop?.(delivery.requestId);replyRelays.delete(requestId);await reply(result.message);return}
@@ -2471,10 +2474,9 @@ export function createFeishuGateway(deps) {
           await deliverCards(chatId, await renderSummaryCards())
           return
         case 'summary.generate': {
-          await reply('正在让模型生成汇总，稍候…')
-          const value = await callOp('summary', parsed.force ? {force:true} : {})
-          await deliverCards(chatId, await renderSummaryCards())
-          if (!value) await reply('汇总为空。')
+          const to=privateRecipient();if(!to){await reply('请在已绑定的飞书私聊生成汇总。');return}
+          const ticket=await callOp('summary.enqueue',{force:parsed.force===true},{privateOwner:to})
+          await reply(ticket.message)
           return
         }
         case 'outline':
@@ -2886,16 +2888,18 @@ export function createFeishuGateway(deps) {
     })
   }
 
-  async function pushCompletions(items) {
+  async function pushCompletions(items,recipient=undefined) {
+    const bound=()=>{const c=settingsOf();return recipient===undefined || (!!recipient && c.enabled && c.boundOpenId===recipient.openId && c.boundChatId===recipient.chatId && c.appId===recipient.appId && c.boundAt===recipient.boundAt)}
+    if(!bound())return
     const assistants=items.filter(i=>i.tag==='管家助手')
     if(assistants.length && assistants.length!==items.length) {
-      await Promise.all([pushCompletions(assistants),pushCompletions(items.filter(i=>i.tag!=='管家助手'))])
+      await Promise.all([pushCompletions(assistants,recipient),pushCompletions(items.filter(i=>i.tag!=='管家助手'),recipient)])
       return
     }
     const cfg = settingsOf()
     if (disposed || !cfg.enabled || !cfg.boundOpenId || !items.length) return
     const client = await withClient()
-    if (!client || disposed || settingsOf().boundOpenId !== cfg.boundOpenId) return
+    if (!client || disposed || !bound() || settingsOf().boundOpenId !== cfg.boundOpenId) return
     const buttons = []
     const parts = [...items].sort(byTag).map(({ sessionId, label, reply, reason, investigation }, i) => {
       const name = label && label !== sessionId ? label : '子会话 ' + (i + 1)
@@ -2940,6 +2944,12 @@ export function createFeishuGateway(deps) {
       const key=res?.data?.file_key??res?.file_key
       if((res?.code!==undefined&&res.code!==0)||typeof key!=='string'||!key||!same())throw Error('文件上传未确认')
       if(!await sendRaw(client,to.openId,'file',JSON.stringify({file_key:key}),{receiveIdType:'open_id'}))throw Error('发送回执缺少 message_id')
+    },
+    async notifyOrchestration(text,to){
+      const valid=()=>{const c=settingsOf();return !!(to&&c.enabled&&to.openId===c.boundOpenId&&to.chatId===c.boundChatId&&to.appId===c.appId&&to.boundAt===c.boundAt)}
+      if(!valid())return {state:'scope'}
+      const client=await withClient();if(!client||!valid())return {state:valid()?'not-sent':'scope'}
+      try{const id=await sendRaw(client,to.openId,'text',JSON.stringify({text}),{receiveIdType:'open_id'});return {state:id?'sent':'unknown'}}catch{return {state:'unknown'}}
     },
     async notifyModel(text,recipient){
       const c=settingsOf();if(!recipient||!c.enabled||c.boundOpenId!==recipient.openId||c.appId!==recipient.appId||c.boundChatId!==recipient.chatId||c.boundAt!==recipient.boundAt)return

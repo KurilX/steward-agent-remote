@@ -59,7 +59,7 @@ export function privateImageHandler({images,settings,client,reply,snapshot,watch
         const rec=await images.stage({source:'飞书私聊',to:c,eventId:msg.message_id,read:async()=>{const api=await client();if(!fresh())throw Error('绑定或连接已改变');return resource(api,msg.message_id,body.image_key)}})
         if(!fresh())return true
         const sid=settings().stewardId
-        let state;try{state=response((await images.deliver({id:rec.id,target:sid,to:c,caption:type==='post'?text:'',onRequest:id=>watchRequest(sid,id,c)})).state)}catch(e){state=e.message}
+        let state;try{state=response((await images.deliver({id:rec.id,target:sid,to:c,caption:type==='post'?text:'',onRequest:id=>watchRequest(sid,id,c,type==='post'?text:'',msg.message_id)})).state)}catch(e){state=e.message}
         if(!fresh())return true
         const list=await targets().catch(()=>[])
         await say('总管家：'+state+'。图片编号 '+rec.id+'（暂存 30 分钟）。\n可引用原图发送「转图 子会话名称 | 可选说明」，或使用：转图 '+rec.id+' 目标码 | 可选说明'+(list.length?'\n'+list.slice(0,12).map(t=>t.key+'  '+t.name).join('\n'):'\n也可在面板的「图片」里选目标。'))
