@@ -253,7 +253,7 @@ export function createTools(deps) {
       if(deps.orchestration?.on()&&(!owner||exec?.agent?.id!==owner))return {...empty,markdown:'不是当前总管家，未启动汇总。'}
       if(anchor&&anchor!==owner&&!Object.hasOwn(ledger.snapshot().watch||{},anchor))return {...empty,markdown:'steward_summary：会话 '+anchor+' 不在常用会话范围内。'}
       const receipt=await queueSummary({ctx:getCtx(),ledger,liveText:deps.liveText,force:args.force===true,anchor,via:'tool',
-        to:deps.orchestration?.summaryRecipient?.(),send:feishu?.notifyModel})
+        to:deps.orchestration?.summaryRecipient?.(),send:feishu?.notifyModel,sendSummary:feishu?.notifySummary})
       return {...empty,...receipt,markdown:receipt.message}
     },
     presentCall: () => ({ card: 'generic', title: '汇总常用会话', kind: 'read' }),

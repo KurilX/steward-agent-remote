@@ -911,7 +911,7 @@ export function createOps(deps) {
       case 'summary.status': return ownerHttp?pass(summaryState(ledger,getStewardId())):fail('仅本机所有者可读','steward/owner-only')
       case 'summary.enqueue': {
         if(!ownerCall)return fail('仅绑定所有者可启动后台汇总','steward/owner-only')
-        try{return pass(await queueSummary({ctx,ledger,liveText:deps.liveText,force:input.force===true,via:privateOwner?'feishu':'panel',to:privateOwner,send:feishu?.notifyModel}))}
+        try{return pass(await queueSummary({ctx,ledger,liveText:deps.liveText,force:input.force===true,via:privateOwner?'feishu':'panel',to:privateOwner,send:feishu?.notifyModel,sendSummary:feishu?.notifySummary}))}
         catch(e){return fail(e.message,'steward/summary-queue')}
       }
       case 'summary': {

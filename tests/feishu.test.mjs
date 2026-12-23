@@ -674,7 +674,7 @@ test('0.4.4 飞书：总管家空闲时转发提供回执；「插队 <内容>�
   assert.ok(fake.created.sent.some((item) => item.content.includes('格式：插队 <内容>')))
 })
 
-test('0.4.0 飞书：群聊里只有 @机器人 才响应；未绑定的陌生人即使 @ 也不响应', async () => {
+test('0.4.0 飞书：群聊仅向 @机器人的绑定者返回私聊提示，不读取或发表私有面板', async () => {
   const { gateway, ledger, fake, ops } = makeGateway()
   await gateway.configure({ appId: CRED, appSecret: 'secret' })
   await seedBinding(gateway, ledger)
@@ -692,7 +692,10 @@ test('0.4.0 飞书：群聊里只有 @机器人 才响应；未绑定的陌生�
   assert.equal(ops.length, beforeOps, '群里没 @机器人 不响应')
   await gateway._internal.handleInbound(group('ou_owner', '面板', ['ou_bot']))
   await wait(50)
-  assert.ok(ops.some((item) => item.op === 'snapshot'), '群里 @机器人 且是绑定用户才响应')
+  assert.equal(ops.length,beforeOps,'群中不能读私有快照')
+  assert.equal(fake.created.sent.at(-1).receive_id,'oc_group')
+  assert.equal(fake.created.sent.at(-1).msg_type,'text')
+  assert.match(JSON.parse(fake.created.sent.at(-1).content).text,/私聊/)
   const afterOps = ops.length
   await gateway._internal.handleInbound(group('ou_stranger', '面板', ['ou_bot']))
   await wait(30)
@@ -1379,7 +1382,7 @@ test('自动通知触发的管家总结在回合结束主动私发，长卡片�
     const payload=JSON.parse(message.content)
     const next=payload.elements.flatMap(e=>e.actions||[]).find(a=>a.text.content==='下一页正文')
     if(!next) break
-    await gateway._internal.processAction(next.value,{openId:'ou_owner',chatId:'oc_chat_1'})
+    await gateway._internal.processAction(next.value,{openId:'ou_owner',chatId:'oc_chat_1',privateContext:true})
     message=fake.created.sent.at(-1)
     assert.ok(Buffer.byteLength(message.content)<24000)
   }
