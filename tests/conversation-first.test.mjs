@@ -1,0 +1,78 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {tmpdir} from 'node:os'
+import {createLedgerStub,createCtxStub,createConfirmsStub} from './helpers.mjs'
+import {createOrchestration,targetOf} from '../dsh-steward/lib/orchestration.js'
+import {createOps} from '../dsh-steward/lib/route.js'
+const source={openId:'o',chatId:'p',appId:'app',boundAt:7}
+function f({workers=true,ack={accepted:true},supported=true,busy=false}={}){
+ let guard,clock=Date.now(),stop,del=0,notifications=[]
+ const ledger=createLedgerStub({settings:{stewardId:'root',feishu:{enabled:true,boundOpenId:'o',boundChatId:'p',appId:'app',boundAt:7}},watch:workers?{a:{sessionId:'a',tag:'管家助手',alias:'调研助手A'},b:{sessionId:'b',tag:'管家助手',alias:'执行助手B'}}:{}})
+ const calls=[],controller={list:async()=>({items:['a','b','root'].map(sessionId=>({sessionId,cwd:tmpdir()}))}),state:async()=>({active:true,running:busy,queue:[],pendingInput:[]}),prompt:async req=>{calls.push(req);return req.sessionId==='root'?{accepted:true}:ack}}
+ const ctx=createCtxStub({sessionController:controller,agents:{get:id=>({id})}})
+ ctx.tools=supported?{guard:g=>{guard=g;return ()=>{guard=null}},checkGuards:e=>{const reason=guard?.(e);return reason?{reason}:undefined}}:{}
+ const o=createOrchestration({ledger,getCtx:()=>ctx,reports:{},send:async(text,to)=>notifications.push({text,to}),now:()=>clock})
+ stop=o.start()
+ const ops=createOps({ledger,getCtx:()=>ctx,confirms:createConfirmsStub(),getStewardId:()=>ledger.state.settings.stewardId,requests:new Map(),orchestration:o})
+ const auth={ownerHttp:true}
+ const owner=(text,id='p1',auth0=auth)=>ops.handle('ask',{sessionId:'root',text,requestId:id},auth0)
+ const ev=(sessionId,type,data={})=>o.event({id:sessionId},{type,data})
+ const begin=(rpc,kind='user')=>ev('root','user/message',{source:{kind,rpcId:rpc}})
+ const make=async(text='请核对代码',id='p1',auth0=auth)=>{await owner(text,id,auth0);begin(id);return o.propose({action:'delegate',goal:text})}
+ return {ledger,calls,ctx,o,ops,auth,owner,ev,begin,make,stop,notifications,clock:n=>clock+=n,worker:()=>{ledger.state.watch.a={sessionId:'a',tag:'管家助手',alias:'调研助手A'}}}
+}
+test('disabled default, normal chat admission before discovery; only local owner toggles; missing guard cannot enable',async()=>{const x=f();try{
+ assert.equal(x.o.view().enabled,false);assert.equal((await x.ops.handle('supervisor.orchestration',{action:'configure',enabled:true})).ok,false)
+ assert.equal((await x.ops.handle('supervisor.orchestration',{action:'configure',enabled:true},{privateOwner:source})).ok,false)
+ assert.equal((await x.ops.handle('supervisor.orchestration',{action:'configure',enabled:true},x.auth)).value.enabled,true)
+ for(const [i,text] of ['跨会话调查原始日志','目前是什么情况？','交给 调研助手A 处理'].entries())assert.equal((await x.owner(text,'p'+i)).ok,true)
+ assert.deepEqual(x.calls.map(v=>v.sessionId),['root','root','root']);assert.equal(x.o.view().jobs.length,0)
+ }finally{x.stop()}const y=f({supported:false});try{await assert.rejects(()=>y.o.configure(true));assert.equal(y.o.view().enabled,false)}finally{y.stop()}})
+test('host guard blocks arbitrary tools, relay/parallel/native creation and is scoped to owner; creation requires matching actual instruction',async()=>{const x=f();try{await x.o.configure(true)
+ for(const name of ['bash','write','read','subagent','parallel','legacy_tool','steward_ask','steward_answer','steward_create_session','steward_model']) assert.ok(x.ctx.tools.checkGuards({agent:{id:'root'},name}))
+ assert.equal(x.ctx.tools.checkGuards({agent:{id:'a'},name:'write'}),undefined)
+ await x.owner('请在 /work/demo 创建管家助手','create');x.begin('create');for(const kind of ['runtime-context','skill-catalog','time-context'])await x.ev('root','user/message',{source:{kind}})
+ const definition={name:'steward_create_session'};x.o.registerDefinition(definition);assert.equal(x.ctx.tools.checkGuards({agent:{id:'root'},definition,name:'steward_create_session',arguments:{cwd:'/work/demo',assistant:true}}),undefined);assert.ok(x.ctx.tools.checkGuards({agent:{id:'root'},definition:{name:'steward_create_session'},name:'steward_create_session',arguments:{cwd:'/work/demo',assistant:true}}))
+ assert.ok(x.ctx.tools.checkGuards({agent:{id:'root'},definition,name:'steward_create_session',arguments:{cwd:'/other',assistant:true}}));assert.ok(x.ctx.tools.checkGuards({agent:{id:'root'},definition,name:'steward_create_session',arguments:{cwd:'/work',assistant:true}}))
+ }finally{x.stop()}})
+test('structured proposal queues first; a real accept/child result feeds original conversation; another session cannot see it',async()=>{const x=f();try{
+ await x.o.configure(true);const r=await x.make('交给 调研助手A 核对代码','feishusid',{privateOwner:source,routingId:'fs-m'});assert.match(r.message,/已入队/);assert.equal(x.calls.length,1)
+ const duplicate=await x.o.propose({action:'delegate',goal:'核对代码'});assert.equal(duplicate.message,r.message)
+ await x.o.tick();assert.equal(x.o.view().jobs[0].status,'accepted');const worker=x.calls.find(r=>r.sessionId==='a');assert.ok(worker)
+ await x.ev('a','user/message',{source:{kind:'user',rpcId:worker.requestId}})
+ for(const kind of ['runtime-context','skill-catalog','time-context'])await x.ev('a','user/message',{source:{kind}})
+ await x.ev('a','assistant/message',{message:{content:[{type:'text',text:'检查已完成，无缺失。'}]}})
+ await x.ev('a','turn/end',{reason:{kind:'completed'},turn:1})
+ await x.ev('root','turn/end',{});assert.match(x.o.footer('feishusid'),/助手已回传/);assert.match(x.o.context('root'),/检查已完成/);assert.equal(x.o.context('a'),'')
+ assert.ok(x.notifications.every(n=>n.to.chatId==='p'));assert.ok(x.notifications.some(n=>n.text.includes('助手已回传')))
+ }finally{x.stop()}})
+test('wrong target, malformed twice, mixed source and revoked binding do not send',async()=>{const x=f();try{await x.o.configure(true)
+ await x.owner('交给 调研助手A 核对代码');x.begin('p1');assert.match((await x.o.propose({action:'delegate',goal:'核对代码',helper:'b'})).message,/修正一次/)
+ assert.match((await x.o.propose({action:'bad'})).message,/未创建任务/);assert.match((await x.o.propose({action:'delegate',goal:'核对代码'})).message,/次数已用尽/);await x.ev('root','turn/end');assert.match(x.o.footer('p1'),/未创建新任务/)
+ await x.owner('核对代码','p2',{privateOwner:source});x.begin('p2');x.ledger.state.settings.feishu.boundAt++;assert.match((await x.o.propose({action:'delegate',goal:'核对代码'})).message,/无法核实/)
+ x.begin('foreign');assert.match((await x.o.propose({action:'delegate',goal:'核对代码'})).message,/未创建任务/);assert.equal(x.o.view().jobs.length,0)
+ }finally{x.stop()}})
+test('waiting survives no worker and resumes original task after creation; pending cancellation suppresses dispatch',async()=>{const x=f({workers:false});try{await x.o.configure(true);await x.make();await x.o.tick();const j=x.o.view().jobs[0];assert.equal(j.status,'waiting')
+ await x.ev('root','turn/end');await x.owner('把原任务只改成读文档','x2');x.begin('x2');await x.o.propose({action:'revise',task:j.id,goal:'仅读文档'});assert.equal(x.o.view().jobs[0].version,2)
+ x.worker();x.clock(300000);await x.o.tick();assert.equal(x.o.view().jobs[0].id,j.id);assert.equal(x.o.view().jobs[0].status,'accepted')
+ }finally{x.stop()}const y=f();try{await y.o.configure(true);await y.make();let j=y.o.view().jobs[0];await y.o.propose({action:'cancel',task:j.id});await y.o.tick();assert.equal(y.calls.length,1);assert.equal(y.o.view().jobs[0].status,'cancelled')}finally{y.stop()}})
+test('ambiguous receipt is not acceptance and cannot be reassigned after polling, disable or restart',async()=>{const x=f({ack:{}});try{await x.o.configure(true);await x.make();await x.o.tick();assert.equal(x.o.view().jobs[0].status,'unknown')
+ x.clock(172800000);await x.o.tick();await x.o.configure(false);await x.o.tick();await x.o.configure(true);await x.o.tick();assert.equal(x.calls.filter(c=>c.sessionId!=='root').length,1)
+ assert.equal(x.ledger.state.longQueries[0].strictReceipt,true)
+ }finally{x.stop()}})
+test('failed or incomplete initial persistence never dispatches and never promises queued to a duplicate',async()=>{const x=f();try{
+ await x.o.configure(true);await x.owner('检查文档','disk');x.begin('disk')
+ let rejectWrite;const old=x.ledger.mutate;x.ledger.mutate=async fn=>{const val=fn(x.ledger.state);if(x.ledger.state.orchestrationJobs?.length&&rejectWrite===undefined)return new Promise((_,r)=>{rejectWrite=r});return val}
+ const pending=x.o.propose({action:'delegate',goal:'检查文档'});await Promise.resolve();await x.o.tick();assert.equal(x.calls.filter(c=>c.sessionId!=='root').length,0)
+ assert.match((await x.o.propose({action:'delegate',goal:'检查文档'})).message,/尚未确认/)
+ rejectWrite(Error('disk full'));await assert.rejects(pending,/disk full/);x.ledger.mutate=old;await x.o.tick();assert.equal(x.o.view().jobs.length,0);assert.equal(x.calls.length,1)
+ }finally{x.stop()}})
+test('no queue resurrection after restart without a known pre-send outcome; old dispatches never imported',async()=>{const x=f();try{
+ await x.o.configure(true);await x.make();const j=x.ledger.state.orchestrationJobs[0];j.status='sending';j.rpc='steward-work-lost';x.ledger.state.longQueries=[{id:'old-3',status:'unknown',owner:'root',helper:'a'}];await x.o.tick();assert.equal(j.status,'unknown');assert.equal(x.o.view().jobs.length,1);assert.equal(x.calls.length,1)
+ }finally{x.stop()}})
+test('untrusted child or native user turn without ingress ticket cannot create; source-only results do not leak after recipient changes',async()=>{const x=f();try{
+ await x.o.configure(true);x.begin('native');assert.match((await x.o.propose({action:'delegate',goal:'后台读文档'})).message,/未创建任务/);await x.ev('root','turn/end')
+ await x.make('调查源码','f1',{privateOwner:source});await x.o.tick();const job=x.calls.at(-1);await x.ev('a','user/message',{source:{kind:'user',rpcId:job.requestId}})
+ x.ledger.state.settings.feishu.boundAt=9;const count=x.notifications.length;await x.ev('a','assistant/message',{message:{content:'private'}});await x.ev('a','turn/end',{reason:'completed',turn:4})
+ assert.equal(x.notifications.length,count);assert.doesNotMatch(x.o.context('root'),/private/);await x.ev('root','turn/end');await x.owner('面板查询','local');x.begin('local');assert.match(x.o.context('root'),/private/)
+ }finally{x.stop()}})

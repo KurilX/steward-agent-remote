@@ -46,25 +46,14 @@ function makeHarness({ settings } = {}) {
   return { notify, ledger, prompts, ctx }
 }
 
-test('0.3.6 自动通知：常用会话完成一轮 → 以 queue 通知总管家，只给会话和原因，不带回复全文', async () => {
-  const { notify, prompts } = makeHarness()
-  notify.onSessionEvent({ id: CHILD }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '查完了，结果是 42' }] } } })
-  notify.onSessionEvent({ id: CHILD }, { type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } })
-  await wait(NOTIFY_BATCH_MS + 120)
-  assert.equal(prompts.length, 1, '应发出 1 条通知')
-  const { request, hasSignal } = prompts[0]
-  assert.equal(request.sessionId, STEWARD, '通知发给总管家')
-  assert.equal(request.mode, 'queue', '排队，不打断总管家当前回合')
-  assert.equal(hasSignal, true, '必须传 AbortSignal')
-  const text = request.content[0].text
-  assert.ok(text.includes('[自动通知]'), '带自动通知标记，便于总管家识别')
-  assert.ok(text.includes('小Y'), '用别名显示子会话')
-  assert.equal(text.includes('查完了，结果是 42'), false, '通知本身不塞子会话最后回复全文（长文本不进会话）')
-  assert.equal(text.includes('最后回复'), false, '不再输出「最后回复」段落')
-  assert.ok(text.includes('steward_detail'), '提示总管家先看事实再总结')
-  notify.dispose()
+test('完成时不占主管家对话，摘录在时间线可查',async()=>{
+ const {notify,prompts,ledger}=makeHarness()
+ notify.onSessionEvent({id:CHILD},{type:'assistant/message',data:{content:'已核对 42 项'}})
+ notify.onSessionEvent({id:CHILD},{type:'turn/end',data:{turn:3,reason:'completed'}})
+ await notify.flush();await notify.settleReports()
+ assert.equal(prompts.length,0);assert.equal(ledger.state.completions.length,1)
+ assert.match(ledger.state.completions[0].note,/已核对 42 项/);notify.dispose()
 })
-
 test('0.3.5 自动通知：不在常用名单里的会话、总管家自己的回合都不通知', async () => {
   const { notify, prompts } = makeHarness()
   notify.onSessionEvent({ id: OTHER }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
@@ -82,58 +71,23 @@ test('0.3.5 自动通知：总管家派出的子代理结束时不回头通知�
   notify.dispose()
 })
 
-test('0.3.5 自动通知：常用会话下面的子代理结束 → 通知总管家', async () => {
-  const { notify, prompts } = makeHarness()
-  notify.onSubagentEnd({ id: 'sub-child', parentSessionId: CHILD, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: '子代理把测试跑完了' }] })
-  await wait(NOTIFY_BATCH_MS + 120)
-  assert.equal(prompts.length, 1)
-  const text = prompts[0].request.content[0].text
-  assert.equal(text.includes('子代理把测试跑完了'), false, '通知不带子代理的最后回复全文')
-  assert.ok(text.includes('sub-child'))
-  notify.dispose()
+test('常用会话下的子代理不唤醒主管家；同轮重放不重复购买总结',async()=>{
+ const {notify,ledger,prompts}=makeHarness()
+ const e={type:'turn/end',data:{turn:5,reason:'completed'}}
+ notify.onSessionEvent({id:CHILD},e);notify.onSessionEvent({id:CHILD},e);await notify.flush();await notify.settleReports()
+ notify.onSessionEvent({id:CHILD},e);await notify.flush();await notify.settleReports()
+ assert.equal(ledger.state.completions.length,1);assert.equal(prompts.length,0)
+ notify.onSubagentEnd({id:'sub-child',parentSessionId:CHILD,stopReason:'completed',lastAssistantMessage:'done'})
+ await notify.flush();await notify.settleReports()
+ assert.equal(prompts.length,0);assert.equal(ledger.state.completions.length,2);notify.dispose()
 })
-
-test('0.3.5 自动通知：同一轮 / 冷却时间内重复 turn/end 只通知一次', async () => {
-  const { notify, prompts } = makeHarness()
-  const event = { type: 'turn/end', data: { turn: 5, reason: { kind: 'completed' } } }
-  notify.onSessionEvent({ id: CHILD }, event)
-  notify.onSessionEvent({ id: CHILD }, event)
-  await wait(NOTIFY_BATCH_MS + 120)
-  assert.equal(prompts.length, 1, '同一轮只通知一次')
-  // 同一轮号再来（例如重放）也不重复
-  notify.onSessionEvent({ id: CHILD }, event)
-  await wait(NOTIFY_BATCH_MS + 120)
-  assert.equal(prompts.length, 1, '同一轮重放不重复通知')
-  notify.dispose()
+test('多会话同时结束合并成一次后台完成报告',async()=>{
+ const {notify,ledger,prompts}=makeHarness()
+ ledger.state.watch.b={sessionId:'b',alias:'B'}
+ for(const id of [CHILD,'b'])notify.onSessionEvent({id},{type:'turn/end',data:{turn:1,reason:'completed'}})
+ await notify.flush();await notify.settleReports()
+ assert.equal(prompts.length,0);assert.equal(ledger.state.completions.length,1);assert.equal(ledger.state.completions[0].targets.length,2);notify.dispose()
 })
-
-test('0.3.5 自动通知：多个会话同时完成合并成一条', async () => {
-  const ledger = createLedgerStub({
-    settings: { stewardId: STEWARD },
-    watch: {
-      [CHILD]: { sessionId: CHILD, alias: '小Y' },
-      'sess-b': { sessionId: 'sess-b', alias: '小Z' },
-    },
-  })
-  const prompts = []
-  const ctx = {
-    get(name) {
-      if (name === 'sessionController') return { prompt: async (request) => { prompts.push(request); return { accepted: true } } }
-      return undefined
-    },
-  }
-  const notify = createAutoNotify({ getCtx: () => ctx, ledger, logger: { warn() {} } })
-  notify.onSessionEvent({ id: CHILD }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
-  notify.onSessionEvent({ id: 'sess-b' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'error' } } })
-  await wait(NOTIFY_BATCH_MS + 120)
-  assert.equal(prompts.length, 1, '同时完成的多个会话合成一条通知')
-  const text = prompts[0].content[0].text
-  assert.ok(text.includes('2 个子会话'))
-  assert.ok(text.includes('小Y') && text.includes('小Z'))
-  assert.ok(text.includes('结束原因 error'), '非正常结束要写明原因')
-  notify.dispose()
-})
-
 test('0.3.5 自动通知：没有总管家 / 显式关闭自动通知时不发', async () => {
   const noSteward = makeHarness({ settings: { stewardId: null } })
   noSteward.notify.onSessionEvent({ id: CHILD }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
@@ -146,17 +100,6 @@ test('0.3.5 自动通知：没有总管家 / 显式关闭自动通知时不发',
   await wait(NOTIFY_BATCH_MS + 120)
   assert.equal(disabled.prompts.length, 0)
   disabled.notify.dispose()
-})
-
-test('0.3.5 自动通知：通知发送失败不影响宿主，不抛出', async () => {
-  const ledger = createLedgerStub({ settings: { stewardId: STEWARD }, watch: { [CHILD]: { sessionId: CHILD } } })
-  const warnings = []
-  const ctx = { get: (name) => (name === 'sessionController' ? { prompt: async () => { throw new Error('boom') } } : undefined) }
-  const notify = createAutoNotify({ getCtx: () => ctx, ledger, logger: { warn: (line) => warnings.push(line) } })
-  notify.onSessionEvent({ id: CHILD }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
-  await wait(NOTIFY_BATCH_MS + 120)
-  assert.ok(warnings.some((line) => line.includes('auto-notify failed')), '失败只记警告')
-  notify.dispose()
 })
 
 test('0.3.5 自动通知：formatCompletionNotice 是纯函数，空列表返回空串', () => {

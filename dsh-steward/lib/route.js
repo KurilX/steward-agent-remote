@@ -1,3 +1,4 @@
+import {queueSummary,summaryState} from './summary-work.js'
 import {setMaxListeners} from 'node:events'
 import { parseReport } from './report-delivery.js'
 import { singleRead, deadline, createReadLanes } from './perf-read.js'
@@ -9,7 +10,7 @@ import { createExportReview } from './export-review.js'
 
 import { recentChat, buildRows, buildDetail, detectAttention, attachDescendants, readEvents, readTitle, collectInteractions, readQuestionState, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
 import { editMemo, memos } from './memo.js'
-import { bounded, dispatchHistory, dispatchLongQuery, investigation, statusReply } from './long-query.js'
+import { dispatchHistory } from './long-query.js'
 import {control,createHelp,proposeHelper} from './dispatch-control.js'
 import { decisionWaitMinutes, validDecisionWait } from './decision.js'
 import { collectBoard } from './board.js'
@@ -361,7 +362,7 @@ export function createOps(deps) {
     const summary=liveSummary(savedSummary&&{...savedSummary,rows:(savedSummary.rows||[]).filter(r=>canSee(r.sessionId))},rows,state)
     if(summary) summary.markdown=summaryTableMarkdown(summary.rows)
     return {
-      longQueries:stewardVisible?(state.longQueries||[]).filter(j=>j.owner===stewardId&&inScope(j.helper)&&(j.targets||[]).every(canSee)).slice(-100):[],
+      longQueries:stewardVisible?(state.longQueries||[]).filter(j=>!j.strictReceipt&&j.owner===stewardId&&inScope(j.helper)&&(j.targets||[]).every(canSee)).slice(-100):[],
       requests:stewardVisible?[...(deps.requests?.values()||[])].filter(r=>r.owner===stewardId&&r.expires>Date.now()):[],
       inbox:stewardVisible?(deps.inbox?.current()||[]).filter(q=>canSee(q.sessionId)):[],
       decisions:stewardVisible?(state.decisions||[]).filter(d=>d.owner===stewardId&&canSee(d.sessionId)).slice(0,100):[],
@@ -586,6 +587,9 @@ export function createOps(deps) {
         }).catch(err=>deps.logger?.warn?.('提问自检结束 '+err.message))
         return pass({message:'请查看自检卡片，三分钟内有效。'})
       }
+      case 'supervisor.orchestration':
+        if(!ownerHttp||!deps.orchestration)return fail('仅本机所有者可以管理统筹','steward/owner-only')
+        try{return pass(input.action==='configure'?await deps.orchestration.configure(input.enabled):deps.orchestration.view())}catch(e){return fail(e.message,'steward/orchestration')}
       case 'supervisor.images':
         if(!ownerHttp)return fail('仅本机所有者可以操作','steward/owner-only')
         try{return pass(await deps.images.panel(input))}catch(e){return fail(e.message)}
@@ -904,6 +908,12 @@ export function createOps(deps) {
         }
       }
 
+      case 'summary.status': return ownerHttp?pass(summaryState(ledger,getStewardId())):fail('仅本机所有者可读','steward/owner-only')
+      case 'summary.enqueue': {
+        if(!ownerCall)return fail('仅绑定所有者可启动后台汇总','steward/owner-only')
+        try{return pass(await queueSummary({ctx,ledger,liveText:deps.liveText,force:input.force===true,via:privateOwner?'feishu':'panel',to:privateOwner,send:feishu?.notifyModel}))}
+        catch(e){return fail(e.message,'steward/summary-queue')}
+      }
       case 'summary': {
         // 0.3.7：按「大致情况 / 待拍板 / 待验收」三列汇总常用会话，内容由真实模型生成。
         const state = ledger.snapshot()
@@ -976,7 +986,7 @@ export function createOps(deps) {
           if(!canSeeSession(ctx,sessionId))return fail('目标会话不在当前访问范围内','steward/out-of-scope')
           const command=control(text)
           const local=message=>pass({statusReply:true,accepted:true,message})
-          if(command?.kind==='history')return local(dispatchHistory(ledger,sessionId))
+          if(command?.kind==='history')return local([deps.orchestration?.history(privateOwner),dispatchHistory(ledger,sessionId)].filter(Boolean).join('\n'))
           if(command?.kind==='create'){
             if(!command.cwd)return local(createHelp)
             try{
@@ -985,22 +995,15 @@ export function createOps(deps) {
               return local(message)
             }catch(e){return fail(e.message)}
           }
-          // Restore the original conversation. Only the longstanding scoped,
-          // read-only investigation route can redirect a user message.
-          if(!explicitReport && investigation(text)){
-            return pass(await dispatchLongQuery({ctx,ledger,owner:sessionId,text,requestId:routingId||customRequestId,canDispatch:isOwnerCall,perfStats:deps.perfStats}))
-          }
-          const answer=explicitReport?null:await bounded(statusReply({ctx,ledger,owner:sessionId,text}),400,{statusReply:true,accepted:false,message:'暂时未能核实会话状态；未批准或派发任何操作。'})
-          if(answer)return pass(answer)
+          // All ordinary messages enter the original steward conversation, irrespective of rollout.
           if(!isOwnerCall())return fail('飞书所有者绑定已改变','steward/owner-only')
         }
         const controller = ctx.get('sessionController')
         try {
+          const requestId=customRequestId||`steward-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,8)}`
+          if(ownerCall&&sessionId===getStewardId())deps.orchestration?.remember(requestId,{text,sourceId:routingId||requestId,to:privateOwner})
           const response=await controller.prompt(
-            {
-              requestId: customRequestId !== ''
-                ? customRequestId
-                : `steward-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+            {requestId,
               sessionId,
               mode,
               content: [{ type: 'text', text }],
