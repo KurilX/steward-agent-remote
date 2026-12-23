@@ -71,4 +71,3 @@ export function resolveView(entries,input,{numbers,receipts}={}){
   }
   return output(hits,useReceipts?'images':'')
 }
-

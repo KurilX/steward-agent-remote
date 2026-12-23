@@ -195,4 +195,3 @@ test('stored summary opens same private mobile renderer; group sees no old repor
   assert.match(cardContent(card),/进展-1/)
  }finally{f.dispose()}
  })
-

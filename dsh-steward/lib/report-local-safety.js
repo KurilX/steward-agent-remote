@@ -36,4 +36,3 @@ export function inspectLocalText(name,text,includeCopy=false) {
     return {kind:'blocked'}
   return {kind:'derivable',proof:createHash('sha256').update(candidate).digest('hex'),...(includeCopy?{sanitized:candidate}:{})}
 }
-

@@ -173,4 +173,3 @@ const fixed=await run(process.cwd());console.log('fixed',JSON.stringify(fixed))
 assert.ok(!fixed.error&&!fixed.refused,fixed.error||fixed.refused)
 assert.equal(fixed.targets,2)
 assert.equal(fixed.native,2);assert.equal(fixed.uploads,2);assert.ok(fixed.modelCalls>=2)
-

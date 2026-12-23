@@ -134,4 +134,3 @@ export function feishuSummaryPlain(report,index,ticket){
 export function feishuCardRejected(err) {
  return [230025,230099].includes(err?.response?.data?.code??err?.code)
 }
-
