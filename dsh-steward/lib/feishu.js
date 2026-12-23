@@ -23,6 +23,7 @@ import { createRequire } from 'node:module'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import {targetsOf,resolveView,ordinalOf} from './feishu-view.js'
 import { parseReport } from './report-delivery.js'
 import { randomBytes } from 'node:crypto'
 import { stateDir } from './ledger.js'
@@ -399,6 +400,7 @@ export function cardsPlainText(cards) {
     if (title) lines.push(`【${title}】`)
     for (const element of Array.isArray(card?.elements) ? card.elements : []) {
       if (element?.tag === 'markdown' && typeof element.content === 'string') lines.push(element.content)
+      if (element?.tag === 'div' && element.text?.tag==='plain_text' && typeof element.text.content==='string')lines.push(element.text.content)
       if (element?.tag === 'interactive_container') {
         const b=element.behaviors?.[0]?.value, label=b?.v?.[0], displayed=element.elements?.[0]?.text?.content
         if(typeof label==='string' && typeof displayed==='string')lines.push(displayed.replaceAll('\u200b',''))
@@ -532,7 +534,7 @@ const FEISHU_HELP = [
   '· /helper <工作区绝对路径> — 申请新建管家助手；确认后才创建。插队 <内容> — 发送给总管家当前回合。',
   '· 面板 / 刷新 — 推送完整面板（提纲、汇总、常用会话、待你拍板）',
   '· 列表 — 常用会话清单',
-  '· 看 <会话> — 查看最近五条 AI 正文与对应用户提问',
+  '· 看 <序号、名称、完整 ID、关键词或描述> — 查看最近五条 AI 正文；多条匹配时可点选，不自动打开。',
   '· 汇总 — 最近一次汇总；「生成汇总」重新生成；「强制汇总」检查实时进度和卡点',
   '· 提纲 — 总管家提纲',
   '· 总览图 — 生成并发送总览图',
@@ -2333,14 +2335,95 @@ export function createFeishuGateway(deps) {
     return { start, page: rows.slice(start,start+6), buttons }
   }
 
-  async function renderListCards(offset) {
+  const listScopes=new Map(), viewChoices=new Map()
+  let latestList=null
+  const scopeTtl=10*60*1000
+  const privateView=ctx=>{
+    const to=currentPrivateBinding()
+    if(!samePrivateBinding(to)||!ctx||ctx.openId!==to.openId||ctx.chatId!==to.chatId)return null
+    return to
+  }
+  const matchesScope=(entry,to,snap)=>entry&&samePrivateBinding(entry.to)&&entry.to.chatId===to.chatId&&entry.to.openId===to.openId&&entry.owner===snap.stewardId
+  const scopeLive=(entry,to,snap)=>matchesScope(entry,to,snap)&&entry.until>Date.now()
+  function rememberScope(map,entry){
+    const now=Date.now()
+    for(const [key,v] of map)if(v.until<=now)map.delete(key)
+    while(map.size>=12)map.delete(map.keys().next().value)
+    const key=randomBytes(6).toString('hex')
+    const saved={...entry,until:now+scopeTtl,key}
+    map.set(key,saved);return saved
+  }
+  async function sendViewCards(to,cards){
+    if(!cards.length||!samePrivateBinding(to))return
+    const client=await withClient()
+    if(client&&samePrivateBinding(to))return sendCards(client,to.chatId,cards)
+  }
+  async function deliverView(to,id,full,snap){
+    if(!samePrivateBinding(to))return
+    snap=snap||await callOp('snapshot',{})
+    if(!samePrivateBinding(to))return
+    if(!targetsOf(snap.rows,snap.stewardId).some(e=>e.row.sessionId===id))
+      return sendText(to.chatId,'该会话已不在可查看范围。发送「列表」查看当前常用会话。')
+    const cards=await renderDetailCards(id,{snapshot:snap,full:full===true})
+    return sendViewCards(to,cards)
+  }
+  const shortLabel=(s,n=82)=>Array.from(String(s||'').replace(/[\r\n\t]/g,' ').replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g,'')).slice(0,n).join('')
+  const choiceName=e=>shortLabel(e.row.alias||e.row.title||e.row.display||e.row.label||'未命名会话')
+  const choiceHint=e=>shortLabel(e.parent?'子会话 · '+(e.parent.display||e.parent.alias||e.parent.title||'上级会话'):e.row.tag||'常用会话',36)
+  async function askWhichView(to,snap,entries,full){
+    // Limit candidates and give distinct fingerprints when visible labels are identical.
+    if(entries.length>18)return sendText(to.chatId,'有 '+entries.length+' 个匹配。没有打开任何会话，请补充名称关键词、标签或完整会话 ID。')
+    const saved=rememberScope(viewChoices,{to,owner:snap.stewardId,ids:entries.map(e=>e.row.sessionId),names:entries.map(choiceName),hints:entries.map(choiceHint),full})
+    return showViewChoices(to,saved,0)
+  }
+  async function showViewChoices(to,saved,offset){
+    if(!samePrivateBinding(to))return
+    const start=Number.isSafeInteger(offset)&&offset>=0&&offset%4===0&&offset<saved.ids.length?offset:0
+    const subset=saved.ids.slice(start,start+4)
+    const lines=subset.map((id,i)=>{
+      const n=start+i
+      return (n+1)+'. '+saved.names[n]+' · '+saved.hints[n]+' · '+shortLabel(id.slice(-8),10)
+    })
+    const buttons=subset.map((_,i)=>({label:'查看 '+(start+i+1),value:{a:'viewPick',key:saved.key,n:start+i+1}}))
+    if(start)buttons.push({label:'上页候选',value:{a:'viewChoices',key:saved.key,offset:start-4}})
+    if(start+4<saved.ids.length)buttons.push({label:'下页候选',value:{a:'viewChoices',key:saved.key,offset:start+4}})
+    const cards=buildCards({title:'匹配到多个会话，你想看哪一个？',template:'blue',
+      parts:[lines.join('\n'),'点数字，或发送「看 选择 '+saved.key+' '+(start+1)+'」。选择 10 分钟有效。'],buttons})
+    // Candidate labels are not markup.
+    for(const card of cards)for(let i=0;i<card.elements.length;i++)if(card.elements[i].tag==='markdown'){
+      card.elements[i]={tag:'div',text:{tag:'plain_text',content:card.elements[i].content}}
+    }
+    return sendViewCards(to,cards)
+  }
+  async function selectView(ctx,key,index,offset){
+    const to=privateView(ctx);if(!to)return
+    const saved=viewChoices.get(key),snap=await callOp('snapshot',{})
+    if(!samePrivateBinding(to))return
+    if(!scopeLive(saved,to,snap))return sendText(to.chatId,'会话选项已过期。请重新发送「看 <关键词>」。')
+    if(offset!==undefined){
+      const current=new Set(targetsOf(snap.rows,snap.stewardId).map(e=>e.row.sessionId))
+      if(saved.ids.some(id=>!current.has(id)))return sendText(to.chatId,'会话范围已变化。请重新发送「看 <关键词>」。')
+      return showViewChoices(to,saved,offset)
+    }
+    const id=Number.isSafeInteger(index)&&index>0?saved.ids[index-1]:null
+    if(!id)return sendText(to.chatId,'这个选项编号不存在。')
+    return deliverView(to,id,saved.full,snap)
+  }
+
+  async function renderListCards(offset,to,key) {
     const snap = await callOp('snapshot', {})
-    const rows = workRows(snap)
-    const { start, page, buttons } = pageOf(rows, offset, 'list')
-    const lines = ['**常用会话 · ' + rows.length + '**']
-    page.forEach((row, index) => lines.push(rowLine(row, start+index+1)))
-    if (rows.length === 0) lines.push('常用名单还是空的。')
-    lines.push('发送「看 <序号或名称>」查看详情。')
+    if(!samePrivateBinding(to))return []
+    const rows = workRows(snap), byId=new Map(rows.map(row=>[row.sessionId,row]))
+    const old=listScopes.get(key)
+    if(key&&!scopeLive(old,to,snap))return buildCards({title:'列表已过期',parts:['发送「列表」刷新会话和序号。']})
+    const saved=old||rememberScope(listScopes,{to,owner:snap.stewardId,ids:rows.map(r=>r.sessionId)})
+    const { start, page, buttons } = pageOf(saved.ids, offset, 'list')
+    latestList=saved
+    for(const b of buttons)b.value.key=saved.key
+    const lines = ['**常用会话 · ' + saved.ids.length + '**']
+    page.forEach((id, index) => {const n=start+index+1,row=byId.get(id);lines.push(row?rowLine(row,n):n+'. 已不在当前常用范围')})
+    if (saved.ids.length === 0) lines.push('常用名单还是空的。')
+    lines.push('发送「看 <序号、名称或描述>」查看详情。序号沿用这份列表，10 分钟有效。')
     return buildCards({ title: '常用会话', template: 'blue', parts: lines, buttons: [...buttons, { label: '刷新面板', style: 'primary', value: { a: 'panel' } }, { label: '汇总', value: { a: 'summary' } }] })
   }
 
@@ -2353,7 +2436,7 @@ export function createFeishuGateway(deps) {
   async function renderDetailCards(sessionId, { snapshot, full=false } = {}) {
     const snap = snapshot || await callOp('snapshot', {})
     const rows = Array.isArray(snap.rows) ? snap.rows : []
-    const row = flattenRows(rows).find((item) => item.sessionId === sessionId)
+    const row = targetsOf(rows,snap.stewardId).find(e=>e.row.sessionId===sessionId)?.row
     const detail = await callOp('detail', {sessionId,recentChat:true,includeTools:false})
     const name = [row?.alias,row?.title,row?.display,row?.label].find(v=>v && v!==sessionId) || '未命名会话'
     const parts = renderDetailParts(detail, { name:tagged(row?.tag,name), outline: detail.outline })
@@ -2586,7 +2669,7 @@ export function createFeishuGateway(deps) {
           await deliverCards(chatId, await renderPanelCards())
           return
         case 'list':
-          await deliverCards(chatId, await renderListCards())
+          {const to=privateView(ctx);if(to)await sendViewCards(to,await renderListCards(0,to))}
           return
         case 'summary':
           await sendSavedSummary(privateRecipient())
@@ -2604,17 +2687,20 @@ export function createFeishuGateway(deps) {
           await sendOverview(chatId)
           return
         case 'view': {
-          const snap = await callOp('snapshot', {})
-          const arg=String(parsed.args[0]||'').trim()
-          const steward=(snap.rows||[]).find(r=>r.sessionId===snap.stewardId)
-          const direct=steward&&arg&&[snap.stewardId,'总管家',steward.alias,steward.title,steward.display].some(value=>typeof value==='string'&&value.toLowerCase()===arg.toLowerCase())
-          const row = direct?steward:resolveSessionArg(workRows(snap),arg)
-          if (!row) {
-            await reply('找不到这个会话。发送「列表」看序号，或用会话 id。')
-            return
-          }
-          await deliverCards(chatId, await renderDetailCards(row.sessionId, {snapshot:snap,full:parsed.full===true}))
-          return
+          const to=privateView(ctx);if(!to)return
+          const arg=String(parsed.args[0]||'').trim(),pick=/^选择\s+([a-f0-9]{12})\s+([1-9]\d?)$/.exec(arg)
+          if(pick)return selectView(ctx,pick[1],Number(pick[2]))
+          if(!arg)return reply('发「看 <列表序号、名称、完整 ID 或描述>」，例如「看 7」或「看负责排版验收的助手」。')
+          const snap=await callOp('snapshot',{})
+          if(!samePrivateBinding(to))return
+          if(ordinalOf(arg)!==null&&latestList&&samePrivateBinding(latestList.to)&&!scopeLive(latestList,to,snap))
+            return reply('上次列表的序号已过期。请先发送「列表」刷新。')
+          const numbers=scopeLive(latestList,to,snap)?latestList.ids:workRows(snap).map(r=>r.sessionId)
+          const result=resolveView(targetsOf(snap.rows,snap.stewardId),arg,{numbers,receipts:deps.images?.recentAccepted?.(to)})
+          if(result.mode==='one')return deliverView(to,result.entry.row.sessionId,parsed.full,snap)
+          if(result.mode==='many')return askWhichView(to,snap,result.entries,parsed.full===true)
+          if(result.reason==='images')return reply('没有找到符合描述且有近期接收图片回执的会话。可以换个描述，或直接发会话名称。')
+          return reply(result.reason==='ordinal'?'这个序号不在当前常用列表。发送「列表」刷新。':'找不到可查看且匹配的会话。可换个关键词、完整名称，或发送「列表」查看范围。')
         }
         case 'ask': {
           const [sessionArg, message] = parsed.args
@@ -2913,15 +2999,22 @@ export function createFeishuGateway(deps) {
           await deliverCards(chatId, await renderPanelCards())
           return
         case 'list':
-          await deliverCards(chatId, await renderListCards(value.offset))
+          {const to=ctx.privateContext&&privateView(ctx);if(to)await sendViewCards(to,await renderListCards(value.offset,to,value.key))}
           return
         case 'summary':
           if(ctx.privateContext&&ctx.chatId===chatId&&ctx.openId===settingsOf().boundOpenId)await sendSavedSummary(currentPrivateBinding())
           return
-        case 'view':
-          if (typeof value.s !== 'string' || value.s === '') return
-          await deliverCards(chatId, await renderDetailCards(value.s, { full: value.full === true }))
+        case 'viewPick':
+          if(ctx.privateContext)return selectView(ctx,value.key,value.n)
           return
+        case 'viewChoices':
+          if(ctx.privateContext)return selectView(ctx,value.key,null,value.offset)
+          return
+        case 'view': {
+          const to=ctx.privateContext&&privateView(ctx)
+          if(to&&typeof value.s==='string'&&value.s)return deliverView(to,value.s,value.full)
+          return
+        }
         case 'ans': {
           if (typeof value.s !== 'string' || typeof value.c !== 'string') return
           const answers = [{ id: String(value.q ?? ''), selected: (Array.isArray(value.v) ? value.v : [String(value.v ?? '')]).map(String) }]

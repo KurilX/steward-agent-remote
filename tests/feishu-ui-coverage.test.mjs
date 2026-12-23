@@ -184,6 +184,120 @@ const action=(arr,verb,pred=()=>true)=>{
 const awaitCard=arr=>arr.some(r=>r.tag==='interactive')
 const contains=word=>arr=>content(arr).includes(word)
 
+
+test('看 identifies the displayed global ordinal across list pages even if activity order changes',async t=>{
+  const h=await make(t)
+  const pg1=await h.msg('列表',{},awaitCard)
+  const next=action(pg1,'list',v=>v.offset===6)
+  // Move an item to the front after page 1 but before page 2; the same list must not renumber.
+  h.d.snapshot.rows[12].pinned=true
+  const pg2=await h.click(next,{},awaitCard)
+  assert.match(content(pg2),/7\. \*\*会话样稿 7\*\*/)
+  await h.msg('看 第7个',{},awaitCard)
+  assert.deepEqual(h.calls.filter(v=>v.op==='detail').at(-1)?.body,{sessionId:'qa-other-7',recentChat:true,includeTools:false})
+  await h.msg('看 ７',{},awaitCard)
+  assert.equal(h.calls.filter(v=>v.op==='detail').at(-1)?.body.sessionId,'qa-other-7')
+  h.d.snapshot.rows=h.d.snapshot.rows.filter(v=>v.sessionId!=='qa-other-7')
+  const before=h.calls.filter(v=>v.op==='detail').length
+  await h.msg('看 7',{},contains('不在当前常用列表'))
+  assert.equal(h.calls.filter(v=>v.op==='detail').length,before)
+})
+test('看 uses alias, title, full root/native-child ID, unique partial, grounded natural description; no model or write',async t=>{
+  const h=await make(t)
+  const row=h.d.snapshot.rows[1]
+  row.alias='管家助手 · steward-layout-qa-20261223-205512'
+  row.title='屏幕视觉校验';row.tag='管家助手';row.children[0].parentId=FOCUS
+  const detailCalls=()=>h.calls.filter(v=>v.op==='detail')
+  for(const [q,target] of [
+    ['看 管家助手 · steward-layout-qa-20261223-205512',FOCUS],
+    ['查看 屏幕视觉校验',FOCUS],
+    ['看 '+ROOT,ROOT],
+    ['看 qa-child','qa-child'],
+    ['看 排版验收助手',FOCUS],
+    ['看 负责排版验收的测试助手',FOCUS],
+    ['看 layout-qa',FOCUS],
+    ['看 帮我查看那个负责样式回归的助手',FOCUS]
+  ]){
+    const result=await h.msg(q)
+    assert.ok(card(result),q+': '+content(result).slice(0,280))
+    assert.deepEqual(detailCalls().at(-1)?.body,{sessionId:target,recentChat:true,includeTools:false},q)
+  }
+  const total=detailCalls().length
+  await h.msg('看 负责宇宙装甲验收的测试助手',{},contains('找不到'))
+  await h.msg('看 session-hidden-guess',{},contains('找不到'))
+  assert.equal(detailCalls().length,total)
+  assert.ok(h.calls.every(c=>['snapshot','detail'].includes(c.op)),h.calls.map(c=>c.op).join(','))
+})
+test('看 does not open first match: plain scoped clarification, read-only host call only on choice; expired binding and copied cards denied',async t=>{
+  const h=await make(t)
+  for(const [i,kind] of [[1,'amber'],[2,'jade']]){
+    h.d.snapshot.rows[i].alias='重复验收助手'
+    h.d.snapshot.rows[i].title='steward-panel-qa-filter-'+kind
+    h.d.snapshot.rows[i].tag='管家助手'
+  }
+  const detailCalls=()=>h.calls.filter(v=>v.op==='detail')
+  const exact=await h.msg('看 重复验收助手',{},awaitCard)
+  assert.match(title(exact),/想看哪一个/)
+  assert.equal(detailCalls().length,0)
+  const partial=await h.msg('看 steward-panel-qa-filter',{},awaitCard)
+  assert.match(title(partial),/想看哪一个/)
+  const natural=await h.msg('看 负责验收的助手',{},awaitCard)
+  assert.match(title(natural),/想看哪一个/)
+  const v=action(partial,'viewPick',c=>c.n===2)
+  assert.equal(detailCalls().length,0)
+  await h.cb(v,{chat:FOREIGN})
+  await h.cb(v,{who:'ou_other'})
+  await delay(12)
+  assert.equal(detailCalls().length,0)
+  await h.click(v,{},awaitCard)
+  assert.equal(detailCalls().at(-1).body.sessionId,'qa-other-2')
+  const plain=content(natural).match(/看 选择 ([a-f0-9]{12}) 1/)
+  assert.ok(plain)
+  await h.msg('看 选择 '+plain[1]+' 1',{},awaitCard)
+  assert.equal(detailCalls().at(-1).body.sessionId,FOCUS)
+  await h.msg('看 steward-panel-qa-filter',{group:true,chat:FOREIGN,mention:true},contains('私聊'))
+  assert.equal(detailCalls().length,2)
+  h.ledger.state.settings.feishu.boundAt='rebinding'
+  await h.click(v,{},contains('已过期'))
+  assert.equal(detailCalls().length,2)
+  await h.msg('看 steward-panel-qa-filter',{},awaitCard)
+  h.d.snapshot.rows=h.d.snapshot.rows.filter(v=>v.sessionId!=='qa-other-2')
+  await h.click(h.sent.map(x=>x).filter(x=>x.tag==='interactive').map(x=>actions(x.json)).flat().findLast(x=>x.value?.a==='viewPick'&&x.value.n===2).value,{},contains('已不在可查看范围'))
+  assert.equal(detailCalls().length,2)
+})
+
+test('看 clarification survives explicit card rejection with usable scoped text prompt',async t=>{
+  const h=await make(t,{rejectCard:true})
+  h.d.snapshot.rows[1].alias='amber shared fixture'
+  h.d.snapshot.rows[2].alias='jade shared fixture'
+  const result=await h.msg('看 shared fixture',{},r=>r.some(x=>x.tag==='text'))
+  assert.equal(h.calls.filter(v=>v.op==='detail').length,0)
+  const plain=result.find(v=>v.tag==='text').json.text
+  assert.match(plain,/amber shared fixture/);assert.match(plain,/jade shared fixture/)
+  const key=plain.match(/看 选择 ([a-f0-9]{12}) 1/)[1]
+  await h.msg('看 选择 '+key+' 2',{},r=>r.some(x=>x.tag==='text'))
+  assert.equal(h.calls.filter(v=>v.op==='detail').at(-1).body.sessionId,'qa-other-2')
+})
+
+test('看 image description only uses explicit current-scope image receipts, clarifies ties',async t=>{
+  const receipt=new Map()
+  let key
+  const h=await make(t,{gateway:{images:{recentAccepted:(to)=>{key=to;return receipt}}}})
+  for(const [i,color] of [[1,'甲'],[2,'乙']]){h.d.snapshot.rows[i].alias='验收测试助手'+color;h.d.snapshot.rows[i].tag='管家助手'}
+  const detailCalls=()=>h.calls.filter(v=>v.op==='detail')
+  const q='看 最近接收图片的测试助手'
+  await h.msg(q,{},contains('没有找到'))
+  assert.deepEqual(key,{...h.originalBinding(),domain:'feishu'})
+  assert.equal(detailCalls().length,0)
+  receipt.set('unscoped-should-not-be-used',1000)
+  receipt.set(FOCUS,100);receipt.set('qa-other-2',200)
+  await h.msg(q,{},awaitCard)
+  assert.equal(detailCalls().at(-1)?.body.sessionId,'qa-other-2')
+  receipt.set(FOCUS,200)
+  await h.msg(q,{},arr=>title(arr)?.includes('想看哪一个'))
+  assert.equal(detailCalls().length,1)
+})
+
 test('registered bot menu and principal first-screen navigation cover every stock menu key',async t=>{
   const h=await make(t)
   const main=await h.msg('面板')
