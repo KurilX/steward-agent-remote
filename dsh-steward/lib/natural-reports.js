@@ -35,22 +35,31 @@ async function heading(p,st){
     return scrub(title)===title&&!unsafeName.test(title)&&!/[\x00-\x1f\u202a-\u202e\u2066-\u2069]/.test(title)?title:''
   }catch{return ''}finally{await fd?.close().catch(()=>{})}
 }
+
+export async function presentedVersion(root,rel){
+  try{
+    const p=path.join(root,rel)
+    if(!textReport(rel)||path.relative(p,await fs.realpath(p))!=='')return null
+    const st=await fs.lstat(p,{bigint:true})
+    return st.isFile()&&!st.isSymbolicLink()&&st.ino&&st.nlink===1n&&st.size<=524288n?stamp(st):null
+  }catch{return null}
+}
 export async function candidates(root,prior,query,relativeName){
   const out=new Map()
   const safeRoot=root&&path.isAbsolute(root)&&path.relative(root,path.parse(root).root)!==''&&
     path.relative(root,await fs.realpath(root).catch(()=>path.parse(root).root))===''
   if(!safeRoot)return []
-  async function consider(rel,deliveredAt){
+  async function consider(rel,deliveredAt,originalVersion){
     if(out.has(rel)||!relativeName(rel)||!textReport(rel))return
     const p=path.join(root,rel)
     try {
       if(path.relative(p,await fs.realpath(p))!=='')return
       const st=await fs.lstat(p,{bigint:true})
-      if(!st.isFile()||st.isSymbolicLink()||!st.ino||st.nlink!==1n||st.size>524288n)return
+      if(!sameVersion(st,originalVersion)||!st.isFile()||st.isSymbolicLink()||!st.ino||st.nlink!==1n||st.size>524288n)return
       out.set(rel,{relative:rel,title:await heading(p,st),version:stamp(st),date:deliveredAt||Number(st.mtimeMs)})
     }catch{/* disappeared; this is not a candidate */}
   }
-  for(const r of prior.slice(0,48))await consider(r.relative,r.at)
+  for(const r of prior.slice(0,48))if(r.presentedVersion)await consider(r.relative,r.at,r.presentedVersion)
   // The only discovery location besides scoped host manifests is the project's reports/ directory.
   const dir=path.join(root,'reports')
   if(path.relative(dir,await fs.realpath(dir).catch(()=>root))===''){

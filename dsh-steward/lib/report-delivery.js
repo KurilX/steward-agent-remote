@@ -4,7 +4,7 @@ import fs from 'node:fs/promises'
 import {constants} from 'node:fs'
 import {randomUUID,createHash} from 'node:crypto'
 import {AsyncLocalStorage} from 'node:async_hooks'
-import {naturalQuery,candidates,modelRequest,sameVersion} from './natural-reports.js'
+import {naturalQuery,candidates,modelRequest,sameVersion,presentedVersion} from './natural-reports.js'
 import {scrub} from './export-review.js'
 import {IMAGE_LIMIT,rasterType} from './image-relay.js'
 const imgMime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}
@@ -174,7 +174,7 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
         if(typeof file?.path!=='string'||!path.isAbsolute(file.path)){t.invalidManifest=true;continue}
         const rel=relativeName(path.relative(root,file.path).split(path.sep).join('/'))
         if(t.request.lookup&&(!rel||!t.request.lookup.files.has(rel)))t.invalidManifest=true
-        if(rel&&t.files.length<4&&!t.files.some(f=>f.relative===rel))t.files.push({root,relative:rel})
+        if(rel&&t.files.length<4&&!t.files.some(f=>f.relative===rel))t.files.push({root,relative:rel,versionAtPresent:t.request.lookup?null:presentedVersion(root,rel)})
       }
     }
     if(e.type!=='turn/end')return
@@ -199,7 +199,7 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
       const f=t.files[0],match=f&&lookup.files.get(f.relative)
       if(t.invalidManifest||t.files.length!==1||!match){await note('many');return}
       if(records.size>=48){await note('blocked');return}
-      const id=randomUUID(),r={...t.request,...f,id,name:path.basename(f.relative),status:'pending',version:match.version,at:match.date}
+      const id=randomUUID(),r={...t.request,...f,id,name:path.basename(f.relative),status:'pending',version:match.version,presentedVersion:match.version,at:match.date}
       records.set(id,r);await release(r)
       if(r.status==='blocked')await note('blocked')
       if(r.status==='delivery-unknown')await note('unknown')
@@ -209,7 +209,7 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
     for(const f of t.files){if(records.size>=48)break
       const id=randomUUID(),r={...t.request,...f,id,name:path.basename(f.relative),status:'pending',at:now()}
       records.set(id,r)
-      if(r.expected===r.relative)jobs.push(release(r))
+      jobs.push((async()=>{r.presentedVersion=await f.versionAtPresent;if(r.expected===r.relative)await release(r)})())
     }
     return Promise.all(jobs)
   }

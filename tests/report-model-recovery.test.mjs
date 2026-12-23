@@ -120,6 +120,17 @@ test('natural report owner-panel lookup stays local; same-root delegation shares
  enter(f,'helper',f.prompts.at(-1).requestId);present(f,path.join(root,'reports',name));await finish(f)
  assert.equal((await f.reports.panel('list')).at(-1).status,'ready');assert.equal(f.sent.length,2)
 })
+
+test('a past presentation outside reports/ is not a permanent grant for a replaced same-name file',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-past-'));t.after(()=>fs.rm(root,{recursive:true,force:true}))
+ const f=fixture(root),name='old-acceptance.md',file=path.join(root,name);await fs.writeFile(file,'old')
+ enter(f,'helper',f.reports.issue('helper',{expected:name,to:from}));present(f,file);await finish(f)
+ assert.ok((await f.reports.prepare('helper','/reports 把最近的验收报告发给我',from,'before')).requestId)
+ await fs.rename(file,path.join(root,'original.md'));await fs.writeFile(file,'a different artifact')
+ await assert.rejects(()=>f.reports.prepare('helper','/reports 把最近的验收报告发给我',from,'after'),/没有找到/)
+ assert.equal(f.sent.length,1)
+})
+
 test('owner model entry point is API only; catalogue validation, session-only selection, independent probe, never replay',async()=>{
   const f=fixture('unused'),command=text=>f.call('owner.ask',{sessionId:'super',text})
   assert.match((await command('/models')).value.message,/p\/a/);assert.equal(f.prompts.length,0)
