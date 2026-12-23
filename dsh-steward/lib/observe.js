@@ -207,22 +207,22 @@ export async function readEvents(ctx, sessionId, {strict=false,signal}={}) {
 }
 
 /** 标题：readTitleSnapshot 拿不到就退回 undefined */
-export async function readTitle(ctx, sessionId, fallback) {
+export async function readTitle(ctx, sessionId, fallback, signal, strict=false) {
   const query = getService(ctx, 'sessionQuery')
   if (query) {
     try {
-      const snap = await query.readTitleSnapshot(sessionId)
+      const snap = await query.readTitleSnapshot(sessionId, signal)
       const title = snap?.title?.title
       if (typeof title === 'string' && title.trim() !== '') return title.trim()
-    } catch {
-      /* 忽略 */
+    } catch (err) {
+      if(strict)throw err
     }
   }
   return fallback
 }
 
 /** 运行态：只对 live 会话可信，读不到就当未知 */
-export async function readState(ctx, sessionId, signal = NO_ABORT_SIGNAL) {
+export async function readState(ctx, sessionId, signal = NO_ABORT_SIGNAL, strict=false) {
   const controller = getService(ctx, 'sessionController')
   if (!controller) return null
   try {
@@ -238,7 +238,8 @@ export async function readState(ctx, sessionId, signal = NO_ABORT_SIGNAL) {
       queueCount: queue.length,
       needsYou: pending.length > 0,
     }
-  } catch {
+  } catch (err) {
+    if(strict)throw err
     return null
   }
 }
@@ -249,14 +250,15 @@ export async function readState(ctx, sessionId, signal = NO_ABORT_SIGNAL) {
  *   actionCards   —— 挂起中的「行动卡」（propose_action），带 verb 和 details
  * 读投影不会唤醒冷会话（宿主走 usingObservation({projection:true})），所以冷会话也能看到。
  */
-export async function readDecisionProjections(ctx, sessionId, signal = NO_ABORT_SIGNAL) {
+export async function readDecisionProjections(ctx, sessionId, signal = NO_ABORT_SIGNAL, strict=false) {
   const controller = getService(ctx, 'sessionController')
   if (!controller?.projections) return { questions: [], cards: [], settled: [] }
   let values = null
   try {
     const value = await controller.projections({ sessionId }, signal)
     values = value?.values ?? value?.projections?.values ?? null
-  } catch {
+  } catch (err) {
+    if(strict)throw err
     return { questions: [], cards: [], settled: [] }
   }
   if (!values) return { questions: [], cards: [], settled: [] }
@@ -392,7 +394,7 @@ export async function mapLimited(list, fn, limit = 6) {
   return result
 }
 
-export async function buildRows(ctx, entries, directory = new Map(), signal) {
+export async function buildRows(ctx, entries, directory = new Map(), signal, read) {
   const controller = getService(ctx, 'sessionController')
   if (!directory.has('items') && controller) {
     try {
@@ -407,19 +409,31 @@ export async function buildRows(ctx, entries, directory = new Map(), signal) {
   if(!directory.has('scheduled')) directory.set('scheduled',await scheduleTargets(ctx))
   const byId = new Map((directory.get('items') || []).map(item=>[item.sessionId,item]))
   const rows = await mapLimited(entries, async entry => {
-    signal?.throwIfAborted()
-    const summary = byId.get(entry.sessionId) ?? null
-    const [state,title,decisions,background] = await Promise.all([
-      readState(ctx, entry.sessionId, signal),
-      typeof summary?.projections?.values?.title==='string' && summary.projections.values.title.trim() || readTitle(ctx, entry.sessionId),
-      readDecisionProjections(ctx, entry.sessionId, signal),
-      backgroundReason(ctx,entry.sessionId,directory.get('scheduled')),
-    ])
+    if(!read)signal?.throwIfAborted()
+    const id=entry.sessionId, summary = byId.get(id) ?? null
+    const hint=typeof summary?.projections?.values?.title==='string' && summary.projections.values.title.trim()
+    const scheduled=directory.get('scheduled')
+    const emptyDecisions={questions:[],cards:[]}
+    const getParts=async()=>{
+      if(!read)return [await Promise.all([
+        readState(ctx,id,signal), hint||readTitle(ctx,id), readDecisionProjections(ctx,id,signal), backgroundReason(ctx,id,scheduled),
+      ]),false,false]
+      const [state,title,pending,background]=await Promise.all([
+        read('snapshotState',id,s=>readState(ctx,id,s,true)),
+        hint?{state:'ready',value:hint}:read('snapshotTitle',id,s=>readTitle(ctx,id,undefined,s,true)),
+        read('snapshotDecisions',id,s=>readDecisionProjections(ctx,id,s,true)),
+        read('snapshotBackground',id,s=>backgroundReason(ctx,id,scheduled,{signal:s,strict:true})),
+      ])
+      const pendingStatus=directory.get('schedulePending')||[state,pending,background].some(x=>x.state!=='ready')||(!state.value&&summary?.agentAvailable!==false)
+      return [[state.value,title.value,pending.value||emptyDecisions,background.value],pendingStatus,title.state!=='ready']
+    }
+    const [[state,title,decisions,background],pendingStatus,titlePending] = await getParts()
     const pressure = decisions.pressure ?? null
     const pendingQuestions = decisions.questions.length
     const pendingCards = decisions.cards.length
     let status = background?'working':statusOf(summary, state)
     if (pendingQuestions > 0 || pendingCards > 0) status = 'needs-you'
+    else if(pendingStatus && !['working','queued','needs-you'].includes(status))status='unknown'
     return {
       sessionId: entry.sessionId,
       tag: entry.tag || '',
@@ -427,6 +441,7 @@ export async function buildRows(ctx, entries, directory = new Map(), signal) {
       title: title ?? null,
       display: entry.alias ?? title ?? entry.sessionId,
       status,
+      ...(pendingStatus?{statePending:true}:{}),...(titlePending?{titlePending:true}:{}),
       pendingQuestions,
       pendingCards,
       pendingSummary: [...decisions.questions.map((q) => q.text), ...decisions.cards.map((c) => c.title)]
@@ -480,19 +495,23 @@ export async function buildRows(ctx, entries, directory = new Map(), signal) {
  * 用 subagents.listDescendants —— 只读目录，不唤醒任何 Agent。
  * 子会话的行跟主会话行同一形状，外加 depth / parentId / activity。
  */
-export async function attachDescendants(ctx, rows, signal) {
+export async function attachDescendants(ctx, rows, signal, read, canSee=()=>true) {
   const subagents = getService(ctx, 'subagents')
   await mapLimited(rows, async row => {
-    signal?.throwIfAborted()
+    if(!read)signal?.throwIfAborted()
     row.children = []
     if (!subagents?.listDescendants) return
-    let entries = []
-    try {
-      entries = await subagents.listDescendants(row.sessionId, signal ?? NO_ABORT_SIGNAL)
-    } catch {
-      entries = []
+    let entries
+    if(read){
+      const result=await read('snapshotChildren',row.sessionId,s=>subagents.listDescendants(row.sessionId,s))
+      if(result.state!=='ready'||!Array.isArray(result.value)){row.childrenPending=true;return}
+      entries=result.value
+    }else{
+      try{entries=await subagents.listDescendants(row.sessionId,signal??NO_ABORT_SIGNAL)}
+      catch{entries=[]}
     }
-    const kids = (Array.isArray(entries) ? entries : []).filter((entry) => entry?.kind === 'child')
+    if(read&&entries.some(e=>e?.kind==='diagnostic'))row.childrenPending=true
+    const kids = (Array.isArray(entries) ? entries : []).filter((entry) => entry?.kind === 'child' && canSee(entry.id))
     for (const entry of kids) {
       row.children.push({
         sessionId: entry.id,

@@ -315,6 +315,8 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
       status_queued: '排队中',
       status_idle: '空闲',
       status_cold: '已休眠',
+      status_unknown: '待核实',
+      snapshotPartial: '已显示常用名单，部分会话状态尚未核实。会自动更新，也可以手动刷新。',
       queue: '队列',
       pressure: '压力',
       notFound: '找不到这个会话',
@@ -754,6 +756,8 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
       status_queued: 'Queued',
       status_idle: 'Idle',
       status_cold: 'Cold',
+      status_unknown: 'Unknown',
+      snapshotPartial: 'The saved session list is shown. Some live details are pending; you can also refresh manually.',
       queue: 'queue',
       pressure: 'pressure',
       notFound: 'Session not found',
@@ -1637,11 +1641,27 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
      * - 带 items/removed 的增量 → 按 sessionId 覆盖/追加、removed 显式删除，未出现的老条目保留；
      * - 同时合并 suggestions / shares / suggestPool / 元信息（只覆盖出现的字段）。
      */
-    function mergeSnapshot(prev, value) {
+    function mergeSnapshot(prev, value, allowRetain=true) {
       if (!value || typeof value !== 'object') return prev;
-      if (Array.isArray(value.rows)) return { ...value, rows: sortStewardRows(value.rows, value.stewardId ?? (prev && prev.stewardId)) };
       const base = prev && typeof prev === 'object' ? prev : {};
       const rows = Array.isArray(base.rows) ? base.rows.slice() : [];
+      // Unread descendants are not removals. Retain visual labels only in the
+      // current panel, not action cards, paths, or inferred idle status.
+      const keepUnread=(row,old)=>{
+        if(!allowRetain||(!row?.childrenPending&&!row?.titlePending))return row;
+        const existing=Array.isArray(row.children)?row.children:[];
+        const ids=new Set(existing.map(child=>child.sessionId));
+        const missing=row.childrenPending?(old?.children||[]).filter(c=>!ids.has(c.sessionId)).map(c=>({
+          sessionId:c.sessionId,display:c.display,title:c.title,parentId:c.parentId,depth:c.depth,
+          status:'unknown',statePending:true,tag:row.tag,agentAvailable:false,
+        })):[];
+        return {...row,...(row.titlePending&&!row.alias&&old?.title?{title:old.title,display:old.display}:{}),
+          ...(row.childrenPending?{children:existing.concat(missing)}:{})};
+      };
+      if (Array.isArray(value.rows)) {
+        const old=new Map(rows.map(row=>[row.sessionId,row]));
+        return {...value,rows:sortStewardRows(value.rows.map(row=>keepUnread(row,old.get(row.sessionId))),value.stewardId??base.stewardId)};
+      }
       const index = new Map(rows.map((row, i) => [row && row.sessionId, i]));
       for (const item of Array.isArray(value.items) ? value.items : []) {
         if (!item || typeof item !== 'object' || item.sessionId === undefined || item.sessionId === null) continue;
@@ -1650,7 +1670,7 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
           index.set(item.sessionId, rows.length);
           rows.push(item);
         } else {
-          rows[at] = item;
+          rows[at] = keepUnread(item,rows[at]);
         }
       }
       const removed = new Set(Array.isArray(value.removed) ? value.removed : []);
@@ -2341,6 +2361,7 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
       queued: { labelKey: 'status_queued', color: 'var(--dsw-alias-brand-primary)' },
       idle: { labelKey: 'status_idle', color: 'var(--dsw-alias-state-success-primary)' },
       cold: { labelKey: 'status_cold', color: 'var(--dsw-alias-label-secondary)' },
+      unknown: { labelKey: 'status_unknown', color: 'var(--dsw-alias-label-secondary)' },
     };
 
     /**
@@ -2837,7 +2858,7 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
             if (aliveRef.current && !opts.silent) setRefreshing(true);
             try {
               const value = await timedRead('snapshot', since ? { since } : {}, 7500);
-              if (!aliveRef.current) return { ok: false, skipped: true };
+              if (!aliveRef.current||value?.superseded) return { ok: false, skipped: true };
               const isDelta = value && !Array.isArray(value.rows) && (Array.isArray(value.items) || Array.isArray(value.removed));
               const looksFull = value && Array.isArray(value.rows);
               if (!isDelta && !looksFull) {
@@ -2847,7 +2868,7 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
               if (typeof value.cursor === 'string') cursorRef.current = value.cursor;
               const prev = snapshotRef.current;
               const prevRows = prev && Array.isArray(prev.rows) ? prev.rows : [];
-              const next = mergeSnapshot(prev, value);
+              const next = mergeSnapshot(prev, value,accessRef.current?.mode==='owner');
               const nextRows = Array.isArray(next.rows) ? next.rows : [];
               snapshotRef.current = next;
               setSnapshot(next);
@@ -3168,7 +3189,7 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
                     let detailReloaded = false;
                     if (typeof payload.cursor === 'string') cursorRef.current = payload.cursor;
                     const prev = snapshotRef.current;
-                    const next = mergeSnapshot(prev, payload);
+                    const next = mergeSnapshot(prev, payload,accessRef.current?.mode==='owner');
                     snapshotRef.current = next;
                     if (aliveRef.current) {
                       setSnapshot(next);
@@ -3220,6 +3241,8 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
               } catch (_err) {
                 if (stopped) return;
                 setConnState('polling');
+                const retry = setTimeout(() => { if (!stopped) void startStream(); }, STREAM_RETRY_MS);
+                timers.push(retry);
               }
             };
 
@@ -6382,7 +6405,7 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
           return h(React.Fragment, null,
             h('style', { dangerouslySetInnerHTML: { __html: CSS } }),
             h('div', { className: 'stw-page' },
-              (access.mode === 'viewer' || (snapshot !== null && renderShareResult() !== null) || (snapshot !== null && snapshot.sharesError) || error !== null || noticeView)
+              (access.mode === 'viewer' || (snapshot !== null && renderShareResult() !== null) || (snapshot !== null && (snapshot.sharesError || snapshot.snapshotHealth?.length)) || error !== null || noticeView)
                 ? h('div', { className: 'stw-header-area' },
                 access.mode === 'viewer'
                   ? h('div', { className: 'stw-banner' + (access.readOnly ? ' stw-banner-warn' : '') },
@@ -6392,6 +6415,7 @@ const STUDIO_CSS=":host{display:block;min-width:0;width:100%;height:100%;overflo
                   : null,
                 snapshot === null ? null : renderShareResult(),
                 snapshot !== null && snapshot.sharesError ? h('div', { className: 'stw-notice stw-notice-warn', role: 'alert' }, t('shareProbeFail') + String(snapshot.sharesError)) : null,
+                snapshot?.snapshotHealth?.length ? h('div', {className:'stw-notice stw-notice-warn',role:'status'}, t('snapshotPartial')) : null,
                 error !== null ? h('div', { className: 'stw-notice stw-notice-error', role: 'alert' },
                   (snapshot !== null ? t('refreshFailKeep') : t('loadFail') + '：') + String(error),
                   h('div', { className: 'stw-row', style: { marginTop: '6px' } },
