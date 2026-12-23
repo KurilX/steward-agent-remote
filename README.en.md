@@ -10,6 +10,8 @@ For task-bound report attachments and API-only supervisor model recovery, see th
 
 In the local owner's **Settings → Generation models → Task completion summary** (任务完成总结), choose a dedicated model or reset it to follow the steward. Dedicated reports use excerpts from the completed turn, appear on the timeline and in the bound Feishu DM without creating a new steward chat turn, and do not change chat, patrol or cross-session summary models. Failure is shown with an excerpt; the task is not retried.
 
+> The repository root follows `main`. Pinning `#v0.8.0` stays on that release and does not include later routing and UI fixes. The live plugin uses the selected blue-violet Cruise design by default; There are no helper management buttons in that UI; explicit `/tasks` and `/helper <workspace>` commands still work.
+
 ## Quick start
 
 **Compatibility:** The repository declares `^0.3.0-rc.2` for DSH. See the [bundle manifest](package.json).
