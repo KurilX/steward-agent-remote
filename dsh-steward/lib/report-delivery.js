@@ -70,6 +70,11 @@ export function createReports({getCtx,ledger,sendFile,publishImage,deliverImage,
     if(!issue(target,{parent:t,to:t.to,expected:t.expected,requestId:id}))throw Error('助手无法接收报告授权')
     tickets.delete(key)
   }
+  const taskTickets=new Map()
+  function bindTask(rpc,job){const t=turns.get(owner());if(!t?.request||t.mixed||t.rpc!==rpc||!valid(t.request))return
+    if(taskTickets.size>=250)taskTickets.delete(taskTickets.keys().next().value);taskTickets.set(job,t.request)}
+  function handoffTask(job,target,id){const t=taskTickets.get(job);if(!t||!valid(t))return;taskTickets.delete(job)
+    if(t.expected&&rootFor(target)!==t.project)throw Error('报告工作区不匹配');issue(target,{parent:t,to:t.to,expected:t.expected,requestId:id})}
   function delegate(parent,target,requestId=null){
     const t=turns.get(parent);if(parent===owner()&&t?.request&&valid(t.request)&&!t.mixed&&allowed(target)&&target!==parent)
       return issue(target,{...t.request,parent:t.request,requestId,expected:t.request.project===rootFor(target)?t.request.expected:null})
@@ -116,11 +121,11 @@ export function createReports({getCtx,ledger,sendFile,publishImage,deliverImage,
     if(e.type==='turn/start'){turns.delete(s);if(Number.isSafeInteger(d.turn))turns.set(s,{turn:d.turn,files:[],request:null,mixed:false});return}
     const t=turns.get(s);if(!t)return
     if(e.type==='user/message'){
-      if(['runtime-context','tool-registry','working-directory','system-prompt','model-selection','subagent-settled'].includes(d.source?.kind))return
+      if(['runtime-context','tool-registry','working-directory','system-prompt','model-selection','skill-catalog','time-context','subagent-settled'].includes(d.source?.kind))return
       const child=native.get(s)
       const q=d.source?.kind==='user'?tickets.get(d.source.rpcId):(d.source?.kind==='agent-message'&&d.source.senderSessionId===child?.parent?child?.request:null)
       if(child)child.request=null
-      if(q&&q.target===s&&valid(q)&&!t.request&&!t.mixed){t.request=q;tickets.delete(d.source.rpcId)}
+      if(q&&q.target===s&&valid(q)&&!t.request&&!t.mixed){t.request=q;t.rpc=d.source.rpcId;tickets.delete(d.source.rpcId)}
       else {if(t.request)t.request.revoked=true;t.mixed=true;t.files=[]}
       return
     }
@@ -153,5 +158,5 @@ export function createReports({getCtx,ledger,sendFile,publishImage,deliverImage,
     if(action==='download'&&r.bytes)return {name:r.name,data:r.bytes.toString('base64')}
     throw Error('此报告尚不可下载')
   }
-  return {issue,delegate,transfer,drop:key=>tickets.delete(key),event,panel,aroundTool,nativeStart}
+  return {issue,delegate,bindTask,handoffTask,transfer,drop:key=>tickets.delete(key),event,panel,aroundTool,nativeStart}
 }

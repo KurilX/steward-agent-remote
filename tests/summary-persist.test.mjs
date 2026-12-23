@@ -1,3 +1,4 @@
+import {summarySettled} from '../dsh-steward/lib/summary-work.js'
 // 0.4.1：汇总持久化——工具/route 生成都落库，快照（全量+增量）稳定下发，刷新/重开面板仍显示上次汇总。
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -76,7 +77,7 @@ test('0.4.1 汇总：steward_summary 工具生成后落库，刷新面板仍能�
   const ctx = makeCtx()
   const tool = makeTools(ledger, ctx)
   const result = await tool.execute({})
-  assert.equal(result.count, 1)
+  assert.equal(result.queued,true);await summarySettled(ledger)
   const stored = ledger.state.digest.summary
   assert.ok(stored, '工具生成后应写入 digest.summary')
   assert.equal(stored.generatedBy, 'manual')
@@ -121,7 +122,7 @@ test('0.4.1 汇总：steward_summary 与面板手动 summary 写同一处，互�
   const ledger = makeLedger()
   const ctx = makeCtx()
   const tool = makeTools(ledger, ctx)
-  await tool.execute({})
+  await tool.execute({});await summarySettled(ledger)
   const fromTool = ledger.state.digest.summary.generatedAt
   const toolAuditCount = ledger.state.audit.filter((item) => item.action === 'summary').length
   const ops = createOps({ getCtx: () => ctx, ledger, confirms: createConfirmsStub(), getStewardId: () => STEWARD })
