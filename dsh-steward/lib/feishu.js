@@ -16,6 +16,7 @@ import {imageBinding} from './image-relay.js'
 import { activityOrder } from './activity.js'
 import { tagged, byTag } from './groups.js'
 import { cleanVisibleText } from './observe.js'
+import {randomUUID} from 'node:crypto'
 import { createRequire } from 'node:module'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -491,8 +492,8 @@ const FEISHU_HELP = [
   '待办 / 待验收 · 查看清单；待办 内容 / 待验收 内容 · 新增',
   '排班 · 时间线 · 排班 YYYY-MM-DD HH:mm 指令（宿主当地时间）',
   '可用指令（只响应绑定的飞书用户）：',
-  '· 直接发自然语言 — 自动转给总管家对话（总管家正忙时会提示已排队）',
-  '· 插队 <内容> — 打断总管家当前回合，立刻发送这条内容',
+  '· 私聊直接发任务：派给空闲管家助手，不排在总管家后面。/tasks 查看派发记录。',
+  '· /helper <工作区绝对路径> — 申请新建管家助手；确认后才创建。插队发给总管家的任务仍按空闲助手派发。',
   '· 面板 / 刷新 — 推送完整面板（提纲、汇总、常用会话、待你拍板）',
   '· 列表 — 常用会话清单',
   '· 看 <会话> — 查看最近五条 AI 正文与对应用户提问',
@@ -2026,6 +2027,7 @@ export function createFeishuGateway(deps) {
 
   // 不连续刷屏。页码绑定当前用户，正文留在进程内，回调只携带随机句柄。
   const pages = new Map()
+  const creationCards=new Map() // private per-DM capability; never returned in shared snapshots
   function remember(value) {
     for (const [id,item] of pages) if (item.expires<Date.now()) pages.delete(id)
     while (pages.size>=40) pages.delete(pages.keys().next().value)
@@ -2076,9 +2078,9 @@ export function createFeishuGateway(deps) {
 
   // ── 渲染（调用面板 op）──
 
-  async function callOp(op, body) {
+  async function callOp(op, body, trusted) {
     if (!handleOp) throw new Error('飞书面板未接入面板 op')
-    const res = await handleOp(op, body ?? {})
+    const res = await handleOp(op, body ?? {},trusted)
     if (!res || res.ok !== true) {
       const err = res?.error ?? {}
       const error = new Error(err.message || '操作失败')
@@ -2365,7 +2367,7 @@ export function createFeishuGateway(deps) {
     const forwardToSteward = async (text, { mode = 'queue' } = {}) => {
       const value = String(text ?? '').trim()
       if (value === '') return
-      const snap = await callOp('snapshot', {})
+      const snap = deps.getStewardId?{stewardId:deps.getStewardId()}:await callOp('snapshot', {})
       const stewardId = typeof snap?.stewardId === 'string' && snap.stewardId.trim() !== '' ? snap.stewardId.trim() : ''
       if (stewardId === '') {
         await reply('还没有指定总管家，无法转交消息。请先在面板里指定一个会话做总管家。')
@@ -2379,8 +2381,8 @@ export function createFeishuGateway(deps) {
       pruneRelays(Date.now())
       replyRelays.set(requestId, { chatId, at: Date.now(), active: false, assistant: '' })
       try {
-        const result=await callOp('ask', { sessionId: stewardId, text: delivery.text, mode, requestId })
-        if(result?.delegation||result?.statusReply){replyRelays.delete(requestId);await reply(result.message);return}
+        const result=await callOp('ask', { sessionId: stewardId, text: delivery.text, mode, requestId },{privateOwner:privateRecipient(),routingId:ctx.messageId?'feishu:'+ctx.messageId:requestId})
+        if(result?.delegation||result?.statusReply){if(result.status!=='reserved')deps.reports?.drop?.(delivery.requestId);replyRelays.delete(requestId);await reply(result.message);return}
       } catch (err) {
         replyRelays.delete(requestId)
         await reply(`发送失败：${cleanError(err)}`)
@@ -2487,7 +2489,8 @@ export function createFeishuGateway(deps) {
           if (!row) { await reply('找不到这个会话。格式：问 <会话> <内容>'); return }
           if (!message || message.trim() === '') { await reply('格式：问 <会话> <内容>'); return }
           const delivery=reportRequest(row.sessionId,message)
-          await callOp('ask', { sessionId: row.sessionId, text: delivery.text, mode: 'queue', ...(delivery.requestId?{requestId:delivery.requestId}:{}) })
+          const result=await callOp('ask', { sessionId: row.sessionId, text: delivery.text, mode: 'queue', ...(delivery.requestId?{requestId:delivery.requestId}:{}) },{privateOwner:privateRecipient(),routingId:ctx.messageId?'feishu:'+ctx.messageId:''})
+          if(result?.delegation||result?.statusReply){await reply(result.message);return}
           await reply(`已发送给 ${row.display || row.sessionId}。`)
           return
         }
@@ -2633,7 +2636,7 @@ export function createFeishuGateway(deps) {
     const category = panelActionCategory(value)
     // 只统计通过绑定校验的主面板点击；统计失败不影响操作。
     if (category) void ledger.audit({ action: 'feishu-panel-click', target: category }).catch(() => {})
-    void processAction(value, { chatId, openId, ctxName }).catch((err) => {
+    void processAction(value, { chatId, openId, ctxName, privateContext:!!(data?.context?.open_chat_id||data?.context?.openChatId)&&chatId===cfg.boundChatId }).catch((err) => {
       logger?.warn?.(`[dsh-steward] 飞书按钮操作失败：${cleanError(err)}`)
     })
     return {}
@@ -2686,7 +2689,11 @@ export function createFeishuGateway(deps) {
           await runCommand({cmd:'summary.generate',force:true,args:[]},{...ctx,chatId})
           return
         case 'createSession': {
-          const result=await callOp('session.confirm',{id:value.id,accept:value.accept===true})
+          const bound=settingsOf()
+          const card=creationCards.get(value.nonce)
+          if(!card||card.id!==value.id||card.expires<Date.now()||card.boundAt!==bound.boundAt||!ctx.privateContext||ctx.chatId!==bound.boundChatId||ctx.openId!==bound.boundOpenId)return
+          creationCards.delete(value.nonce)
+          const result=await callOp('session.confirm',{id:value.id,accept:value.accept===true},{privateOwner:{chatId:ctx.chatId,openId:ctx.openId,appId:bound.appId,boundAt:bound.boundAt}})
           await sendText(chatId,result.message)
           return
         }
@@ -2731,7 +2738,7 @@ export function createFeishuGateway(deps) {
         case 'submit':
           if (value.kind === 'chat') {
             const parsed = parseCommand(value.text)
-            await runCommand(parsed.cmd==='agenda'?parsed:{cmd:'chat',args:[value.text]},{...ctx,chatId})
+            await runCommand(parsed.cmd==='agenda'?parsed:{cmd:'chat',args:[value.text]},{...ctx,chatId:ctx.chatId,chatType:ctx.privateContext?'p2p':'other',messageId:'card:'+value.nonce})
           } else {
             await callOp('memo',{action:'add',kind:value.kind,text:value.text})
             await deliverCards(chatId,await memoCards(value.kind))
@@ -2818,8 +2825,10 @@ export function createFeishuGateway(deps) {
     if(!cfg.enabled || !cfg.boundOpenId) return
     const client=await withClient()
     if(!client || cfg.boundOpenId!==settingsOf().boundOpenId) return
+    for(const [k,v] of creationCards)if(v.expires<Date.now())creationCards.delete(k)
+    const nonce=randomUUID();creationCards.set(nonce,{id:req.id,boundAt:cfg.boundAt,expires:req.expires})
     await sendCards(client,cfg.boundOpenId,buildCards({title:'确认新建会话',parts:[req.title,req.cwd,req.assistant?'加入管家助手':'加入常用会话'],
-      buttons:[true,false].map(accept=>({label:accept?'确认创建':'取消',value:{a:'createSession',id:req.id,accept}}))}),{receiveIdType:'open_id'})
+      buttons:[true,false].map(accept=>({label:accept?'确认创建':'取消',value:{a:'createSession',id:req.id,nonce,accept}}))}),{receiveIdType:'open_id'})
   }
 
   async function pushQuestion(hit) {

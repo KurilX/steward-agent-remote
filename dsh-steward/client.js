@@ -1340,6 +1340,17 @@ window.__ModuleLoader__.load({
       ].filter(Boolean).join('\n');
     }
 
+    function DispatchControls({sid}) {
+      const [show,open]=React.useState(false),[cwd,edit]=React.useState(''),[msg,note]=React.useState(''),[busy,setBusy]=React.useState(false);
+      const act=async text=>{setBusy(true);try{const r=await call('owner.ask',{sessionId:sid,text,requestId:globalThis.crypto.randomUUID()});note(r.message||'');}catch(e){note(errorMessage(e));}finally{setBusy(false)}};
+      return h('div',{className:'stw-section','aria-label':'任务派发'},
+        h('button',{type:'button',disabled:busy,onClick:()=>open(!show)},'新建管家助手'),
+        h('button',{type:'button',disabled:busy,onClick:()=>act('/tasks')},'查看派发记录'),
+        show?h('div',null,h('input',{'aria-label':'助手工作区绝对路径',value:cwd,placeholder:'工作区绝对路径',onChange:e=>edit(e.target.value)}),
+          h('button',{type:'button',disabled:busy||!cwd.trim(),onClick:()=>act('/helper '+cwd.trim())},'申请创建')):null,
+        msg?h('pre',{role:'status'},msg):null);
+    }
+
     function OwnerImages({sid,rows,canSendFeishu}) {
       const [open,setOpen]=React.useState(false),[items,setItems]=React.useState([]),[id,pick]=React.useState('');
       const [uri,setUri]=React.useState(''),[target,setTarget]=React.useState(''),[caption,describe]=React.useState('');
@@ -1410,7 +1421,7 @@ window.__ModuleLoader__.load({
       const rpc = connection && connection.rpc && typeof connection.rpc.call === 'function' ? connection.rpc : null;
       // 旧记录批量归档只使用宿主 owner-only HTTP，不走 viewer 可见的 Typert Remote。
       const ownerMemoArchive=op==='memo' && ['archive.preview','archive','archive.restore'].includes(body?.action);
-      if (rpc && !ownerMemoArchive && op!=='diagnostics' && op!=='owner.ask' && !op.startsWith('supervisor.')) {
+      if (rpc && !ownerMemoArchive && op!=='diagnostics' && op!=='owner.ask' && op!=='session.confirm' && !op.startsWith('supervisor.')) {
         let result;
         try {
           result = await rpc.call('/api', 'steward/call', { args: { request } }, signal);
@@ -3895,7 +3906,8 @@ window.__ModuleLoader__.load({
               // 服务端已接受：把这条乐观消息转正（保留展示直到下一次 detail 刷新里能读到它）
               mark('sent');
               if (selectedRef.current === sessionId && askText === text) setAskText('');
-              setNotice({ tone: routed?.delegation&&!routed.accepted?'error':'success', text: routed?.message || (mode === 'steer' ? t('askSentSteer') : t('askSentQueue')) });
+              if(routed?.delegation||routed?.statusReply)setModelReply({sessionId,message:routed.message});
+              setNotice({ tone: routed?.delegation&&!routed.accepted?'warn':'success', text: routed?.message || (mode === 'steer' ? t('askSentSteer') : t('askSentQueue')) });
               void refresh({ force: false, silent: true });
               if (selectedRef.current === sessionId) reloadDetail(true);
               // 后续刷新读到真实消息后清掉本地占位（避免重复显示）
@@ -3930,7 +3942,7 @@ window.__ModuleLoader__.load({
             });
             mark('pending');
             try {
-              const routed=await call('ask', { sessionId, text: item.text, mode: item.mode, requestId:item.id });
+              const routed=await call(accessRef.current?.mode==='owner'?'owner.ask':'ask', { sessionId, text: item.text, mode: item.mode, requestId:item.id });
               if(routed?.delegation||routed?.statusReply)setNotice({tone:routed.accepted?'success':'error',text:routed.message});
               if (!aliveRef.current) return;
               mark('sent');
@@ -5419,6 +5431,7 @@ window.__ModuleLoader__.load({
                 }, t('detailFull'))),
               h('div', { className: 'stw-hint' }, t('detailModeHint')),
               isSteward&&snapshot?.settings?.lastSupervisorFailover?.sessionId===stewardId?h('small',{role:'status'},'最近一次兜底：'+snapshot.settings.lastSupervisorFailover.from+' → '+snapshot.settings.lastSupervisorFailover.to+'（第 '+snapshot.settings.lastSupervisorFailover.turn+' 轮）'):null,
+              isSteward&&access.mode==='owner'?h(DispatchControls,{key:stewardId,sid:stewardId}):null,
               isSteward&&access.mode==='owner'&&modelReply?.sessionId===selected?h('pre',{className:'stw-section',role:'status'},modelReply.message):null,
               isSteward&&access.mode==='owner'?h(OwnerImages,{key:stewardId,sid:stewardId,rows:snapshot?.rows||[],canSendFeishu:!!(snapshot?.feishu?.bound||snapshot?.settings?.feishu?.boundOpenId)}):null,
               isSteward&&access.mode==='owner'&&reportList.length?h('section',{className:'stw-section'},h('strong',null,'子会话报告'),reportList.map(r=>h('div',{className:'stw-row',key:r.id},
@@ -6076,7 +6089,7 @@ window.__ModuleLoader__.load({
               (snapshot?.requests||[]).map(p=>h('div',{key:p.id,className:'stw-section'},
                 h('strong',null,'确认新建会话 · '+p.title),h('code',null,p.cwd),
                 h('p',null,p.assistant?'加入管家助手':'加入常用会话'),
-                [true,false].map(accept=>h('button',{key:String(accept),className:'stw-btn',disabled:busy||access.readOnly,onClick:()=>run(async()=>{
+                [true,false].map(accept=>h('button',{key:String(accept),className:'stw-btn',disabled:busy||access.mode!=='owner',onClick:()=>run(async()=>{
                   await call('session.confirm',{id:p.id,accept});await refresh({force:true});
                 },accept?'已创建':'已拒绝')},accept?'确认创建':'拒绝')))),
               inbox.map((q,i)=>h('details',{key:q.key,open:i===0,className:'stw-tag-section'},
@@ -6392,7 +6405,7 @@ window.__ModuleLoader__.load({
           call, openFollowStream, detectAccess,
           activeHeat,
           setRuntimeCtx(ctx) { runtimeCtx = ctx; },
-          PanelApp, OwnerImages, SessionActions, StarIcon, PanelIcon, zh, en, CSS,
+          PanelApp, OwnerImages, DispatchControls, SessionActions, StarIcon, PanelIcon, zh, en, CSS,
         };
       },
     };

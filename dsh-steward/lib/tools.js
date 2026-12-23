@@ -6,8 +6,8 @@
 //   model/share/adopt 属于「二次确认类」，不带 confirmToken 时只回计划 + 口令。
 
 import { randomUUID } from 'node:crypto'
-import path from 'node:path'
-import fs from 'node:fs'
+import {dispatchLongQuery,investigation} from './long-query.js'
+import {proposeHelper} from './dispatch-control.js'
 import { liveRows } from './activity.js'
 import { tagged } from './groups.js'
 import { editMemo } from './memo.js'
@@ -133,13 +133,9 @@ export function createTools(deps) {
     async execute(args) {
       const owner=getStewardId()
       const cwd=String(args.cwd||'').trim(),title=String(args.title||'').trim()
-      if(!owner || !deps.requests || !title || !path.isAbsolute(cwd)) throw Error('请指定管家、会话名和工作区绝对路径')
-      if(!fs.statSync(cwd).isDirectory()) throw Error('工作区必须是目录')
-      for(const [id,r] of deps.requests) if(r.expires<Date.now()) deps.requests.delete(id)
-      const request={id:randomUUID(),owner,title,cwd,assistant:args.assistant===true,expires:Date.now()+600000}
-      deps.requests.set(request.id,request)
-      try {await feishu?.pushCreation?.(request)} catch(err){logger?.warn?.(err.message)}
-      return {message:'待用户在「管家决策」或飞书确认新建 '+title+'，10 分钟有效。'}
+      const {request,message}=proposeHelper({ledger,requests:deps.requests,owner,cwd,title,assistant:args.assistant===true})
+      if(request)void Promise.resolve().then(()=>feishu?.pushCreation?.(request)).catch(err=>logger?.warn?.(err.message))
+      return {message}
     },
   })
 
@@ -615,6 +611,14 @@ export function createTools(deps) {
       const mode = args.mode === 'steer' ? 'steer' : 'queue'
       if (text.trim() === '') throw new Error('steward_ask 需要非空的 text')
       const controller = getCtx().get('sessionController')
+      const helper=ledger.snapshot().watch?.[sessionId]
+      // The native owner-only steward tool uses the same lease, rather than
+      // queueing a second job behind a busy worker. Explicit steer stays explicit.
+      if(mode==='queue' && helper?.tag==='管家助手' && sessionId!==getStewardId()){
+        const result=await dispatchLongQuery({ctx:getCtx(),ledger,owner:getStewardId(),text,onlyHelper:sessionId,generic:!investigation(text),
+          transfer:(target,id)=>deps.reports?.delegate(getStewardId(),target,id)})
+        return {...result,sessionId}
+      }
       const requestId = deps.reports?.delegate(getStewardId(),sessionId) || `steward-${randomUUID()}`
       try {
         // signal 是宿主的必填参数（正文第一行 signal.throwIfAborted()）

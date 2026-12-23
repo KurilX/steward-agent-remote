@@ -571,6 +571,23 @@ test('0.4.0 飞书：文本指令「看」「问」「答」「按」「模型�
   assert.deepEqual(ops.find((item) => item.op === 'watch.remove').body, { sessionId: 's-2' })
 })
 
+test('bound Feishu DM → real ask routing: busy guide, direct create proposal, owner-only control and status',async()=>{
+ const {createOps}=await import('../dsh-steward/lib/route.js'),{tmpdir}=await import('node:os')
+ let op;const {gateway,ledger,fake}=makeGateway({handle:(name,body,trust)=>name==='snapshot'?{ok:true,value:SNAP}:op.handle(name,body,trust)})
+ await gateway.configure({appId:CRED,appSecret:'secret'});await seedBinding(gateway,ledger)
+ const requests=new Map(),calls=[],created=[];ledger.state.settings.stewardId=SNAP.stewardId
+ const srv={list:async()=>({items:[]}),prompt:async r=>{calls.push(r)},create:async r=>{created.push(r);return {sessionId:'new'}},rename:async()=>{}}
+ op=createOps({ledger,requests,feishu:gateway,getCtx:()=>({get:k=>k==='sessionController'?srv:null}),getStewardId:()=>SNAP.stewardId})
+ try{
+   await run(fake,gateway,'可以写个报告吗？');await run(fake,gateway,'/helper '+tmpdir());await run(fake,gateway,'/tasks')
+   const said=fake.created.sent.map(x=>x.content).join(' ')
+   assert.match(said,/未派发/);assert.match(said,/工作区/);assert.match(said,/待用户/);assert.equal(requests.size,1);assert.equal(calls.length,0)
+   const cards=fake.created.sent.filter(x=>x.msg_type==='interactive').map(x=>JSON.parse(x.content));const btn=cards.flatMap(c=>c.elements).flatMap(e=>e.actions||[]).find(b=>b.value?.a==='createSession'&&b.value.accept)
+   assert.ok(btn?.value?.nonce);const click=async (chat,value)=>{await gateway._internal.handleCardAction({operator:{open_id:'ou_owner'},context:{open_chat_id:chat},action:{value}});await wait(40)}
+   await click('other-chat',btn.value);await click('oc_chat_1',{...btn.value,nonce:'fake'});assert.equal(created.length,0);await click('oc_chat_1',btn.value);assert.equal(created.length,1);await click('oc_chat_1',btn.value);assert.equal(created.length,1)
+ }finally{gateway.dispose()}
+})
+
 test('飞书自然语言直接显示调查收据，不声称总管家正在排队',async()=>{
  const {gateway,ledger,fake}=makeGateway({handle:async(op)=>({ok:true,value:op==='snapshot'?SNAP:{delegation:true,accepted:false,message:'没有空闲助手；请人工选择。'}})})
  await gateway.configure({appId:CRED,appSecret:'secret'});await seedBinding(gateway,ledger)

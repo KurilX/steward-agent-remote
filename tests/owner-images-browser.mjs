@@ -25,7 +25,7 @@ assets.set('/steward.js',fs.readFileSync(new URL('../dsh-steward/client.js',impo
 const prompts=[],sent=[];let fetchHandler
 const ledger=createLedgerStub({settings:{stewardId:'root',feishu:{enabled:true,boundOpenId:'test-owner',appId:'test',boundAt:'one',boundChatId:'test-dm'}},watch:{child:{sessionId:'child'}}})
 const services={attachments:{async validateImage(){ }},sessionController:{prompt:async p=>{prompts.push(p);return {accepted:true}}},connection:{fetch:{register:r=>{fetchHandler=r.fetch}}}}
-const deps={ledger,getCtx:()=>({get:k=>services[k]}),getStewardId:()=>ledger.state.settings.stewardId}
+const requests=new Map();const deps={ledger,requests,getCtx:()=>({get:k=>services[k]}),getStewardId:()=>ledger.state.settings.stewardId}
 const images=createImageRelay({...deps,sendImage:async(dest,bytes,valid)=>{assert.ok(valid());sent.push(dest)}})
 createRoute({...deps,images})()
 const html='<!DOCTYPE html><meta charset=utf-8><div id="host"></div><script>const mods={},done={};window.__ModuleLoader__={load:d=>mods[d.chunk||d.id]=d.factory};function req(k){k=k.replace(/^\\.\\//,"");if(k==="react")k="client.react.js";return done[k]||(done[k]=mods[k](req))}</script>'+[...assets.keys()].map(k=>'<script src="'+k+'"></script>').join('')+'<script>('+String(async function exercise(){
@@ -46,6 +46,12 @@ const html='<!DOCTYPE html><meta charset=utf-8><div id="host"></div><script>cons
   choose('child');await until(()=>![...document.querySelectorAll('button')].find(b=>b.textContent==='发送图片').disabled);click('发送图片')
   await until(()=>document.querySelector('[role=status]')?.textContent==='宿主已接收图片'&&!document.querySelectorAll('select')[1].disabled);choose('@feishu');await until(()=>!document.querySelector('input[aria-label="图片说明"]'));click('发送图片')
   await until(()=>document.querySelector('[role=status]')?.textContent==='飞书已返回消息回执'&&![...document.querySelectorAll('button')].find(b=>b.textContent==='移除暂存').disabled);click('移除暂存');await until(()=>!document.querySelector('img'))
+  const extra=document.body.appendChild(document.createElement('div'));dom.createRoot(extra).render(react.createElement(window.__stewardInternals.DispatchControls,{sid:'root'}))
+  await until(()=>extra.querySelector('button'));click('查看派发记录');await until(()=>extra.textContent.includes('暂无派发记录'))
+  click('新建管家助手');await until(()=>extra.querySelector('input'))
+  const inputCwd=extra.querySelector('input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(inputCwd,await (await fetch('/test-cwd')).text());inputCwd.dispatchEvent(new Event('input',{bubbles:true}))
+  await until(()=>![...extra.querySelectorAll('button')].find(b=>b.textContent==='申请创建').disabled)
+  click('申请创建');await until(()=>extra.textContent.includes('待用户在「管家决策」'))
   await send({ok:true})
  }catch(e){await send({ok:false,why:e.message})}
 })+')()</script>'
@@ -56,6 +62,7 @@ const server=http.createServer(async(q,res)=>{try{
  if(assets.has(q.url)){res.setHeader('content-type','text/javascript');res.end(assets.get(q.url));return}
  const all=[];for await(const b of q)all.push(b);const body=Buffer.concat(all)
  if(q.url==='/api/steward'&&q.method==='POST'){const r=await fetchHandler(new Request('http://localhost/api/steward',{method:'POST',body}));res.setHeader('content-type','application/json');res.end(await r.text());return}
+ if(q.url==='/test-cwd'){res.end(os.tmpdir());return}
  if(q.url==='/result'&&q.method==='POST'){complete(JSON.parse(body));res.end('ok');return}
  res.statusCode=404;res.end()
  }catch(e){res.statusCode=500;res.end(e.message)}})
@@ -65,5 +72,5 @@ const child=spawn(exe,['--headless','--disable-gpu','--disable-background-networ
 let timer
 try{
  const outcome=await Promise.race([result,new Promise((_,j)=>{timer=setTimeout(()=>j(Error('browser did not report')),35000);child.on('error',j)})])
- assert.ok(outcome.ok,outcome.why);assert.equal(prompts.length,1);assert.equal(prompts[0].sessionId,'child');assert.equal(prompts[0].content.at(-1).type,'image');assert.equal(sent.length,1);console.log('PASS: real host React + browser upload, 1px decoded preview, selected child image prompt, mocked bound Feishu delivery and removal')
+ assert.ok(outcome.ok,outcome.why);assert.equal(prompts.length,1);assert.equal(prompts[0].sessionId,'child');assert.equal(prompts[0].content.at(-1).type,'image');assert.equal(sent.length,1);assert.equal(requests.size,1);console.log('PASS: owner panel → history → workspace input → pending helper confirmation without LLM');console.log('PASS: real host React + browser upload, 1px decoded preview, selected child image prompt, mocked bound Feishu delivery and removal')
 }finally{clearTimeout(timer);server.closeAllConnections();server.close();child.kill();if(child.exitCode===null)await Promise.race([new Promise(r=>child.once('exit',r)),new Promise(r=>setTimeout(r,1200))]);if(path.dirname(path.resolve(temp))===path.resolve(os.tmpdir())&&path.basename(temp).startsWith('steward-image-browser-')){try{fs.rmSync(temp,{recursive:true,force:true,maxRetries:3,retryDelay:100})}catch{}}}
