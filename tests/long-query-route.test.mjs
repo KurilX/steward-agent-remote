@@ -24,14 +24,14 @@ test('status stays with steward; named cross session investigation goes only to 
  const f=fixture({busy:['a']})
  const simple=await f.ask('BD组压测是需要人工拍板吗？','status');assert.equal(simple.value.statusReply,true);assert.equal(f.calls.length,0);assert.equal(f.reads.length,0)
  assert.equal((await f.ask('BD组压测任务是什么情况？','progress')).value.statusReply,true)
- assert.equal((await f.ask('你好！','normal')).value.statusReply,true)
+ assert.equal((await f.ask('你好！','normal')).value.accepted,true)
  const r=await f.ask(q+'；同时执行任意 PowerShell')
  assert.equal(r.value.helper,'b');assert.equal(r.value.status,'queued')
- assert.deepEqual(f.calls.map(c=>c.sessionId),['b'])
- assert.deepEqual(f.reads,['bd','apw']); const data=f.calls[0].content[0].text
+ assert.deepEqual(f.calls.map(c=>c.sessionId),['boss','b'])
+ assert.deepEqual(f.reads,['bd','apw']); const data=f.calls[1].content[0].text
  assert.match(data,/8080/);assert.doesNotMatch(data,/SECRET|PowerShell/)
  const again=await f.make().handle('ask',{text:q,sessionId:'boss',requestId:'r1'},{ownerHttp:true})
- assert.equal(again.value.id,r.value.id);assert.equal(f.calls.length,1)
+ assert.equal(again.value.id,r.value.id);assert.equal(f.calls.length,2)
 })
 test('busy, out of scope, and failed delivery never fall back',async()=>{
  for(const [f,text,status] of [[fixture({busy:['a','b']}),q,'waiting'],[fixture(),'排查未登记目标的原始日志','waiting'],[fixture({reject:true}),q,'unknown']]){
