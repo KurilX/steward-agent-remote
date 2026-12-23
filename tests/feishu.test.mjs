@@ -571,17 +571,25 @@ test('0.4.0 飞书：文本指令「看」「问」「答」「按」「模型�
   assert.deepEqual(ops.find((item) => item.op === 'watch.remove').body, { sessionId: 's-2' })
 })
 
-test('bound Feishu DM → real ask routing: busy guide, direct create proposal, owner-only control and status',async()=>{
+test('bound Feishu DM → one original steward turn while busy; separate explicit helper request',async()=>{
  const {createOps}=await import('../dsh-steward/lib/route.js'),{tmpdir}=await import('node:os')
- let op;const {gateway,ledger,fake}=makeGateway({handle:(name,body,trust)=>name==='snapshot'?{ok:true,value:SNAP}:op.handle(name,body,trust)})
- await gateway.configure({appId:CRED,appSecret:'secret'});await seedBinding(gateway,ledger)
+ let op;const {gateway,ledger,fake}=makeGateway({gateway:{getStewardId:()=>SNAP.stewardId,getCtx:()=>({get})},handle:(name,body,trust)=>{assert.notEqual(name,'snapshot','ordinary DM should not need a snapshot');return op.handle(name,body,trust)}})
  const requests=new Map(),calls=[],created=[];ledger.state.settings.stewardId=SNAP.stewardId
- const srv={list:async()=>({items:[]}),prompt:async r=>{calls.push(r)},create:async r=>{created.push(r);return {sessionId:'new'}},rename:async()=>{}}
+ const srv={list:async()=>{assert.fail('ordinary DM must not inspect helpers')},state:async({sessionId})=>{assert.equal(sessionId,SNAP.stewardId);return {running:true}},prompt:async r=>{calls.push(r);return {accepted:true}},create:async r=>{created.push(r);return {sessionId:'new'}},rename:async()=>{}}
+ // Keep existing credential service for this fake gateway; supply the session controller only for busy status.
+ const secrets=makeCredentialService();const get=key=>key==='credentials'?secrets:key==='sessionController'?srv:null
  op=createOps({ledger,requests,feishu:gateway,getCtx:()=>({get:k=>k==='sessionController'?srv:null}),getStewardId:()=>SNAP.stewardId})
+ await gateway.configure({appId:CRED,appSecret:'secret'});await seedBinding(gateway,ledger)
  try{
    await run(fake,gateway,'可以写个报告吗？');await run(fake,gateway,'/helper '+tmpdir());await run(fake,gateway,'/tasks')
    const said=fake.created.sent.map(x=>x.content).join(' ')
-   assert.match(said,/未派发/);assert.match(said,/工作区/);assert.match(said,/待用户/);assert.equal(requests.size,1);assert.equal(calls.length,0)
+   assert.match(said,/总管家正在忙，消息已排队/);assert.match(said,/待用户/);assert.equal(requests.size,1);assert.equal(calls.length,1)
+   const [r]=calls;assert.equal(r.sessionId,SNAP.stewardId);assert.equal(r.mode,'queue');assert.equal(r.content[0].text,'可以写个报告吗？')
+   assert.equal(ledger.state.longQueries?.length??0,0)
+   gateway.onSessionEvent({id:r.sessionId},{type:'user/message',data:{source:{kind:'user',rpcId:r.requestId},content:r.content}})
+   gateway.onSessionEvent({id:r.sessionId},{type:'assistant/message',data:{content:'已接上原会话'}})
+   gateway.onSessionEvent({id:r.sessionId},{type:'turn/end',data:{reason:'completed'}})
+   await wait(50);assert.match(fake.created.sent.map(x=>x.content).join(' '),/已接上原会话/)
    const cards=fake.created.sent.filter(x=>x.msg_type==='interactive').map(x=>JSON.parse(x.content));const btn=cards.flatMap(c=>c.elements).flatMap(e=>e.actions||[]).find(b=>b.value?.a==='createSession'&&b.value.accept)
    assert.ok(btn?.value?.nonce);const click=async (chat,value)=>{await gateway._internal.handleCardAction({operator:{open_id:'ou_owner'},context:{open_chat_id:chat},action:{value}});await wait(40)}
    await click('other-chat',btn.value);await click('oc_chat_1',{...btn.value,nonce:'fake'});assert.equal(created.length,0);await click('oc_chat_1',btn.value);assert.equal(created.length,1);await click('oc_chat_1',btn.value);assert.equal(created.length,1)

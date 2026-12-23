@@ -17,6 +17,7 @@ import { activityOrder } from './activity.js'
 import { tagged, byTag } from './groups.js'
 import { cleanVisibleText } from './observe.js'
 import {randomUUID} from 'node:crypto'
+import {createReadLanes} from './perf-read.js'
 import { createRequire } from 'node:module'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -493,8 +494,8 @@ const FEISHU_HELP = [
   '待办 / 待验收 · 查看清单；待办 内容 / 待验收 内容 · 新增',
   '排班 · 时间线 · 排班 YYYY-MM-DD HH:mm 指令（宿主当地时间）',
   '可用指令（只响应绑定的飞书用户）：',
-  '· 私聊直接发任务：派给空闲管家助手，不排在总管家后面。/tasks 查看派发记录。',
-  '· /helper <工作区绝对路径> — 申请新建管家助手；确认后才创建。插队发给总管家的任务仍按空闲助手派发。',
+  '· 私聊直接发消息：进入总管家原会话；正忙则排队。/tasks 查看派发记录。',
+  '· /helper <工作区绝对路径> — 申请新建管家助手；确认后才创建。插队 <内容> — 发送给总管家当前回合。',
   '· 面板 / 刷新 — 推送完整面板（提纲、汇总、常用会话、待你拍板）',
   '· 列表 — 常用会话清单',
   '· 看 <会话> — 查看最近五条 AI 正文与对应用户提问',
@@ -1013,6 +1014,7 @@ function panelActionCategory(value) {
 export function createFeishuGateway(deps) {
   if (typeof deps?.ledger?.snapshot !== 'function') throw new Error('createFeishuGateway: 需要 ledger')
   const { getCtx, ledger, logger } = deps
+  const readReplyState=createReadLanes({limit:2,retryMs:500})
   const handleOp = typeof deps.handle === 'function' ? deps.handle : null
   const secrets = createSecretStore(getCtx, logger)
   const loadSdk = typeof deps.loadSdk === 'function' ? deps.loadSdk : () => loadLarkSdk(logger)
@@ -2378,20 +2380,25 @@ export function createFeishuGateway(deps) {
         return
       }
       const stewardRow = (Array.isArray(snap?.rows) ? snap.rows : []).find((row) => row.sessionId === stewardId) || null
-      const busy = Boolean(stewardRow && (stewardRow.running === true || stewardRow.status === 'working'))
+      // Inspect only the steward, never wait for a full panel snapshot to acknowledge text.
+      const currentOwner=privateRecipient()
+      const controller=deps.getStewardId&&currentOwner&&mode==='queue'?getCtx()?.get?.('sessionController'):null
+      const busyState=controller?.state?readReplyState('feishuBusy:'+stewardId,s=>controller.state({sessionId:stewardId},s),180)
+        :Promise.resolve({value:{running:stewardRow?.running===true||stewardRow?.status==='working'}})
       relayStewardId = stewardId
       const delivery=reportRequest(stewardId,value)
       const requestId = delivery.requestId || (ctx.messageId ? 'steward-feishu-'+ctx.messageId : `steward-feishu-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`)
       pruneRelays(Date.now())
       replyRelays.set(requestId, { chatId, at: Date.now(), active: false, assistant: '' })
       try {
-        const result=await callOp('ask', { sessionId: stewardId, text: delivery.text, mode, requestId },{privateOwner:privateRecipient(),routingId:ctx.messageId?'feishu:'+ctx.messageId:requestId})
+        const result=await callOp('ask', { sessionId: stewardId, text: delivery.text, mode, requestId },{privateOwner:currentOwner,routingId:ctx.messageId?'feishu:'+ctx.messageId:requestId,explicitReport:!!delivery.expected})
         if(result?.delegation||result?.statusReply){if(result.status!=='reserved')deps.reports?.drop?.(delivery.requestId);replyRelays.delete(requestId);await reply(result.message);return}
       } catch (err) {
         replyRelays.delete(requestId)
         await reply(`发送失败：${cleanError(err)}`)
         return
       }
+      const busy=(await busyState).value?.running===true
       // 仅在宿主接受后回应，旧 SDK 或未授权时回退到文字。
       let reacted = false
       try {

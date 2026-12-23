@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import os from 'node:os'
 import path from 'node:path'
 import {createOps} from '../dsh-steward/lib/route.js'
+import {dispatchLongQuery} from '../dsh-steward/lib/long-query.js'
 import {createReadLanes} from '../dsh-steward/lib/perf-read.js'
 import {createLedgerStub,createConfirmsStub,createCtxStub} from './helpers.mjs'
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms))
@@ -10,7 +11,6 @@ const stuck=new Promise(()=>{})
 const defer=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve}}
 const workspace=path.join(os.tmpdir(),'steward-synthetic-work'), foreign=workspace+'-other'
 const entry=(id,tag)=>({sessionId:id,alias:id.toUpperCase(),tag})
-const owner={ownerHttp:true}
 function setup({services={},local=true,hit=()=>true,listed=()=>stuck,state=()=>({active:true,running:false,queue:[],pendingInput:[]}),...opDeps}={}){
   const ledger=createLedgerStub({settings:{stewardId:'steward'},watch:{
     steward:entry('steward'),a:entry('a','管家助手'),b:entry('b','管家助手'),
@@ -25,7 +25,7 @@ function setup({services={},local=true,hit=()=>true,listed=()=>stuck,state=()=>(
       sessions:{get:id=>attached.get(id)},workingDirectory:{
         host:s=>remote.has(s.id)?{selector:'test remote'}:undefined,get:s=>worlds.get(s.id)||workspace}}:{})})
   const ops=createOps({ledger,getCtx:()=>ctx,getStewardId:()=>ledger.state.settings.stewardId,confirms:createConfirmsStub(),...opDeps})
-  return {ops,ledger,controller,prompts,reads,attached,worlds,remote,ask:(requestId,text='Make a synthetic report')=>ops.handle('ask',{sessionId:'steward',text,requestId},owner)}
+  return {ops,ledger,controller,prompts,reads,attached,worlds,remote,ask:(requestId,text='Make a synthetic report')=>dispatchLongQuery({ctx,ledger,owner:'steward',text,requestId,generic:true}).then(value=>({value}))}
 }
 test('timed-out read adapter remains bounded and its late result cannot overwrite the successful retry',async()=>{
  const old=defer(),read=createReadLanes({limit:3,retryMs:15})

@@ -6,6 +6,7 @@ import os from 'node:os'
 import {spawn} from 'node:child_process'
 import assert from 'node:assert/strict'
 const [baseline, app, chrome]=process.argv.slice(2)
+const checkRollback=process.argv.includes('--assert-rollback')
 if(!baseline||!app||!chrome)throw Error('node tests/official-cold-entry.mjs <baseline-tree> <DeepSeek Harness.exe> <headless Chromium>')
 const cli=path.join(path.dirname(app),'resources','app.asar','dsh','node_modules','@deepseek-ai','dsh-desktop-host','lib','cli.js')
 const pause=ms=>new Promise(r=>setTimeout(r,ms))
@@ -35,6 +36,15 @@ export const inject=['sessionController','schedule']
 export function apply(ctx){
   ctx.effect(()=>{
     const directory=ctx.sessionController, schedule=ctx.schedule
+    if(${checkRollback}){
+      let seen=0
+      directory.prompt=async (p,signal)=>{
+        signal.throwIfAborted()
+        const expected=['请修改 synthetic README','你好，接着刚才的对话。']
+        if(p.sessionId!=='steward-synthetic'||p.mode!=='queue'||p.content?.[0]?.text!==expected[seen++]||!p.requestId.startsWith('test-owner-'))throw Error('unexpected prompt target or payload')
+        return {accepted:true}
+      }
+    }
     directory.list=()=>new Promise(()=>{})
     schedule.catalog=()=>new Promise(()=>{})
     return ()=>{}
@@ -86,7 +96,14 @@ async function examine(src,label){
       const request=async()=>{const start=performance.now(); const r=await fetch('/api/steward',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({op:'snapshot',body:{}})});const v=await r.json();return {ms:Math.round(performance.now()-start),ok:v.ok,rows:v.value?.rows?.length,health:v.value?.snapshotHealth||[],error:v.error?.code};};
       const first=await request(),second=await request()
       for(let i=0;i<60 && !document.body.innerText.includes('Synthetic Steward') && first.ok;i++)await new Promise(r=>setTimeout(r,50))
-      return {first,second,rendered:document.body.innerText.includes('Synthetic Steward'),degradedUI:/尚未核实|live details are pending/.test(document.body.innerText)}
+      const sends=[]
+      if(${checkRollback}&&first.ok){
+        for(const [i,text] of ['请修改 synthetic README','你好，接着刚才的对话。'].entries()){
+          const r=await fetch('/api/steward',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({op:'owner.ask',body:{sessionId:'steward-synthetic',text,requestId:'test-owner-'+i}})});
+          sends.push(await r.json());
+        }
+      }
+      return {first,second,sends,rendered:document.body.innerText.includes('Synthetic Steward'),degradedUI:/尚未核实|live details are pending/.test(document.body.innerText)}
     })()`)
     console.log(JSON.stringify({label,...results}))
     return results
@@ -96,8 +113,9 @@ async function examine(src,label){
     // is small and does not contain the production profile or test credentials.
   }
 }
-const old=await examine(baseline,'0.8.0-baseline')
+const old=checkRollback?null:await examine(baseline,'0.8.0-baseline')
 const fixed=await examine(process.cwd(),'fix')
-assert.equal(old.first.ok,false);assert.equal(old.second.ok,false)
+if(old){assert.equal(old.first.ok,false);assert.equal(old.second.ok,false)}
 assert.equal(fixed.first.ok,true);assert.equal(fixed.first.rows,3);assert.ok(fixed.first.health.length)
 assert.equal(fixed.second.ok,true);assert.ok(fixed.rendered);assert.ok(fixed.degradedUI)
+if(checkRollback)assert.deepEqual(fixed.sends.map(r=>r.value),[{accepted:true},{accepted:true}])
