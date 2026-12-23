@@ -58,3 +58,49 @@ test('unload while manual model runs: no stale write and no Feishu delivery',asy
  await queueSummary({ctx:x.ctx,ledger:x.ledger,to:x.to,send:x.deps.feishu.notifyModel});await later(x.started);stop();x.release();await summarySettled(x.ledger)
  assert.equal(x.sent.length,0);assert.equal(x.ledger.state.digest.summary,undefined);assert.equal(summaryState(x.ledger,'owner').status,'unknown')
 })
+
+test('slow model exceeds the old shared window but completes inside its own stage budget',async()=>{
+ const x=fixture()
+ const sent=async(t,to)=>{x.sent.push([t,to]);return {state:'sent'}}
+ const prev=Date.now()
+ await queueSummary({ctx:x.ctx,ledger:x.ledger,to:x.to,send:sent,readTimeoutMs:65,modelTimeoutMs:200})
+ await later(x.started)
+ assert.equal(summaryState(x.ledger,'owner').stage,'model')
+ await new Promise(r=>setTimeout(r,85))
+ assert.equal(summaryState(x.ledger,'owner').status,'queued')
+ assert.equal((await x.ops.handle('owner.ask',{sessionId:'owner',text:'not blocked',requestId:'independent'},{ownerHttp:true})).ok,true)
+ x.release();await later(summarySettled(x.ledger))
+ assert.equal(summaryState(x.ledger,'owner').status,'done')
+ assert.equal(summaryState(x.ledger,'owner').delivery,'sent')
+ assert.ok(Date.now()-prev>=85)
+ assert.match(x.sent[0][0],/sample result/)
+})
+
+test('unresponsive host transcript reader is isolated from chat and no empty report replaces prior result',async()=>{
+ const x=fixture(),query=x.ctx.get('sessionQuery')
+ let calls=0
+ query.observeSession=()=>{calls++;return new Promise(()=>{})}
+ x.ledger.state.digest.summary={generatedAt:'old'}
+ await queueSummary({ctx:x.ctx,ledger:x.ledger,to:x.to,send:x.deps.feishu.notifyModel,hostReadMs:25,readTimeoutMs:250})
+ await later(summarySettled(x.ledger))
+ assert.equal(calls,1)
+ assert.equal(summaryState(x.ledger,'owner').code,'history-unavailable')
+ assert.ok(summaryState(x.ledger,'owner').message.includes('0/1'))
+ assert.match(x.sent[0][0],/会话历史未读到/)
+ assert.equal(x.ledger.state.digest.summary.generatedAt,'old')
+ assert.equal((await x.ops.handle('ask',{sessionId:'owner',text:'still works',requestId:'works'},{privateOwner:x.to})).ok,true)
+})
+
+test('model failure and delivery failure stay separate; no remote/provider details cross recipients',async()=>{
+ const x=fixture(),llm=x.ctx.get('llm')
+ const secret='do-not-expose-provider-diagnostic'
+ llm.stream=async function*(){throw Error(secret)}
+ await queueSummary({ctx:x.ctx,ledger:x.ledger,to:x.to,send:async(text,to)=>{x.sent.push([text,to]);return {state:'unknown'}}})
+ await later(summarySettled(x.ledger))
+ const state=summaryState(x.ledger,'owner')
+ assert.equal(state.code,'model-failed')
+ assert.equal(state.delivery,'unknown')
+ assert.ok(!JSON.stringify(x.ledger.state).includes(secret))
+ assert.ok(!x.sent[0][0].includes(secret))
+ assert.equal(x.ledger.state.digest.summary,undefined)
+})

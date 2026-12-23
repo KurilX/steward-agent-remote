@@ -11,7 +11,6 @@ const STEWARD = 'session-steward'
 const CHILD = 'session-child'
 const GOOD_JSON = JSON.stringify({
   rows: [
-    { sessionId: STEWARD, situation: '正在汇总常用会话', decisions: '无', acceptance: '无' },
     { sessionId: CHILD, situation: '已更新 README', decisions: '要不要提交？', acceptance: '等确认发布' },
   ],
 })

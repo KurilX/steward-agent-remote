@@ -11,7 +11,11 @@ import { createHash } from 'node:crypto'
 import { buildDetail, detectAttention, readEvents, cleanVisibleText, attachDescendants, mapLimited } from './observe.js'
 import { resolveOutlineModel, resolveLlmService } from './outline.js'
 
-const SUMMARY_TIMEOUT_MS = 90_000
+export const SUMMARY_TIMEOUT_MS = 90_000
+export const SUMMARY_BATCH_SIZE = 6
+export class SummaryFailure extends Error {
+  constructor(code,message,options){super(message,options);this.code=code}
+}
 const SUMMARY_DETAIL_TURNS = 6
 const MATERIAL_PER_SESSION = 1600
 
@@ -70,6 +74,7 @@ export function buildSummaryMaterial(items) {
     lines.push(`名称: ${tagged(item.tag,item.display || item.sessionId).slice(0, 100)}`)
     if (item.patrolTurn) lines.push('来源：宿主确认本轮为定时任务。照实区分巡查和真正交付，不要推断结果。')
     if (Array.isArray(item.patrolOpen) && item.patrolOpen.length) lines.push('本会话已有异常的标识（仅供复用键，不是本轮观测证据）：'+item.patrolOpen.map(x=>String(x?.issueKey ?? x).slice(0,160)).slice(0,12).join('、'))
+    if (item.unreadable) lines.push('会话历史不可用，只可陈述宿主确认的状态与待处理事项；不要猜测进展。')
     if (item.status) lines.push(`状态: ${item.status}`)
     if (item.updatedAt !== undefined && item.updatedAt !== null) lines.push(`最近活跃: ${formatActiveAt(item.updatedAt)}`)
     if (item.modelLabel) lines.push(`模型: ${item.modelLabel.slice(0, 100)}`)
@@ -144,19 +149,19 @@ export function summaryTableMarkdown(rows) {
  * @param {string} anchorSessionId 用来解析模型的会话 id（通常是总管家）
  * @param {object[]} items [{ sessionId, display, status, modelLabel, pendingQuestions, pendingCards, queueCount, materialText, attention }]
  */
-export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, ledger, selection, outerSignal) {
+export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, ledger, selection, outerSignal, timeoutMs=SUMMARY_TIMEOUT_MS) {
   const list = Array.isArray(items) ? items.filter((item) => item && typeof item.sessionId === 'string' && item.sessionId !== '') : []
   if (list.length === 0) throw new Error('没有可汇总的常用会话')
   const llm = resolveLlmService(ctx)
   if (!llm || typeof llm.stream !== 'function') {
-    throw new Error('宿主没有提供模型服务（ctx.get("llm")），无法生成汇总')
+    throw new SummaryFailure('model-unavailable','宿主没有提供模型服务（ctx.get("llm")），无法生成汇总')
   }
   const { provider, model } = selection ?? await resolveOutlineModel(ctx, anchorSessionId || list[0].sessionId, ledger, 'summary')
   const material = buildSummaryMaterial(list)
   const controller = new AbortController()
   const timer = setTimeout(() => {
     try { controller.abort() } catch { /* ignore */ }
-  }, SUMMARY_TIMEOUT_MS)
+  }, timeoutMs)
   if (typeof timer.unref === 'function') timer.unref()
   const parts = []
   let finish = null
@@ -176,18 +181,22 @@ export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, le
     }
   } catch (err) {
     const message = err && err.message ? String(err.message) : String(err)
-    throw new Error(`模型调用失败：${message}`)
+    if(controller.signal.aborted||outerSignal?.aborted)throw new SummaryFailure('model-timeout','等待汇总模型超时')
+    throw new SummaryFailure('model-failed',`模型调用失败：${message}`)
   } finally {
     clearTimeout(timer)
   }
+  if(controller.signal.aborted||outerSignal?.aborted)throw new SummaryFailure('model-timeout','等待汇总模型超时')
   const kind = finish && typeof finish === 'object' && typeof finish.kind === 'string' ? finish.kind : (typeof finish === 'string' ? finish : '')
   if (kind === 'error' || kind === 'aborted') {
     const failure = finish && typeof finish === 'object' && finish.failure ? finish.failure : null
     const reason = failure && (failure.message || failure.code) ? String(failure.message || failure.code) : (controller.signal.aborted ? '超时或已取消' : kind)
-    throw new Error(`模型调用失败：${reason}`)
+    throw new SummaryFailure('model-failed',`模型调用失败：${reason}`)
   }
-  if (kind === 'max-tokens') throw new Error('模型输出被截断（max-tokens），请减少常用会话数或稍后重试')
-  const parsed = parseSummaryJson(parts.join(''))
+  if (kind === 'max-tokens') throw new SummaryFailure('model-output','模型输出被截断（max-tokens），请减少常用会话数或稍后重试')
+  let parsed
+  try{parsed=parseSummaryJson(parts.join(''))}catch(err){throw new SummaryFailure('model-output',err.message)}
+  if(outerSignal&&(!list.every(item=>parsed.some(row=>row?.sessionId===item.sessionId))||parsed.length!==list.length))throw new SummaryFailure('model-output','模型漏写或增加了会话')
   const byId = new Map(parsed.map((row) => [String(row?.sessionId ?? ''), row]))
   const rows = list.map((item) => {
     const hit = byId.get(item.sessionId) ?? {}
@@ -237,7 +246,7 @@ export async function generateSessionSummaries(ctx, targets, options = {}) {
   if (list.length === 0) throw new Error('常用名单还是空的，没有可汇总的会话')
   // 同一份汇总的所有批次使用同一个模型。切换模型后旧行不可复用。
   const anchorSessionId = options.anchorSessionId || list[0].sessionId
-  const selection = await resolveOutlineModel(ctx, anchorSessionId, options.ledger, 'summary')
+  const selection = options.selection ?? await resolveOutlineModel(ctx, anchorSessionId, options.ledger, 'summary')
   const cachedSummary = options.previous
   const sameModel = cachedSummary?.provider === selection.provider && cachedSummary?.model === selection.model
   const previous = new Map((!options.force && sameModel ? cachedSummary.rows || [] : []).map(row => [row.sessionId, row]))
@@ -245,19 +254,22 @@ export async function generateSessionSummaries(ctx, targets, options = {}) {
   const keys = new Map()
   const materialItems = []
   const sources=list.map(row=>({...row}))
-  if(options.force) await attachDescendants(ctx,sources)
+  if(options.force) await attachDescendants(ctx,sources,options.signal,options.read,options.canSee)
   options.signal?.throwIfAborted()
   const materials=await mapLimited(sources,async target=>{
-    const events = await readEvents(ctx, target.sessionId)
+    const readHistory=async id=>options.read?options.read('summaryHistory',id,s=>readEvents(ctx,id,{strict:true,signal:s})):{state:'ready',value:await readEvents(ctx,id,{signal:options.signal})}
+    const history=await readHistory(target.sessionId)
+    const events=history.value??[]
+    options.signal?.throwIfAborted()
     let detail = null
     let attention = []
     try {
-      detail = await buildDetail(ctx, target.sessionId, { turns: SUMMARY_DETAIL_TURNS, includeTools: false, events })
+      detail = await buildDetail(ctx, target.sessionId, { turns: SUMMARY_DETAIL_TURNS, includeTools: false, events, signal:options.signal })
     } catch {
       detail = null
     }
     try {
-      attention = await detectAttention(ctx, target.sessionId, events)
+      attention = await detectAttention(ctx, target.sessionId, options.read?events.slice(-2000):events,{signal:options.signal,skipDecisions:!!options.read})
     } catch {
       attention = []
     }
@@ -266,15 +278,21 @@ export async function generateSessionSummaries(ctx, targets, options = {}) {
       tag:options.ledger?.snapshot().watch?.[target.sessionId]?.tag || target.tag || '',
       materialText: detail && typeof detail.text === 'string' ? detail.text : '',
       attention: Array.isArray(attention) ? attention : [],
+      ...(history.state!=='ready'?{unreadable:true}:{})
     }
     if (options.force) {
       const children=target.children.filter(c=>options.liveText?.has(c.sessionId) || !['inactive','idle','ended'].includes(c.activity))
-      const current=await mapLimited(children.slice(-4),async c=>
-        (c.label||c.sessionId)+' '+liveExcerpt(await readEvents(ctx,c.sessionId),options.liveText?.get(c.sessionId)).slice(-140))
-      item.materialText += '\n'+liveExcerpt(events,options.liveText?.get(target.sessionId))+'\n'+current.join('\n')
+      const current=await mapLimited(children.slice(-4),async c=>{
+        const child=await readHistory(c.sessionId)
+        return (c.label||c.sessionId)+' '+liveExcerpt((child.value??[]).slice(-2000),options.canSee&&!options.canSee(c.sessionId)?null:options.liveText?.get(c.sessionId)).slice(-140)
+      })
+      item.materialText += '\n'+liveExcerpt(options.read?events.slice(-2000):events,options.liveText?.get(target.sessionId))+'\n'+current.join('\n')
     }
     return item
   },4)
+  options.signal?.throwIfAborted()
+  const missed=materials.filter(item=>item.unreadable).length
+  if(missed)throw new SummaryFailure('history-unavailable','部分常用会话历史未读到',{cause:{available:materials.length-missed,total:materials.length}})
   for(const item of materials) {
     // 自动更新只重算素材发生变化的行，手动生成总是重新调用模型。
     const key = createHash('sha256').update('summary-signals-v1\0').update(buildSummaryMaterial([item])).digest('hex')
@@ -285,9 +303,10 @@ export async function generateSessionSummaries(ctx, targets, options = {}) {
   }
   // 分批限制输入，任何一批失败都不覆盖上一次完整结果。
   const result = { ...selection }
-  for (let i = 0; i < materialItems.length; i += 6) {
+  for (let i = 0; i < materialItems.length; i += SUMMARY_BATCH_SIZE) {
     options.signal?.throwIfAborted()
-    const batch = await summarizeSessionsWithModel(ctx, anchorSessionId, materialItems.slice(i, i + 6), options.ledger, selection, options.signal)
+    const run=signal=>summarizeSessionsWithModel(ctx, anchorSessionId, materialItems.slice(i,i+SUMMARY_BATCH_SIZE), options.ledger, selection, signal, options.modelTimeoutMs)
+    const batch=await (options.runModel?options.runModel(run):run(options.signal))
     for (const row of batch.rows) completed.set(row.sessionId, { ...row, materialKey: keys.get(row.sessionId) })
   }
   result.rows = list.map(item => completed.get(item.sessionId)).sort(activityOrder)

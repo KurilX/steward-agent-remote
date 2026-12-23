@@ -2951,10 +2951,12 @@ export function createFeishuGateway(deps) {
       const client=await withClient();if(!client||!valid())return {state:valid()?'not-sent':'scope'}
       try{const id=await sendRaw(client,to.openId,'text',JSON.stringify({text}),{receiveIdType:'open_id'});return {state:id?'sent':'unknown'}}catch{return {state:'unknown'}}
     },
-    async notifyModel(text,recipient){
-      const c=settingsOf();if(!recipient||!c.enabled||c.boundOpenId!==recipient.openId||c.appId!==recipient.appId||c.boundChatId!==recipient.chatId||c.boundAt!==recipient.boundAt)return
-      const client=await withClient();const latest=settingsOf()
-      if(client&&latest.enabled&&latest.boundOpenId===recipient.openId&&latest.appId===recipient.appId&&latest.boundChatId===recipient.chatId&&latest.boundAt===recipient.boundAt)await sendRaw(client,recipient.openId,'text',JSON.stringify({text}),{receiveIdType:'open_id'})
+    async notifyModel(text,to){
+      const valid=()=>{const c=settingsOf();return !!(to&&c.enabled&&to.openId===c.boundOpenId&&to.chatId===c.boundChatId&&to.appId===c.appId&&to.boundAt===c.boundAt)}
+      if(!valid())return {state:'scope'}
+      const client=await withClient();if(!client||!valid())return {state:valid()?'not-sent':'scope'}
+      const id=await sendRaw(client,to.openId,'text',JSON.stringify({text}),{receiveIdType:'open_id'})
+      return {state:id?'sent':'unknown'}
     },
     async pushTestReceipt(answer) {
       const owner=settingsOf().boundOpenId

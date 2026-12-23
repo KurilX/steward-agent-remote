@@ -946,9 +946,10 @@ export async function collectInteractions(ctx, events, { resolveName, maxTargets
 }
 
 /** 从事件里捞「要人拍板」的迹象：提问、失败、子代理 blocked */
-export async function detectAttention(ctx, sessionId, preloaded) {
-  const decisions = await readDecisionProjections(ctx, sessionId)
-  const events = preloaded ?? await readEvents(ctx, sessionId)
+export async function detectAttention(ctx, sessionId, preloaded, {signal,skipDecisions=false}={}) {
+  const decisions = skipDecisions?{questions:[],cards:[]}:await readDecisionProjections(ctx, sessionId,signal)
+  signal?.throwIfAborted()
+  const events = preloaded ?? await readEvents(ctx, sessionId,{signal})
   const hits = []
   for (let i=events.length-1; i>=0 && hits.length<8; i--) {
     const event = events[i]

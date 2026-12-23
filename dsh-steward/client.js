@@ -3448,14 +3448,15 @@ window.__ModuleLoader__.load({
               if (aliveRef.current) setNotice({tone:'success',text:receipt.message});
               // This timer only tracks the summary button; it never holds the chat/send path.
               if (receipt?.id && localOrchestrationOwner(access)) {
-                for (let n=0;n<36 && aliveRef.current;n++) {
-                  await new Promise(done=>setTimeout(done,2000));
+                const summaryUntil=Date.now()+345000;
+                for (let n=0;Date.now()<summaryUntil && aliveRef.current;n++) {
+                  await new Promise(done=>setTimeout(done,n<5?2000:5000));
                   if (!aliveRef.current || globalThis.__DSH_LIVESHARE_VIEWER__) return;
                   const status=await call('summary.status',{});
                   if(!aliveRef.current || status?.id!==receipt.id) return;
                   if(status.status==='queued')continue;
-                  if(status.status==='failed'||status.status==='unknown')setSummaryError('后台汇总未确认完成，保留上次结果；未自动重试。');
-                  else setNotice({tone:'success',text:'后台汇总已完成，可在摘要页查看。'});
+                  if(status.status==='failed'||status.status==='unknown')setSummaryError((status.message||'后台汇总未确认完成')+'。保留上次结果；未自动重试。');
+                  else setNotice({tone:'success',text:'后台汇总已完成，可在摘要页查看。'+(['not-sent','unknown'].includes(status.delivery)?'飞书投递未确认。':'')});
                   break;
                 }
               }
