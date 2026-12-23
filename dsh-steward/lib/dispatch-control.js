@@ -6,16 +6,8 @@ export const createHelp = '要新建管家助手，请发送 /helper <工作区�
 export function control(text) {
   const t=text.trim()
   if (/^(?:\/tasks|查看派发记录|派发记录)$/i.test(t)) return {kind:'history'}
-  const m=t.match(/^(?:\/helper(?=\s|$)|(?:请|帮我)?(?:新建|创建)(?:一个)?(?:管家|助理)?助手(?:会话)?)(?:[\s：:]+([\s\S]+))?$/i)
+  const m=t.match(/^\/helper(?:\s+([\s\S]+))?$/i)
   return m?{kind:'create',cwd:(m[1]||'').trim().replace(/^"([^"]+)"$/,'$1')}:null
-}
-// Default to work, including imperative questions. Only exact small-talk phrases are local.
-export function light(text) {
-  const t=text.trim().replace(/[。.!！?？~～\s]+$/u,'')
-  if (/^(?:你好(?:呀|啊|吗)?|您好|在吗|哈[喽啰]|早安|早上好|晚安|hello|hi|hey)$/iu.test(t)) return '在。可以直接发任务，也可以问我派发进度。'
-  if (/^(?:好(?:的)?|收到|谢谢(?:你)?|好的谢谢|明白了|辛苦了|ok(?:ay)?|thanks|thank you)$/iu.test(t)) return '收到。'
-  if (/^(?:你是谁|你能做什么|怎么用|帮助|help)$/iu.test(t)) return '我负责协调。任务交给空闲助手；发 /tasks 看派发记录。'+createHelp
-  return null
 }
 export function proposeHelper({ledger,requests,owner,cwd,title,assistant=true,requestId}) {
   if(!requests||!owner||ledger.snapshot().settings.stewardId!==owner)throw Error('请先设置总管家')
