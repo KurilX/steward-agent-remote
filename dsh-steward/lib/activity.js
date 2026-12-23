@@ -7,34 +7,40 @@ export function activityOrder(a,b) {
   return rank(a)-rank(b) || (b.updatedAt||0)-(a.updatedAt||0)
 }
 
-export async function scheduleTargets(ctx) {
+export async function scheduleTargets(ctx,{signal,strict=false}={}) {
   const ids=new Set()
   try {
+    signal?.throwIfAborted()
     const tasks=await ctx.get('schedule')?.catalog?.()
+    signal?.throwIfAborted()
     for(const job of tasks||[]) {
       const target=job.target?.sessionId
       if(target && (job.executionActive || (job.status==='active' && (['every','daily','weekly','cron','rrule','recurring'].includes(job.kind))))) ids.add(target)
     }
-  } catch {}
+  } catch(e) { if(strict)throw e }
   return ids
 }
 
-export async function backgroundReason(ctx,id,scheduled) {
+export async function backgroundReason(ctx,id,scheduled,{signal,strict=false}={}) {
   try {
+    signal?.throwIfAborted()
     const jobs=await ctx.get('jobs')?.list?.(id)
+    signal?.throwIfAborted()
     if(jobs?.some(job=>job.owner===id && ['running','stopping'].includes(job.status))) return '后台进程'
-  } catch {}
+  } catch(e) { if(strict)throw e }
   if(scheduled.has(id)) return '定时监控'
   try {
     const terminals=ctx.get('terminalController')
     const list=await terminals?.list?.(id)
+    signal?.throwIfAborted()
     for(const t of list||[]) {
+      signal?.throwIfAborted()
       if(t.state!=='running') continue
       const agent=ctx.get('agents')?.get?.(id)
       const activity=agent && terminals.inspectActivity ? await terminals.inspectActivity(agent,t.id) : 'unknown'
       if(activity==='busy' || (activity==='unknown' && t.origin==='agent' && !t.agentReleased)) return '后台终端'
     }
-  } catch {}
+  } catch(e) { if(strict)throw e }
   return ''
 }
 
@@ -53,7 +59,7 @@ export function liveRows(rows,state) {
       r.pendingQuestions=r.pendingItems.filter(p=>p.kind==='question').length
       r.pendingSummary=r.pendingItems.map(p=>p.text||p.title).filter(Boolean)
       if(r.pendingItems.length || r.pendingInput?.length) r.status='needs-you'
-      else if(r.status==='needs-you') r.status=r.running?'working':'idle'
+      else if(r.status==='needs-you') r.status=r.running?'working':r.statePending?'unknown':'idle'
     }
     const children=row.children||[]
     children.sort(activityOrder)
@@ -93,7 +99,7 @@ export function liveSummary(summary,rows,state) {
     const saved=byId.get(row.sessionId)
     if(!saved && !row.pendingSummary?.length) continue
     result.push({...saved,sessionId:row.sessionId,display:row.display,tag:row.tag,status:row.status,
-      updatedAt:row.updatedAt,decisions:row.pendingSummary?.join(' / ') || '无',
+      updatedAt:row.updatedAt,decisions:row.pendingSummary?.join(' / ') || (row.statePending||row.childrenPending?'待核实':'无'),
       situation:saved?.situation||'等待回答',acceptance:saved?.acceptance||'无'})
     byId.delete(row.sessionId)
   }

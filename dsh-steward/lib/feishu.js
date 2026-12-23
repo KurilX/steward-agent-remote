@@ -486,6 +486,7 @@ const STATUS_LABEL = {
   queued: '排队中',
   idle: '空闲',
   cold: '已休眠',
+  unknown: '待核实',
 }
 
 const FEISHU_HELP = [

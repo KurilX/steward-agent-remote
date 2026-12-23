@@ -1,5 +1,6 @@
+import {setMaxListeners} from 'node:events'
 import { parseReport } from './report-delivery.js'
-import { singleRead, deadline } from './perf-read.js'
+import { singleRead, deadline, createReadLanes } from './perf-read.js'
 import { createExportReview } from './export-review.js'
 // dsh-steward / lib/route.js
 // 面板用的 HTTP 端点：POST /api/steward/<op>
@@ -14,7 +15,7 @@ import { decisionWaitMinutes, validDecisionWait } from './decision.js'
 import { collectBoard } from './board.js'
 import { agenda } from './planner.js'
 import { generateOutline } from './outline.js'
-import { liveRows,liveSummary,decisionTodos,pendingOutline } from './activity.js'
+import { liveRows,liveSummary,decisionTodos,pendingOutline,scheduleTargets } from './activity.js'
 import { changeGroups, suggestGroups, diagnostics } from './groups.js'
 import { saveGeneration } from './generation.js'
 import { sessionUsage } from './usage.js'
@@ -137,8 +138,8 @@ function fingerprint(value) {
 }
 
 /** 把主会话行补上它的 agent 子会话（带完整状态），形成「主会话 → 子会话」两层。 */
-async function withChildren(ctx, rows, directory, signal) {
-  await attachDescendants(ctx, rows, signal)
+async function withChildren(ctx, rows, directory, signal, read, canSee) {
+  await attachDescendants(ctx, rows, signal,read,canSee)
   const childEntries = []
   for (const row of rows) {
     for (const child of row.children || []) {
@@ -146,12 +147,13 @@ async function withChildren(ctx, rows, directory, signal) {
     }
   }
   if (childEntries.length === 0) return rows
-  const childRows = await buildRows(ctx, childEntries, directory, signal)
+  const childRows = await buildRows(ctx, [...new Map(childEntries.map(e=>[e.sessionId,e])).values()], directory, signal, read)
   const byId = new Map(childRows.map((item) => [item.sessionId, item]))
   for (const row of rows) {
     row.children = (row.children || []).map((child) => ({
       ...(byId.get(child.sessionId) || {}),
       display: byId.get(child.sessionId)?.title || child.label || child.sessionId,
+      tag:row.tag,
       parentId: child.parentId,
       depth: child.depth,
       activity: child.activity,
@@ -218,29 +220,76 @@ export function createOps(deps) {
     return Object.values(ledger.snapshot().watch)
   }
 
-  const readSnapshot = singleRead(deps.snapshotBudgetMs ?? 5000, '读取会话状态超时；已保留上次显示，请稍后重试')
   let shareGeneration=0, shareResult=null
+  let requestedSnapshot=0, emittedSnapshot=0
   const readShares = singleRead(deps.shareBudgetMs ?? 250, '分享列表响应慢，本次未更新；不影响会话状态')
+  const limits={snapshotDirectory:2,snapshotSchedule:2,snapshotState:24,snapshotTitle:18,snapshotDecisions:24,snapshotBackground:16,snapshotChildren:14}
+  const snapshotReads=Object.fromEntries(Object.entries(limits).map(([name,limit])=>[name,createReadLanes({limit,retryMs:deps.snapshotRetryMs??1200})]))
+  const stageMs={snapshotDirectory:325,snapshotSchedule:180,snapshotState:225,snapshotTitle:200,snapshotDecisions:225,snapshotBackground:150,snapshotChildren:375}
   async function measure(name,fn){
     const start=performance.now()
     try{const value=await fn();deps.perfStats?.note(name,performance.now()-start);return value}
     catch(e){deps.perfStats?.note(name,performance.now()-start,true);throw e}
   }
-  // Cursor requests (including simultaneous HTTP/Remote readers) share a build.
-  // Post-write callers use a new bounded build, never an older in-flight one.
-  function snapshot(signal){
-    if(signal)return buildSnapshot(signal)
-    const abort=new AbortController()
-    return deadline(buildSnapshot(abort.signal),deps.snapshotBudgetMs??5000,'读取会话状态超时；请稍后刷新',()=>abort.abort())
+  async function snapshot() {
+    const signal=AbortSignal.timeout(deps.snapshotBudgetMs??1600)
+    setMaxListeners(0,signal)
+    const start=performance.now()
+    const value=await buildSnapshot(signal)
+    deps.perfStats?.note('snapshot',performance.now()-start,!!value.snapshotHealth?.length)
+    return value
+  }
+  function canSeeSession(ctx,id){
+    try{const access=ctx.get('remoteAccess');return typeof id==='string'&&(!access?.allows||access.allows({kind:'session',id})===true)}catch{return false}
   }
   async function buildSnapshot(signal) {
-    const ctx = getCtx()
-    const state = ledger.snapshot()
-    const directory = new Map()
-    const main = await buildRows(ctx, Object.values(state.watch), directory, signal)
-    signal.throwIfAborted()
-    const rows = await withChildren(ctx, main, directory, signal)
-    signal.throwIfAborted()
+    const ctx=getCtx(), health=new Set()
+    const canSee=id=>canSeeSession(ctx,id)
+    const read=async(name,id,fn)=>{
+      const start=performance.now()
+      // Recheck host access each time a shared result is consumed; a successful
+      // owner's lookup is never by itself proof that a viewer may read it.
+      const v=id&&!canSee(id)?{state:'denied'}:await snapshotReads[name](id,fn,deps.snapshotStageMs??stageMs[name],signal)
+      if(v.state!=='ready')health.add(name)
+      deps.perfStats?.note(name,performance.now()-start,v.state!=='ready')
+      return id&&!canSee(id)?{state:'denied'}:v
+    }
+    const directory=new Map(), controller=ctx.get('sessionController')
+    const [catalog,schedule]=await Promise.all([
+      controller?.list?read('snapshotDirectory','',s=>controller.list({},s)):{state:'ready',value:{items:[]}},
+      read('snapshotSchedule','',s=>scheduleTargets(ctx,{signal:s,strict:true})),
+    ])
+    directory.set('items',Array.isArray(catalog?.value?.items)?catalog.value.items.filter(i=>canSee(i.sessionId)):[])
+    directory.set('scheduled',schedule.value||new Set())
+    directory.set('schedulePending',schedule.state!=='ready')
+    // The allow-list is current and does not depend on the host's optional
+    // whole-library directory. A timeout is never a removal from this list.
+    const startState=ledger.snapshot()
+    const main=await buildRows(ctx,Object.values(startState.watch).filter(e=>canSee(e.sessionId)),directory,signal,read)
+    const rows=await withChildren(ctx,main,directory,signal,read,canSee)
+    // While read work was outstanding the owner could remove a watch entry.
+    const state=ledger.snapshot()
+    const present=new Set()
+    for(let i=rows.length-1;i>=0;i--){
+      const row=rows[i], entry=state.watch[row.sessionId]
+      if(!entry||!canSee(row.sessionId))rows.splice(i,1)
+      else{
+        present.add(row.sessionId)
+        row.tag=entry.tag||'';row.alias=entry.alias??null
+        row.display=row.alias??row.title??row.sessionId
+        row.pinned=entry.pinned===true
+        row.children=(row.children||[]).filter(c=>canSee(c.sessionId))
+      }
+    }
+    // A write can add a watch entry during a concurrently running poll. Retain
+    // the newly authorized entry as a shell until the next live observation.
+    for(const entry of Object.values(state.watch)){
+      const {sessionId,alias,tag,pinned,order}=entry
+      if(present.has(sessionId)||!canSee(sessionId))continue
+      health.add('snapshotState')
+      rows.push({sessionId,alias,display:alias??sessionId,tag:tag||'',pinned:!!pinned,order,
+        status:'unknown',statePending:true,childrenPending:true,children:[],agentAvailable:false})
+    }
 
     liveRows(rows,state)
     // 提纲首行：总览表格里给它一列，但只读一行，别把整段提纲塞进快照
@@ -305,28 +354,33 @@ export function createOps(deps) {
       shareCapability = { available: false, stage: 'service-error', message: sharesError }
     }
 
-    const summary=liveSummary(state.digest?.summary,rows,state)
+    const savedSummary=state.digest?.summary
+    const stewardId=state.settings.stewardId
+    const stewardVisible=typeof stewardId!=='string'||canSee(stewardId)
+    const inScope=id=>!id||canSee(id)
+    const summary=liveSummary(savedSummary&&{...savedSummary,rows:(savedSummary.rows||[]).filter(r=>canSee(r.sessionId))},rows,state)
     if(summary) summary.markdown=summaryTableMarkdown(summary.rows)
     return {
-      longQueries:(state.longQueries||[]).filter(j=>j.owner===state.settings.stewardId).slice(-100),
-      requests:[...(deps.requests?.values()||[])].filter(r=>r.owner===state.settings.stewardId && r.expires>Date.now()),
-      inbox:deps.inbox?.current() || [],
-      decisions:(state.decisions||[]).filter(d=>d.owner===state.settings.stewardId).slice(0,100),
-      stewardId: state.settings.stewardId,
-      settings: state.settings,
+      longQueries:stewardVisible?(state.longQueries||[]).filter(j=>j.owner===stewardId&&inScope(j.helper)&&(j.targets||[]).every(canSee)).slice(-100):[],
+      requests:stewardVisible?[...(deps.requests?.values()||[])].filter(r=>r.owner===stewardId&&r.expires>Date.now()):[],
+      inbox:stewardVisible?(deps.inbox?.current()||[]).filter(q=>canSee(q.sessionId)):[],
+      decisions:stewardVisible?(state.decisions||[]).filter(d=>d.owner===stewardId&&canSee(d.sessionId)).slice(0,100):[],
+      stewardId:stewardVisible?stewardId:null,
+      settings:stewardVisible?state.settings:{},
       // 0.3.3：摘要条直接显示总管家自己的提纲全文（其它行的提纲仍只给首行，别整表都塞长文本）
-      stewardOutline: pendingOutline(state.outline[state.settings.stewardId]?.outline||null,rows),
+      stewardOutline: stewardVisible?pendingOutline(state.outline[stewardId]?.outline||null,rows):null,
       rows,
+      snapshotHealth:[...health].sort(),
       suggestions,
-      suggestPool: Object.values(state.suggest ?? {}),
-      shares,
+      suggestPool: Object.values(state.suggest ?? {}).filter(i=>canSee(i.sessionId)),
+      shares:shares.filter(share=>inScope(share.sessionId)),
       sharesError,
       shareCapability,
       // 0.3.13：常用会话汇总落库（自动生成与手动生成共用），刷新页面/重连后仍能看到最近一次结果。
-      memos: decisionTodos(rows).concat(memos(state).map(item => ({
+      memos: decisionTodos(rows).concat(memos(state).filter(item=>inScope(item.sessionId)).map(item => ({
         ...item, ownTag:item.tag||'', tag:item.tag || state.watch[item.sessionId]?.tag || '', project: rows.find(row => row.sessionId === item.sessionId)?.display || item.project,
       }))),
-      jobs: agenda(state),
+      jobs: agenda(state).filter(item=>inScope(item.sessionId)),
       summary,
       outlineAuto: state.settings.outlineAuto,
       confirmStoreSize: confirms.size(),
@@ -357,6 +411,7 @@ export function createOps(deps) {
       sharesError: value.sharesError,
       shareCapability: value.shareCapability,
     }))
+    map.set('snapshotHealth',JSON.stringify(value.snapshotHealth))
     map.set('longQueries',JSON.stringify(value.longQueries))
     map.set('questions',JSON.stringify([value.inbox,value.decisions,value.requests]))
     map.set('so', JSON.stringify(value.stewardOutline ?? null))
@@ -401,10 +456,13 @@ export function createOps(deps) {
    * - 状态无变化时 cursor 保持不变；有变化时前进；首次之后的再读也前进一次，建立稳定基线。
    */
   async function snapshotWithCursor(since) {
-    const {value,next} = await measure('snapshot',()=>readSnapshot(async signal=>{
-      const value=await snapshot(signal)
-      return {value,next:currentFingerprints(value)}
-    }))
+    const request=++requestedSnapshot
+    const value=await snapshot()
+    // An older renderer request may finish after a newer, healthier refresh.
+    // Only a newer build advances the global cursor. No stale rows are sent.
+    if(request<emittedSnapshot)return {superseded:true}
+    emittedSnapshot=request
+    const next=currentFingerprints(value)
     const prev = delta.fingerprints
     const sinceStr = typeof since === 'string' ? since : ''
 
@@ -482,6 +540,7 @@ export function createOps(deps) {
       items,
       removed,
       ...(metaChanged ? { stewardId: value.stewardId, settings: value.settings, outlineAuto: value.outlineAuto } : {}),
+      ...(base.fingerprints.get('snapshotHealth')!==next.get('snapshotHealth')?{snapshotHealth:value.snapshotHealth}:{}),
       ...(base.fingerprints.get('longQueries')!==next.get('longQueries')?{longQueries:value.longQueries}:{}),
       ...(base.fingerprints.get('questions')!==next.get('questions')?{inbox:value.inbox,decisions:value.decisions,requests:value.requests}:{}),
       ...(outlineChanged ? { stewardOutline: value.stewardOutline } : {}),
@@ -509,7 +568,7 @@ export function createOps(deps) {
       case 'snapshot':
         if(input.sidebarOnly && deps.revisions) {
           const stewardId=getStewardId()
-          return pass({stewardId,rows:stewardId?[{sessionId:stewardId,updatedAt:deps.revisions.get(stewardId)||0}]:[]})
+          return pass(canSeeSession(ctx,stewardId)?{stewardId,rows:[{sessionId:stewardId,updatedAt:deps.revisions.get(stewardId)||0}]}:{stewardId:null,rows:[]})
         }
         return pass(await snapshotWithCursor(input.since))
 
@@ -932,7 +991,7 @@ export function createOps(deps) {
             if(/^(?:现在|目前|当前)?(?:有哪些任务|任务进度|派发进度|进度怎么样了?|任务怎么样了?|助手在忙什么|各会话在忙什么)[？?。！!\s]*$/.test(text.trim()))return local(dispatchHistory(ledger,sessionId))
           }
           const transfer=deps.reports?.transfer ? (target,id)=>deps.reports.transfer(sessionId,customRequestId,target,id) : null
-          return pass(await dispatchLongQuery({ctx,ledger,owner:sessionId,text,requestId:routingId||customRequestId,generic:!specific,transfer,canDispatch:isOwnerCall}))
+          return pass(await dispatchLongQuery({ctx,ledger,owner:sessionId,text,requestId:routingId||customRequestId,generic:!specific,transfer,canDispatch:isOwnerCall,perfStats:deps.perfStats}))
         }
         const controller = ctx.get('sessionController')
         try {

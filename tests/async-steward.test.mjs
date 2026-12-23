@@ -28,13 +28,16 @@ test('work incl ambiguous/imperative questions defaults to asynchronous queued h
  assert.doesNotMatch(JSON.stringify(f.ledger.state.longQueries),/README/)
 })
 test('missing, occupied, queued, waiting for user, unconfirmed state or mismatched workspace never becomes a root task',async()=>{
- for(const opt of [{worker:false},{dir2:other},{state:()=>({running:true,queue:[]})},{state:()=>({running:false,queue:['busy']})},{state:()=>({running:false,queue:[],pendingInput:['approval']})},{state:()=>({})}]){
-  const f=fixture(opt),r=await f.ask('做一份报告');assert.equal(r.value.status,'waiting');assert.ok(r.value.needsHelper);assert.match(r.value.message,/\/helper/);assert.equal(f.calls.length,0)
+ for(const [opt,reason] of [[{worker:false},'none'],[{dir2:other},'workspace'],
+   [{state:()=>({running:true,queue:[]})},'busy'],[{state:()=>({running:false,queue:['busy']})},'busy'],
+   [{state:()=>({running:false,queue:[],pendingInput:['approval']})},'busy'],[{state:()=>({})},'unknown']]){
+  const f=fixture(opt),r=await f.ask('做一份报告');assert.equal(r.value.status,'waiting');assert.equal(r.value.needsHelper,reason==='none')
+  assert.equal(r.value.reasonCode,reason);assert.equal(/\/helper/.test(r.value.message),reason==='none');assert.equal(f.calls.length,0)
  }
 })
 test('worker that becomes busy between discovery and handoff is not queued or interrupted',async()=>{
  let reads=0;const f=fixture({state:()=>({running:++reads>1,queue:[]})})
- const r=await f.ask('草拟报告');assert.equal(r.value.status,'waiting');assert.ok(r.value.needsHelper);assert.equal(f.calls.length,0)
+ const r=await f.ask('草拟报告');assert.equal(r.value.status,'waiting');assert.equal(r.value.needsHelper,false);assert.equal(r.value.reasonCode,'busy');assert.equal(f.calls.length,0)
 })
 test('a legacy long-query alias alone never opts a worker into arbitrary tasks',async()=>{
  const f=fixture();Object.assign(f.ledger.state.watch.worker,{tag:'',alias:'长查助手A'})

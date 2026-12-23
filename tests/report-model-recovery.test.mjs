@@ -12,7 +12,7 @@ function fixture(root){
   let selected={provider:'p',model:'a'}, cwd=root, state={running:false,queue:[],pendingInput:[]}, http, readCatalog=true
   const ledger=createLedgerStub({settings:{stewardId:'super',feishu:{enabled:true,appId:'app',boundOpenId:'person',boundChatId:'private',boundAt:'one'}},watch:{helper:{sessionId:'helper',tag:'管家助手'}}})
   const prompts=[],notifications=[],sent=[],agents=new Map()
-  for(const id of ['super','helper'])agents.set(id,{id,session:{id,header:{}},model:{select:v=>{selected=v}}})
+  for(const id of ['super','helper'])agents.set(id,{id,session:{id,header:{cwd}},model:{select:v=>{selected=v}}})
   const services={
     agents:{get:id=>agents.get(id)},workingDirectory:{get:()=>cwd,host:()=>undefined},
     llm:{isModelInCatalog:async(p,m)=>p==='p'&&['a','b'].includes(m),resolveCallConfig:async()=>({})},
