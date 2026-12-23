@@ -14,6 +14,10 @@ test('仓库根目录 package.json 是完整的 DSH bundle 清单', () => {
 
   assert.equal(pkg.name, sub.name)
   assert.equal(pkg.version, sub.version)
+  // The first numbered changelog heading must ship with the same version as both manifests.
+  const changelog = fs.readFileSync(path.join(root, 'dsh-steward/CHANGELOG.md'), 'utf8')
+  const versioned = /^## (\d+\.\d+\.\d+)(?=\s|$)/m.exec(changelog)
+  assert.equal(versioned?.[1], pkg.version, '最新版本说明应和根包、子包的版本一致')
   assert.equal(pkg.type, 'module')
   assert.equal(pkg.engines?.dsh, sub.engines?.dsh)
   assert.equal(pkg.dsh?.bundle?.patch, './dsh-steward/cordis.patch.yml')

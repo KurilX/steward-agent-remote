@@ -204,7 +204,7 @@
 
 ---
 
-适用 DSH 版本：**0.3.0-rc.2**（`package.json` 的 `engines.dsh: ^0.3.0-rc.2`）。本版为 **0.7.2**，完整变更见 [CHANGELOG.md](../CHANGELOG.md)。
+适用 DSH 版本：**0.3.0-rc.2**（`package.json` 的 `engines.dsh: ^0.3.0-rc.2`）。本版为 **0.8.0**，完整变更见 [CHANGELOG.md](../CHANGELOG.md)。
 
 > 0.7.2：修复重启 DSH 后飞书回调离线——插件加载时凭据/网络未就绪改为指数退避自动重连（最长 60s、最多 20 次）；长连接状态以 `onReady` 握手为准，握手前显示「连接中」，30s 超时或终止性错误自动重试；主动断开后不再自动连接。
 
