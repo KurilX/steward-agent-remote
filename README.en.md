@@ -8,6 +8,8 @@ Work sent to the steward in the owner panel or bound Feishu DM goes to an idle r
 
 For task-bound report attachments and API-only supervisor model recovery, see the [delivery and fallback guide (Chinese)](dsh-steward/docs/REPORTS-AND-RECOVERY.md).
 
+In the local owner's **Settings → Generation models → Task completion summary** (任务完成总结), choose a dedicated model or reset it to follow the steward. Dedicated reports use excerpts from the completed turn, appear on the timeline and in the bound Feishu DM without creating a new steward chat turn, and do not change chat, patrol or cross-session summary models. Failure is shown with an excerpt; the task is not retried.
+
 ## Quick start
 
 **Compatibility:** The repository declares `^0.3.0-rc.2` for DSH. See the [bundle manifest](package.json).

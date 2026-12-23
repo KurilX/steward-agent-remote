@@ -9,7 +9,8 @@ export function generationConfig(settings, kind) {
 
 export async function saveGeneration(ctx, ledger, input) {
   const { kind, auto, selection } = input
-  if (!['timeline','outline','summary'].includes(kind)) throw new Error('未知生成任务')
+  if (!['timeline','outline','summary','completion'].includes(kind)) throw new Error('未知生成任务')
+  if (kind === 'completion' && auto !== undefined) throw new Error('任务完成总结沿用完成通知开关')
   const patch = {}
   if (auto !== undefined) {
     if (typeof auto !== 'boolean') throw new Error('请指定是否自动生成')

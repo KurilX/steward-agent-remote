@@ -1428,7 +1428,8 @@ window.__ModuleLoader__.load({
       const rpc = connection && connection.rpc && typeof connection.rpc.call === 'function' ? connection.rpc : null;
       // 旧记录批量归档只使用宿主 owner-only HTTP，不走 viewer 可见的 Typert Remote。
       const ownerMemoArchive=op==='memo' && ['archive.preview','archive','archive.restore'].includes(body?.action);
-      if (rpc && !ownerMemoArchive && op!=='diagnostics' && op!=='owner.ask' && op!=='session.confirm' && !op.startsWith('supervisor.')) {
+      const ownerCompletionModel = op === 'settings.generation' && body?.kind === 'completion';
+      if (rpc && !ownerMemoArchive && !ownerCompletionModel && op!=='diagnostics' && op!=='owner.ask' && op!=='session.confirm' && !op.startsWith('supervisor.')) {
         let result;
         try {
           result = await rpc.call('/api', 'steward/call', { args: { request } }, signal);
@@ -5214,12 +5215,12 @@ window.__ModuleLoader__.load({
             const generationRow = (kind, label) => {
               const selected = generation[kind]?.selection;
               const hit = selected && modelOptions.find(o=>o.provider===selected.provider && o.model===selected.model);
-              const disabled = busy || access.readOnly || !snapshot;
+              const disabled = busy || access.readOnly || !snapshot || (kind === 'completion' && access.mode !== 'owner');
               return h('div',{className:'stw-generation-row',key:kind},
                 h('div',{className:'stw-row'},
                   h('strong',null,label),
                   h('span',{className:'stw-space'}),
-                  h('label',{className:'stw-row'},
+                  kind === 'completion' ? null : h('label',{className:'stw-row'},
                     h('input',{type:'checkbox',checked:autoFor(kind),disabled,'aria-label':'自动生成'+label,
                       onChange:e=>saveGeneration(kind,{auto:e.target.checked})}),
                     '自动生成')),
@@ -5244,7 +5245,8 @@ window.__ModuleLoader__.load({
                 !catalog ? h('div',{className:'stw-hint'},t('loading')) :
                 !modelOptions.length ? h('div',{className:'stw-hint'},t('modelCatalogEmpty')) : null,
               h('div',{className:'stw-generation-grid'},
-                generationRow('timeline','时间线'),generationRow('outline','提纲'),generationRow('summary','汇总')),
+                generationRow('timeline','时间线'),generationRow('outline','提纲'),generationRow('summary','汇总'),generationRow('completion','任务完成总结')),
+              h('div',{className:'stw-hint'},'任务完成总结：默认由总管家在对话中总结。选定模型后，只把本轮完成摘录交给它生成，总结写入时间线并通知已绑定的飞书；不会在总管家对话里新增一轮，也不会切换对话模型。'),
               h('div', { className: 'stw-row' },
                 h('span', { className: 'stw-section-title' }, t('autoDigestTitle')),
                 h('span', { className: 'stw-chip' }, autoFor('outline') !== autoFor('summary') ? '部分开启' : autoDigestEnabled ? t('autoDigestOn') : t('autoDigestOff')),

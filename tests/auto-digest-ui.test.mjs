@@ -153,7 +153,7 @@ test('0.3.13 客户端：摘要页汇总表显示自动/手动来源与最新结
   assert.ok(byType(panel(app.render(), 'summary'), 'button').some((node) => texts(node).some((line) => line.includes('生成汇总') || line.includes('重新生成'))), '手动按钮保留')
 })
 
-test('设置页列出三个独立模型选择器和开关，保留目录中缺失的已选模型', () => {
+test('设置页列出四个独立模型选择器，任务完成总结沿用通知开关，保留目录中缺失的已选模型', () => {
   const app=loadClient()
   openSettings(app,snapshotOf({generation:{
     timeline:{auto:false,selection:{provider:'p',model:'fast'}},
@@ -162,9 +162,9 @@ test('设置页列出三个独立模型选择器和开关，保留目录中缺�
   app.set(19,{groups:[{id:'p',models:[{id:'fast'}]}]})
   const settings=panel(app.render(),'settings')
   const rows=byClass(settings,c=>c==='stw-generation-row')
-  assert.equal(rows.length,3)
+  assert.equal(rows.length,4)
   const selects=rows.map(row=>byType(row,'select')[0])
-  assert.deepEqual(selects.map(s=>s.props['aria-label']),['时间线生成模型','提纲生成模型','汇总生成模型'])
-  assert.deepEqual(selects.map(s=>s.props.value),['p\u0000fast','','missing'])
-  assert.deepEqual(rows.map(row=>byType(row,'input')[0].props.checked),[false,true,true])
+  assert.deepEqual(selects.map(s=>s.props['aria-label']),['时间线生成模型','提纲生成模型','汇总生成模型','任务完成总结生成模型'])
+  assert.deepEqual(selects.map(s=>s.props.value),['p\u0000fast','','missing',''])
+  assert.deepEqual(rows.map(row=>byType(row,'input')[0]?.props.checked),[false,true,true,undefined])
 })

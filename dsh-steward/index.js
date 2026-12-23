@@ -194,7 +194,7 @@ export function apply(ctx, config) {
   // 以 queue 模式给总管家下发一条自动通知，由总管家决定是否查看、总结。
   // 去重 / 合并 / 冷却 / 防循环都在 lib/notify.js 里；回调只做 try/catch，不影响宿主。
   ctx.effect(() => {
-    const notify = createAutoNotify({ getCtx, ledger, logger, pushCompletions: feishu.pushCompletions, pushPatrol: feishu.pushPatrol })
+    const notify = createAutoNotify({ getCtx, ledger, logger, pushCompletions: feishu.pushCompletions, pushPatrol: feishu.pushPatrol, pushReport: feishu.notifyModel })
     const offSession = ctx.on('session/event', (session, event) => {
       try {
         notify.onSessionEvent(session, event)
