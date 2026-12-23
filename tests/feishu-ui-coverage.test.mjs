@@ -45,6 +45,7 @@ const plain=p=>p.tag==='text'?p.json.text:JSON.stringify(p.json)
 function actions(content){
   const out=[]
   function walk(n){if(Array.isArray(n)){n.forEach(walk);return}if(!n||typeof n!=='object')return
+    if(n.tag==='interactive_container')out.push({label:n.elements[0].text.content,value:n.behaviors[0].value,style:'full-row'})
     if(n.tag==='button')out.push({label:n.text?.content,value:n.value??n.behaviors?.find(b=>b.type==='callback')?.value,style:n.type})
     for(const v of Object.values(n))if(Array.isArray(v)||v&&typeof v==='object') walk(v)
   }
@@ -261,7 +262,7 @@ test('question option and custom form are emitted, full option retained, stale c
   const fromTodo=await h.click(action(todo,'question'),null,awaitCard)
   assert.match(title(fromTodo),/提问/)
   const choice=actions(card(inbox)).find(b=>b.value?.a==='ans'&&(Array.isArray(b.value.v)?b.value.v:[b.value.v]).includes(longOption))
-  assert.ok(choice);assert.ok(choice.label.length<longOption.length)
+  assert.ok(choice);assert.equal(choice.label,'1. '+longOption);assert.equal(choice.style,'full-row')
   const answer=await h.click(choice.value,null,contains('已提交'))
   assert.match(content(answer),/已提交/)
   const form=await h.click(action(inbox,'custom'),null,awaitCard);assert.equal(card(form).schema,'2.0')
@@ -442,4 +443,50 @@ test('generated report is a single-column private summary card, with safe naviga
   assert.equal((await denied.gateway.notifySummary({...definition,to:denied.originalBinding()})).state,'unknown');assert.equal(denied.sent.length,1)
   assert.equal((await denied.gateway.notifySummary({...definition,to:denied.originalBinding(),stillValid:()=>false})).state,'scope')
   assert.equal(denied.sent.length,1)
+})
+
+test('long answer rows: each full literal label and its distinctive tail live inside its own callback, exact second option reaches the child',async t=>{
+  const h=await make(t)
+  const common='一项需要在窄屏完整阅读、绝不能仅凭开头选择的测试方案。'.repeat(3)
+  const labels=[common+'甲🌙',common+'乙🧭','https://example.invalid/'+'route'.repeat(15)+'?v=QA']
+  h.d.snapshot.inbox[0].questions[0].options=labels.map((label,i)=>({label,description:'说明 '+i}))
+  const packet=await h.msg('待答',null,awaitCard)
+  const receiver=packet.find(p=>p.tag==='interactive')
+  assert.equal(receiver.type,'open_id');assert.equal(receiver.to,OWNER)
+  const rows=receiver.json.elements.filter(e=>e.tag==='interactive_container')
+  assert.equal(rows.length,3)
+  for(const [i,row] of rows.entries()){
+    assert.equal(row.width,'fill');assert.equal(row.height,'auto');assert.equal(row.has_border,true)
+    assert.equal(row.elements.length,1)
+    const text=row.elements[0].text
+    assert.equal(text.tag,'plain_text');assert.equal(text.lines,undefined)
+    assert.equal(text.content.replaceAll('\u200b',''),(i+1)+'. '+labels[i]+'\n说明 '+i)
+    const behavior=row.behaviors[0]
+    assert.equal(behavior.type,'callback');assert.deepEqual(behavior.value,{a:'ans',s:FOCUS,c:'qa-q',q:'q-first',v:[labels[i]]})
+  }
+  const select=rows[1].behaviors[0].value
+  h.cb(select,{who:'ou_unrelated'});h.cb(select,{chat:FOREIGN});await delay(15)
+  assert.ok(!h.calls.some(call=>call.op==='answer'))
+  await h.click(select,null,contains('已提交'))
+  assert.deepEqual(h.calls.filter(c=>c.op==='answer').map(c=>c.body),[{sessionId:FOCUS,callId:'qa-q',answers:[{id:'q-first',selected:[labels[1]]}]}])
+})
+
+test('question choices fit per wire page without replaying other pages; short choices keep original native buttons',async t=>{
+  const h=await make(t)
+  const q=h.d.snapshot.inbox[0].questions[0]
+  q.options=[{label:'甲'},{label:'乙'}]
+  const short=card(await h.msg('待答',null,awaitCard))
+  assert.equal(short.elements.some(e=>e.tag==='interactive_container'),false)
+  assert.deepEqual(actions(short).filter(a=>a.value?.a==='ans').map(a=>a.label),['答 甲','答 乙'])
+  q.options=Array.from({length:23},(_,i)=>({label:'跨页选项'+('雪'.repeat(100))+i}))
+  let page=await h.msg('待答',null,awaitCard)
+  const seen=[]
+  for(let i=0;i<12;i++){
+    const rows=card(page).elements.filter(e=>e.tag==='interactive_container')
+    seen.push(...rows.map(r=>r.behaviors[0].value.v[0]))
+    const next=actions(card(page)).find(a=>a.value?.a==='page'&&a.value.page===i+1)
+    if(!next)break
+    page=await h.click(next.value,null,awaitCard)
+  }
+  assert.deepEqual(seen,q.options.map(o=>o.label))
 })

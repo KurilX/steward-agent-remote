@@ -227,7 +227,7 @@ test('0.7.1 总管家提示词：无可用助手时拒接长任务并引导新�
   assert.match(stewardPromptFor({ stewardId: null }), /总管家/)
 })
 
-test('0.7.1 飞书：长选项按钮改序号且回传完整标签，提问卡正文不折叠', () => {
+test('0.7.1 飞书：长选项整行可点，显示并回传完整标签，提问卡不折叠', () => {
   const longA = 'D:\\Program Files\\Projects\\work'
   const longB = 'E:\\Very Long Path\\Another Workspace Directory'
   const hit = {
@@ -240,28 +240,24 @@ test('0.7.1 飞书：长选项按钮改序号且回传完整标签，提问卡�
   const buttons = buildQuestionButtons('s-1', hit)
   const ans = buttons.filter((b) => b.value.a === 'ans')
   assert.equal(ans.length, 2)
-  assert.equal(ans[0].label, '答 1', '超长路径用序号按钮')
-  assert.equal(ans[1].label, '答 2')
+  assert.equal(ans[0].label, '答 '+longA)
+  assert.equal(ans[1].label, '答 '+longB)
   assert.deepEqual(ans[0].value.v, [longA], '按钮值仍回传完整标签')
   assert.deepEqual(ans[1].value.v, [longB])
 
   const cards = buildQuestionCards({ sessionId: 's-1', sessionName: '总管家', hit })
   const body = cards[0].elements.find((e) => e.tag === 'markdown').content
-  assert.ok(body.includes(longA), '正文应完整列出第一个路径')
-  assert.ok(body.includes(longB), '正文应完整列出第二个路径')
-  assert.ok(body.includes('1. ') && body.includes('2. '), '正文选项带序号')
+  assert.ok(!body.includes(longA), '选项正文不重复')
 
   const compact = compactCard(cards[0])
   assert.equal(compact._kind, undefined, '内部标记不进入卡片 JSON')
   assert.equal(compact.elements.some((e) => e.tag === 'collapsible_panel'), false, '提问卡不折叠选项')
-  assert.ok(compact.elements.some((e) => e.tag === 'markdown' && e.content.includes(longA)))
-  const actionTexts = compact.elements.filter((e) => e.tag === 'action').flatMap((e) => e.actions).map((b) => b.text.content)
-  assert.ok(actionTexts.includes('答 1'))
-  assert.ok(actionTexts.includes('答 2'))
-
-  // 详情卡片的选项按钮也用同一规则，且不会超过按钮上限
+  const choices=compact.elements.filter(e=>e.tag==='interactive_container')
+  assert.deepEqual(choices.map(e=>e.elements[0].text.content),['1. '+longA,'2. '+longB])
+  assert.deepEqual(choices.map(e=>e.behaviors[0].value.v[0]),[longA,longB])
+  assert.equal(compact._optionRows,undefined)
   const detailButtons = buildDetailButtons({ sessionId: 's-1', attention: [hit] })
-  assert.ok(detailButtons.some((b) => b.label === '答 1' && b.value.a === 'ans'))
+  assert.ok(detailButtons.some((b) => b.label === '答 '+longA && b.value.a === 'ans'))
 })
 
 test('0.7.1 飞书：按钮超长文案带省略号而不是静默截半', () => {

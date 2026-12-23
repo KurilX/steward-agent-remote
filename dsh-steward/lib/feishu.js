@@ -304,6 +304,21 @@ export function buildCards({ title, subtitle, template, parts, buttons, maxBytes
   if (subtitle && cards.length > 0) {
     cards[0] = [{ tag: 'markdown', content: String(subtitle).slice(0, 400) }, ...cards[0]]
   }
+  // Choice pages carry their own rows (and only those rows); never replicate the
+  // last page's answers or silently keep just the first four when the budget is full.
+  if (buttonList.some(needsOptionRow)) {
+    const rows = buttonList.filter(b => b.value?.a === 'ans').map(optionRow)
+    const controls = makeActionRows(buttonList.filter(b => b.value?.a !== 'ans'))
+    for (const row of rows) {
+      const page = cards.at(-1)
+      if (page.length && (page.length >= 12 || bytesOf([...page, row, ...controls], headerOf(0, 1)) > Math.min(10500, maxBytes / 2))) cards.push([row])
+      else page.push(row)
+    }
+    return cards.map((elements, index) => ({
+      config: { wide_screen_mode: true }, header: headerOf(index, cards.length),
+      elements: [...elements, ...controls], _kind: 'question', _optionRows: true,
+    }))
+  }
   // 按钮只挂在最后一张卡片；按钮组也做体量检查，放不下就不挂按钮（正文优先）
   const last = cards[cards.length - 1]
   const withButtons = buttonList.length > 0 ? [...last, ...makeActionRows(buttonList)] : last
@@ -358,6 +373,7 @@ export function compactCard(card) {
     else elements.push(panel('更多操作与会话', actions.slice(visibleRows)))
   }
   const out = { ...card, elements }
+  delete out._optionRows
   delete out._kind
   return out
 }
@@ -370,6 +386,10 @@ export function cardsPlainText(cards) {
     if (title) lines.push(`【${title}】`)
     for (const element of Array.isArray(card?.elements) ? card.elements : []) {
       if (element?.tag === 'markdown' && typeof element.content === 'string') lines.push(element.content)
+      if (element?.tag === 'interactive_container') {
+        const b=element.behaviors?.[0]?.value, label=b?.v?.[0], displayed=element.elements?.[0]?.text?.content
+        if(typeof label==='string' && typeof displayed==='string')lines.push(displayed.replaceAll('\u200b',''))
+      }
     }
   }
   return lines.join('\n\n')
@@ -831,20 +851,20 @@ function outlineBlock(outline) {
   return `**项目提纲**\n${text}`
 }
 
-function questionBodyLines(hit) {
+function questionBodyLines(hit, showOptions = true) {
   const lines = []
   if (hit?.text) lines.push(String(hit.text))
   for (const q of Array.isArray(hit?.questions) ? hit.questions : []) {
     const opts = Array.isArray(q.options) ? q.options.map((o, i) => `${i + 1}. ${o.label}${o.description ? `（${o.description}）` : ''}`) : []
     lines.push(`· ${q.question}`)
-    if (opts.length > 0) lines.push(opts.join('\n'))
+    if (showOptions && opts.length > 0) lines.push(opts.join('\n'))
     if (q.multiSelect) lines.push('（可多选：序号用逗号分隔，或直接回复文字）')
   }
   return lines
 }
 
 /** 待答提问段落（详情卡片与主动推送共用）。 */
-export function renderQuestionParts({ hit, sessionId, sessionName } = {}) {
+export function renderQuestionParts({ hit, sessionId, sessionName, showOptions = true } = {}) {
   if (!hit || hit.kind !== 'question') return []
   const lines = [`**待你回答** · ${hit.callId}`]
   if (sessionId) {
@@ -852,17 +872,37 @@ export function renderQuestionParts({ hit, sessionId, sessionName } = {}) {
     lines.push(`会话：${label}`)
   }
   if(hit.context) lines.push('**背景**\n'+hit.context)
-  lines.push(...questionBodyLines(hit))
+  lines.push(...questionBodyLines(hit, showOptions))
   if (hit.state === 'open') lines.push('模型还在跑、提问尚未挂起：现在点选/回复会先记下，等挂起后自动提交。')
   lines.push(`回复：答 ${sessionId || '<会话>'} ${hit.callId} <答案>（多题用 | 分隔）`)
   return lines
 }
 
-/** 选项按钮文案：短选项保留「答 <标签>」，长选项改用正文序号，完整标签仍随按钮值回传。 */
-function answerOptionLabel(label, index) {
-  const full = `答 ${label}`
-  // 飞书按钮文字上限 30 字；长路径等选项改用正文里的序号，完整标签仍随按钮值回传。
-  return full.length <= 30 ? full : `答 ${index}`
+// A native Feishu button is single-line. Use an entire bordered, clickable plain-text
+// row for long choices; the documented v1 interactive_container works from client 7.4.
+// https://open.feishu.cn/document/feishu-cards/card-components/containers/interactive-container.md
+function needsOptionRow(b) {
+  if (b?.value?.a !== 'ans') return false
+  const s = String(b.value.v?.[0] ?? '')
+  // Reserve room for the prefix, padding and two columns on a narrow screen.
+  return /[\r\n]/.test(s) || Array.from(s).reduce((w, ch) => w + (ch.codePointAt(0) > 255 ? 2 : 1), 0) > 12
+}
+
+function optionRow(button) {
+  const label = button.value.v[0]
+  // Some clients do not break a long ASCII word/URL. Insert soft break opportunities
+  // for presentation only; the opaque callback carries the original string verbatim.
+  const wrap = text => text.replace(/[!-~]{25,}/g, token => token.match(/.{1,12}/g).join('\u200b'))
+  const text = button.optionNumber + '. ' + wrap(label) + (button.optionDescription ? '\n' + wrap(button.optionDescription) : '')
+  return { tag: 'interactive_container', width: 'fill', height: 'auto', has_border: true, border_color: 'grey',
+    corner_radius: '6px', padding: '8px 12px 8px 12px', behaviors: [{ type: 'callback', value: button.value }],
+    elements: [{ tag: 'div', text: { tag: 'plain_text', content: text } }] }
+}
+
+function answerChoice(sessionId, hit, q, option, index) {
+  const label = String(option.label)
+  return { label: '答 ' + label, style: 'primary', optionNumber: index, optionDescription: String(option.description || ''),
+    value: { a: 'ans', s: sessionId, c: hit.callId, q: q.id, v: [label] } }
 }
 
 /** 主动推送提问时的按钮：只要该提问的选项按钮；没有选项时只留查看/刷新。 */
@@ -871,16 +911,13 @@ export function buildQuestionButtons(sessionId, hit) {
   if(hit?.questions?.length!==1 || hit.questions[0]?.multiSelect) return [{label:'填写回答',style:'primary',value:{a:'custom',s:sessionId,c:hit.callId}}]
   for (const q of Array.isArray(hit?.questions) ? hit.questions : []) {
     const options = Array.isArray(q.options) ? q.options : []
+    const hasLong = options.some(o => needsOptionRow({value:{a:"ans",v:[o?.label]}}))
     for (let oi = 0; oi < options.length; oi++) {
       const option = options[oi]
       const label = String(option?.label ?? '')
       if (label.trim() === '') continue
-      if (buttons.length >= 16) break
-      buttons.push({
-        label: answerOptionLabel(label, oi + 1),
-        style: 'primary',
-        value: { a: 'ans', s: sessionId, c: hit.callId, q: q.id, v: [label] },
-      })
+      if (!hasLong && buttons.length >= 16) break
+      buttons.push(answerChoice(sessionId, hit, q, option, oi + 1))
     }
     if (buttons.length >= 16) break
   }
@@ -892,12 +929,13 @@ export function buildQuestionButtons(sessionId, hit) {
 
 /** 待答提问主动推送卡片。 */
 export function buildQuestionCards({ sessionId, sessionName, hit }) {
-  const parts = [renderQuestionParts({ hit, sessionId, sessionName }).join('\n')]
+  const buttons = buildQuestionButtons(sessionId, hit)
+  const parts = [renderQuestionParts({ hit, sessionId, sessionName, showOptions: !buttons.some(needsOptionRow) }).join('\n')]
   return buildCards({
     title: `提问：${sessionName || sessionId}`.slice(0, 60),
     template: 'orange',
     parts,
-    buttons: buildQuestionButtons(sessionId, hit),
+    buttons,
   }).map(card => ({ ...card, _kind: 'question' }))
 }
 
@@ -942,11 +980,7 @@ export function buildDetailButtons({ sessionId, attention }) {
           const option = options[oi]
           const label = String(option?.label ?? '')
           if (label.trim() === '') continue
-          buttons.push({
-            label: answerOptionLabel(label, oi + 1),
-            style: 'primary',
-            value: { a: 'ans', s: sessionId, c: hit.callId, q: q.id, v: [label] },
-          })
+          buttons.push(answerChoice(sessionId, hit, q, option, oi + 1))
           if (buttons.length >= 18) break
         }
         if (buttons.length >= 18) break
@@ -2086,7 +2120,7 @@ export function createFeishuGateway(deps) {
 
   async function sendPage(client,chatId,cards,options,id,index) {
     const card=cards[index]
-    const actions=cards.at(-1).elements.filter(e=>e.tag==='action')
+    const actions=(card._optionRows?card:cards.at(-1)).elements.filter(e=>e.tag==='action')
     const payload=compactCard({...card,elements:[...card.elements.filter(e=>e.tag!=='action'),...actions]})
     delete payload._truncated
     if(cards.length>1) {
@@ -2110,7 +2144,7 @@ export function createFeishuGateway(deps) {
         return {count:1,fallback:false}
       }catch(err){if(!feishuCardRejected(err))throw err;cause='飞书明确拒绝卡片格式'}
     }
-    const text=cardsPlainText(cards.slice(index))
+    const text=(card._optionRows?'无法显示完整的可点选项，以下改用文字回答。\n':'')+cardsPlainText(cards.slice(index))
     const receipt=await sendPlainPage(client,chatId,text,options,0)
     if(!receipt)throw Error('飞书未确认文字是否发送；未重复发送')
     return {count:1,fallback:true,error:cause}
@@ -2711,6 +2745,8 @@ export function createFeishuGateway(deps) {
     }
     if (!value || typeof value !== 'object') return {}
     const chatId = String(data?.context?.open_chat_id ?? data?.context?.openChatId ?? cfg.boundChatId ?? '').trim()
+    // A forwarded answer card is not an authorization to answer from another chat.
+    if (value.a==='ans' && cfg.boundChatId && chatId!==cfg.boundChatId) return {}
     const ctxName = String(data?.operator?.name ?? '').trim()
     if (value.a === 'submit' || value.a==='customSubmit') {
       const text = String(data?.action?.form_value?.instruction || '').trim()
