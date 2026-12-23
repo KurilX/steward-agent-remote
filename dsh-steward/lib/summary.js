@@ -144,7 +144,7 @@ export function summaryTableMarkdown(rows) {
  * @param {string} anchorSessionId 用来解析模型的会话 id（通常是总管家）
  * @param {object[]} items [{ sessionId, display, status, modelLabel, pendingQuestions, pendingCards, queueCount, materialText, attention }]
  */
-export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, ledger, selection, outerSignal) {
+export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, ledger, selection) {
   const list = Array.isArray(items) ? items.filter((item) => item && typeof item.sessionId === 'string' && item.sessionId !== '') : []
   if (list.length === 0) throw new Error('没有可汇总的常用会话')
   const llm = resolveLlmService(ctx)
@@ -167,7 +167,7 @@ export async function summarizeSessionsWithModel(ctx, anchorSessionId, items, le
       system: SUMMARY_SYSTEM_PROMPT + (list.some(item=>item.materialText?.includes('【强制汇总】')) ? '\n当前为强制汇总。优先说明实时进度、最后活动、正在等待的操作、可能卡点和下一步，不把未结束的任务视为完成。' : ''),
       messages: [{ role: 'user', content: [{ type: 'text', text: material }] }],
       maxTokens: Math.min(8000, 400 + list.length * 850),
-      signal: outerSignal ? AbortSignal.any([outerSignal,controller.signal]) : controller.signal,
+      signal: controller.signal,
     }
     for await (const chunk of meteredStream(llm, options, ledger, anchorSessionId, '汇总')) {
       if (!chunk || typeof chunk !== 'object') continue
@@ -246,7 +246,6 @@ export async function generateSessionSummaries(ctx, targets, options = {}) {
   const materialItems = []
   const sources=list.map(row=>({...row}))
   if(options.force) await attachDescendants(ctx,sources)
-  options.signal?.throwIfAborted()
   const materials=await mapLimited(sources,async target=>{
     const events = await readEvents(ctx, target.sessionId)
     let detail = null
@@ -286,8 +285,7 @@ export async function generateSessionSummaries(ctx, targets, options = {}) {
   // 分批限制输入，任何一批失败都不覆盖上一次完整结果。
   const result = { ...selection }
   for (let i = 0; i < materialItems.length; i += 6) {
-    options.signal?.throwIfAborted()
-    const batch = await summarizeSessionsWithModel(ctx, anchorSessionId, materialItems.slice(i, i + 6), options.ledger, selection, options.signal)
+    const batch = await summarizeSessionsWithModel(ctx, anchorSessionId, materialItems.slice(i, i + 6), options.ledger, selection)
     for (const row of batch.rows) completed.set(row.sessionId, { ...row, materialKey: keys.get(row.sessionId) })
   }
   result.rows = list.map(item => completed.get(item.sessionId)).sort(activityOrder)
