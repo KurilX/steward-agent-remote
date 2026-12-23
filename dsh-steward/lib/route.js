@@ -881,6 +881,7 @@ export function createOps(deps) {
       }
 
       case 'settings.generation': {
+        if (input.kind === 'completion' && !ownerHttp) return fail('仅本机所有者可设置任务完成总结模型','steward/owner-only')
         try {
           await saveGeneration(ctx, ledger, input)
           return pass(await snapshot())
