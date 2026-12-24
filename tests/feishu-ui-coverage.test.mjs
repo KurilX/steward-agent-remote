@@ -686,3 +686,32 @@ test('question choices fit per wire page without replaying other pages; short ch
   }
   assert.deepEqual(seen,q.options.map(o=>o.label))
 })
+// Delivery is not visual acceptance. These assertions only cover the payload contract.
+const qaCompletionCopy='任务完成总结 · 合成视觉回归\n模型：测试配置\n### 完成内容\n- 已写入 **验收重点**\n- 换行、列表和 `QA-STYLE`\n\n'+('长段落保持可见。'.repeat(75))
+test('completion report sends an expanded interactive card; model status still sends text',async t=>{
+  const h=await make(t)
+  const result=await h.gateway.notifyCompletionReport(qaCompletionCopy,h.originalBinding())
+  assert.deepEqual(result,{state:'sent',fallback:false})
+  assert.equal(h.sent.length,1)
+  const p=h.sent[0]
+  assert.equal(p.tag,'interactive'); assert.equal(p.to,OWNER)
+  assert.equal(p.json.header.title.content,'任务完成总结 · 合成视觉回归')
+  const mk=p.json.elements.filter(e=>e.tag==='markdown')
+  assert.ok(mk.some(e=>e.content.includes('模型：测试配置')))
+  assert.ok(mk.some(e=>e.content.includes('- 已写入 **验收重点**')&&e.content.includes('- 换行、列表')))
+  assert.ok(!p.json.elements.some(e=>e.tag==='collapsible_panel'))
+  await h.gateway.notifyModel('独立探活完成',h.originalBinding())
+  assert.equal(h.sent.at(-1).tag,'text')
+})
+test('completion report only falls back on explicit card-format rejection; never on unknown',async t=>{
+  const rejected=await make(t,{rejectCard:true})
+  assert.deepEqual(await rejected.gateway.notifyCompletionReport(qaCompletionCopy,rejected.originalBinding()),{state:'sent',fallback:true})
+  assert.deepEqual(rejected.sent.map(x=>x.tag),['interactive','text'])
+  assert.match(rejected.sent.at(-1).json.text,/验收重点/)
+  assert.doesNotMatch(rejected.sent.at(-1).json.text,/\*\*|###|`QA-STYLE`/)
+  const unknown=await make(t,{noReceipt:'interactive'})
+  assert.equal((await unknown.gateway.notifyCompletionReport(qaCompletionCopy,unknown.originalBinding())).state,'unknown')
+  assert.deepEqual(unknown.sent.map(x=>x.tag),['interactive'])
+  assert.equal((await unknown.gateway.notifyCompletionReport(qaCompletionCopy,{...unknown.originalBinding(),chatId:'other-dm'})).state,'scope')
+  assert.equal(unknown.sent.length,1)
+})
