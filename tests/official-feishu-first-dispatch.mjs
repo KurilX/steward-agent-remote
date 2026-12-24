@@ -19,7 +19,7 @@ async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createT
  const sleep=ms=>new Promise(r=>setTimeout(r,ms))
  const until=async fn=>{for(let i=0;i<300;i++){const x=fn();if(x)return x;await sleep(35)}throw Error('Fixture condition timed out')}
  const dm='oc_first_dispatch_fixture',openId='ou_first_dispatch_fixture',appId='cli_0123456789abcdef'
- const sentinel='QA-FEISHU-FIRST-DISPATCH-OK', instruction='交给 离线助手 核对唯一验收任务，然后由助手只回 '+sentinel
+ const sentinel='QA-FEISHU-FIRST-DISPATCH-OK', helperName='管家助手 · Receipt-QA', instruction='交给 '+helperName+' 核对唯一验收任务，然后由助手只回 '+sentinel
  const brief='不读写文件，只回复 '+sentinel, fromOwner='测试已从原会话送交处理'
  let called=false,delegations=0,helperMessages=0,ownerMessages=0,coldBefore=false
  const outputs=[],workerInputs=[],toolResults=[];let hooks={}
@@ -57,7 +57,7 @@ async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createT
        assert.equal(await done,'completed');ids.push(sessionId)
      }
      const [owner,helper]=ids
-     await ledger.mutate(s=>{s.settings.stewardId=owner;s.settings.feishu={enabled:true,appId,boundOpenId:openId,boundChatId:dm,boundAt:15};s.watch[helper]={sessionId:helper,alias:'离线助手',tag:'管家助手'}})
+     await ledger.mutate(s=>{s.settings.stewardId=owner;s.settings.feishu={enabled:true,appId,boundOpenId:openId,boundChatId:dm,boundAt:15};s.watch[helper]={sessionId:helper,alias:helperName,tag:'管家助手'}})
      const orch=createOrchestration({getCtx:()=>ctx,ledger}),stop=orch.start()
      try{const config=await orch.configure(true);assert.equal(config.enabled,true)}finally{stop()}
      await fs.writeFile(file,JSON.stringify(ids));await sleep(300);return {seeded:2}

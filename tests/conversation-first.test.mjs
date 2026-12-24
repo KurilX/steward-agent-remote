@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {tmpdir} from 'node:os'
+import path from 'node:path'
 import {createLedgerStub,createCtxStub,createConfirmsStub} from './helpers.mjs'
 import {createOrchestration,targetOf} from '../dsh-steward/lib/orchestration.js'
 import {createOps} from '../dsh-steward/lib/route.js'
@@ -298,4 +299,82 @@ test('history keeps mixed legacy and formal records distinct, excludes wrong own
   assert.deepEqual(r.taskHistory.map(x=>x.id),['T-ok','12345678'])
   assert.equal(r.taskHistory[1].statusText,'宿主已接受');assert.doesNotMatch(JSON.stringify(r),/T-old|T-wrong|neverEcho/)
  }finally{x.stop()}
+})
+
+const receiptQaId='session-11111111-2222-4333-8444-555555555555'
+const receiptQaTitle='管家助手 · Steward-Receipt-QA-20261224'
+const receiptQaBase=path.resolve(path.parse(tmpdir()).root,'steward-isolated-fixtures')
+const receiptQaFolder=path.join(receiptQaBase,'Steward-Receipt-QA-20261224')
+const receiptQaLine='不要读取或修改文件，只原样回复 QA-RECEIPT-PROBE'
+const receiptQaInput=[
+ `请派给 ${receiptQaTitle}（工作区 ${receiptQaFolder}）：${receiptQaLine}`,
+ `请交给 ${receiptQaId}（工作区 ${receiptQaFolder.replaceAll('\\','/')}）：${receiptQaLine}`,
+ `${receiptQaId}（工作区 ${receiptQaFolder.replaceAll('\\','/')}）：${receiptQaLine}`,
+ `${receiptQaId}：${receiptQaLine}`,
+ `${receiptQaTitle}：${receiptQaLine}`
+]
+const receiptQaWatch=()=>({
+ [receiptQaId]:{sessionId:receiptQaId,tag:'管家助手',alias:receiptQaTitle},
+ b:{sessionId:'b',tag:'管家助手',alias:'备用助手'},
+ a:{sessionId:'a',tag:'管家助手',alias:'管家助手'},
+ ordinary:{sessionId:'ordinary',tag:'常用',alias:'非助手'}
+})
+test('real Feishu probe syntax: full generated helper name and full session id before workspace parentheses',async()=>{
+ for(const [i,msg] of receiptQaInput.entries()){
+  const x=f();try{
+   await x.ledger.mutate(s=>s.watch=receiptQaWatch())
+   const c=x.ctx.get('sessionController')
+   c.list=async()=>({items:[{sessionId:'root',cwd:i<3?tmpdir():receiptQaFolder},{sessionId:receiptQaId,cwd:receiptQaFolder},{sessionId:'a',cwd:receiptQaFolder},{sessionId:'b',cwd:receiptQaFolder}]})
+   await x.o.configure(true)
+   const rpc='receipt-probe-'+i
+   assert.ok((await x.owner(msg,rpc,{privateOwner:source,routingId:rpc})).ok);await x.begin(rpc)
+   assert.match((await x.o.propose({action:'delegate',goal:receiptQaLine,helper:'b'})).message,/不能擅自换人/)
+   assert.match((await x.o.propose({action:'delegate',goal:receiptQaLine,...(i%2?{helper:receiptQaId}:{})})).message,/已入队/)
+   await x.o.tick()
+   assert.deepEqual(x.calls.map(c=>c.sessionId),['root',receiptQaId])
+   assert.equal(x.o.view().jobs[0].status,'accepted')
+  }finally{x.stop()}
+ }
+})
+test('selector rejects ambiguous and conflicting names and never falls back from a wrong explicit workspace',async()=>{
+ const watch=receiptQaWatch(), no={explicit:true,only:null}
+ assert.deepEqual(targetOf(`请委托给「${receiptQaTitle}」，不要再派给备用助手。`,watch),{explicit:true,only:receiptQaId})
+ assert.deepEqual(targetOf('只是查看派发记录。',watch),{explicit:false})
+ for(const msg of [
+  `请派给 ${receiptQaTitle}，或交给备用助手。`,
+  `请派给 ${receiptQaTitle} 或 备用助手。`,
+  `请派给 ${receiptQaTitle}；不要派给 ${receiptQaTitle}。`,
+  '派给 管家助手 · 不存在（在临时工作区）',
+  '派给 ordinary（工作区）',
+  `${receiptQaId}-other（工作区）：处理中`,
+  '不要直接派给备用助手。'
+ ])assert.deepEqual(targetOf(msg,watch),no,msg)
+ const duplicate={...watch,another:{sessionId:'another',tag:'管家助手',alias:receiptQaTitle}}
+ assert.deepEqual(targetOf(receiptQaInput[0],duplicate),no)
+ const x=f();try{
+  await x.ledger.mutate(s=>s.watch=watch)
+  const c=x.ctx.get('sessionController')
+  c.list=async()=>({items:[{sessionId:'root',cwd:tmpdir()},{sessionId:receiptQaId,cwd:receiptQaFolder},{sessionId:'b',cwd:path.join(receiptQaBase,'wrong-project')}]})
+  await x.o.configure(true)
+  const wrong=`派给 ${receiptQaId}（工作区 ${path.join(receiptQaBase,'wrong-project').replaceAll('\\','/')}）：${receiptQaLine}`
+  assert.ok((await x.owner(wrong,'wrong-location',{privateOwner:source,routingId:'wrong-location'})).ok)
+  await x.begin('wrong-location')
+  assert.match((await x.o.propose({action:'delegate',goal:receiptQaLine})).message,/已入队/)
+  await x.o.tick()
+  assert.equal(x.o.view().jobs[0].status,'waiting')
+  assert.match(x.o.view().jobs[0].detail,/工作区/)
+  assert.deepEqual(x.calls.map(c=>c.sessionId),['root'])
+ }finally{x.stop()}
+})
+
+test('an exact helper selector does not bypass the existing personal-directory privacy guard',async()=>{
+ const x=f();try{
+   await x.ledger.mutate(s=>s.watch=receiptQaWatch())
+   await x.o.configure(true)
+   const text=`派给 ${receiptQaId}（工作区 C:/Users/synthetic-test-owner/receipt-fixture）：${receiptQaLine}`
+   assert.equal(targetOf(text,receiptQaWatch()).only,receiptQaId)
+   assert.ok((await x.owner(text,'sensitive-workspace')).ok);await x.begin('sensitive-workspace')
+   assert.match((await x.o.propose({action:'delegate',goal:receiptQaLine})).message,/敏感数据/)
+   assert.deepEqual(x.calls.map(c=>c.sessionId),['root'])
+  }finally{x.stop()}
 })

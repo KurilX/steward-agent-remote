@@ -46,3 +46,9 @@ node --test tests/conversation-first.test.mjs tests/cold-helper-dispatch.test.mj
 | R4 | 验证卡片格式拒收、未知回执、绑定变化。若真实平台不支持安全造错，运行下列夹具，不假报真机通过 | 只有明确拒绝卡片格式才使用可读文字回退；无 message ID 或超时不重复发送结果，不标记平台已接收，不在新绑定上发送；派发状态不受显示方式影响。 |
 
 **自动回归（无真实飞书）：** `node --test tests/conversation-first.test.mjs tests/feishu-ui-coverage.test.mjs tests/cold-helper-dispatch.test.mjs tests/feishu.test.mjs tests/feishu-summary-card.test.mjs`。另可运行 `node tests/official-feishu-first-dispatch.mjs "<DeepSeek Harness.exe>"`。后者使用全新的隔离 DSH 配置、真实宿主派发及模拟的模型与飞书接口；不改现有用户配置，不可代替 R1/R2 视觉验收。
+
+### 2026-12-24：新版网页验证与专用助手试验
+
+- **R1 真实飞书通过（候选 `ab00ebb`）：** 已绑定的飞书网页私聊发送 `/tasks`。三项以同一张原生卡片中的三个独立区块显示，状态、原因和回报可见；无 `PRE`、无字面 `**`。没有把查看旧结果记成新的回传验收。
+- **R2 首轮真实派发未执行：** 新建专用测试助手后，飞书按完整登记名称查询可以唯一定位；自然语言指定默认带空格的全名或 `ID（工作区…）` 时，旧提取器把完整目标截断或把括号吃进 ID，被任务工具拒绝，无实际投递。新用例以合成路径覆盖全名、ID + 括号和只写 ID（不发工作区）。个人目录路径仍可被隐私守卫拒绝；不要发送此类路径，也不要关闭脱敏。重新真机验收需要使用与总管家相同的已登记工作区（只写完整 ID），或明确指定不包含个人目录名的专用空工作区。
+- **清理：** 验收后从绑定私聊用 `移除 <测试助手的完整 sessionId>` 取消该测试助手常用登记，核对回显的会话名；不删除 DSH 会话、不删文件、不更改正式助手或飞书绑定。

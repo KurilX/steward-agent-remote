@@ -24,12 +24,50 @@ const same=(s,b)=>!b||!!(s.feishu?.enabled&&s.feishu.boundOpenId===b.openId&&s.f
 function exactWorkspace(input,cwd){if(typeof cwd!=='string'||!cwd)return false;const at=norm(input),needle=norm(cwd),i=at.indexOf(needle);if(i<0)return false;const end=i+needle.length;return (i===0||/[\s（("'“‘：:，]/.test(at[i-1]))&&(end===at.length||/[\s）)"'”’。；，,]/.test(at[end]))}
 const norm=s=>String(s||'').normalize('NFKC').toLowerCase().trim()
 export function targetOf(text,watch){
- const m=norm(text).match(/(?:交给|派给|转给|指派给|派发给|委托给|让)\s*[「“"']?([^\s，。；！？：、」”"'|]{1,80})/);if(!m)return {explicit:false}
- const candidates=Object.values(watch||{}).filter(e=>e.tag==='管家助手')
- const exact=candidates.filter(e=>[e.alias,e.sessionId].some(n=>n&&m[1]===norm(n)))
- let hits=exact.length?exact:candidates.filter(e=>e.alias&&m[1].startsWith(norm(e.alias)))
- if(!hits.length&&/^[a-z](?:$|去|来|查|做|处理)/.test(m[1]))hits=candidates.filter(e=>norm(e.alias).endsWith(m[1][0]))
- return {explicit:!!hits.length||!m[0].startsWith('让')||/助手/.test(m[1])||/^[a-z](?:$|去|来|做|查|处理)/.test(m[1]),only:hits.length===1?hits[0].sessionId:null}
+ const input=norm(text)
+ const candidates=Object.values(watch||{}).filter(e=>e.tag==='管家助手'&&e.sessionId)
+ const ids=candidates.map(e=>({value:norm(e.sessionId),id:e.sessionId}))
+ const names=[...ids,...candidates.flatMap(e=>e.alias?[{value:norm(e.alias),id:e.sessionId}]:[])]
+ const quotePairs={'「':'」','『':'』','“':'”','‘':'’','"':'"',"'":"'"}
+ const requested=[]
+ const excluded=new Set()
+ let exclusions=false,coveredUntil=0
+ // A stated session ID with a topic/workspace separator is a selector, not a
+ // substring search in the user's brief. An unregistered ID stays unresolved.
+ const topicTail=/^\s*(?::|\(\s*工作区|$)/
+ const lead=input.match(/^(session-[a-z0-9]+(?:-[a-z0-9]+)*)(?=\s*(?::|\(\s*工作区|$))/)
+ if(lead)requested.push(ids.filter(x=>x.value===lead[1]).map(x=>x.id))
+ else {
+   const topic=names.filter(x=>x.value&&input.startsWith(x.value)&&topicTail.test(input.slice(x.value.length)))
+   if(topic.length){const len=Math.max(...topic.map(x=>x.value.length));requested.push([...new Set(topic.filter(x=>x.value.length===len).map(x=>x.id))]);coveredUntil=len}
+ }
+ const markers=/(?:交给|指派给|派发给|派给|转给|委托给|让)\s*/g
+ for(const m of input.matchAll(markers)){
+   if(m.index<coveredUntil)continue
+   const start=m.index+m[0].length,rest=input.slice(start)
+   const closing=quotePairs[rest[0]],end=closing?rest.indexOf(closing,1):-1
+   const direct=closing?(end>0?rest.slice(1,end):''):rest
+   const hits=names.filter(x=>x.value&&(closing?x.value===direct:direct.startsWith(x.value)&&
+       (!direct[x.value.length]||/[\s(),.!?;:、。|]/.test(direct[x.value.length]))&&
+       !direct.slice(x.value.length).trimStart().startsWith('·')))
+   // Compare whole names (including spaces), not just the first token. If
+   // two registrations share a name they remain ambiguous; distinct longer
+   // names win over a shorter alias at the same position.
+   const len=Math.max(0,...hits.map(x=>x.value.length))
+   let exact=[...new Set(hits.filter(x=>x.value.length===len).map(x=>x.id))]
+   const token=direct.match(/^[^\s(),.!?;:、。|]+/)?.[0]||''
+   const shorthand=/^[a-z](?:$|去|来|查|做|处理)/.test(token)
+   if(!exact.length&&!closing&&shorthand)exact=candidates.filter(e=>norm(e.alias).endsWith(token[0])).map(e=>e.sessionId)
+   if(!exact.length&&m[0].startsWith('让')&&!/助手|session-/.test(token)&&!shorthand)continue
+   coveredUntil=start+(closing&&end>0?end+1:len)
+   if(/(?:不(?:要|必|用|能|得|允许)|别|避免)(?:再|直接)?\s*$/.test(input.slice(0,m.index))){exclusions=true;for(const id of exact)excluded.add(id);continue}
+   const tail=closing&&end>0?rest.slice(end+1):rest.slice(len)
+   if(/^\s*(?:、|\/|(?:和|或|与|以及)\s*(?=[a-z「『“"']|[^\s]{0,24}助手))/.test(tail))exact=[]
+   requested.push(exact)
+ }
+ if(!requested.length)return exclusions?{explicit:true,only:null}:{explicit:false}
+ const first=requested[0][0]
+ return {explicit:true,only:first&&!excluded.has(first)&&requested.every(r=>r.length===1&&r[0]===first)?first:null}
 }
 export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,ownerRestoreMs=4500}){
  const s=()=>ledger.snapshot(), owner=()=>s().settings.stewardId
