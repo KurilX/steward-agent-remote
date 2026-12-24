@@ -12,7 +12,7 @@ import { createExportReview } from './export-review.js'
 
 import { recentChat, buildRows, buildDetail, detectAttention, attachDescendants, readEvents, readTitle, collectInteractions, readQuestionState, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
 import { editMemo, memos } from './memo.js'
-import { dispatchHistory } from './long-query.js'
+import { dispatchHistory,dispatchHistoryItems } from './long-query.js'
 import {control,createHelp,proposeHelper} from './dispatch-control.js'
 import { decisionWaitMinutes, validDecisionWait } from './decision.js'
 import { collectBoard } from './board.js'
@@ -1006,7 +1006,11 @@ export function createOps(deps) {
           if(!canSeeSession(ctx,sessionId))return fail('目标会话不在当前访问范围内','steward/out-of-scope')
           const command=control(text)
           const local=message=>pass({statusReply:true,accepted:true,message})
-          if(command?.kind==='history')return local([deps.orchestration?.history(privateOwner),dispatchHistory(ledger,sessionId)].filter(Boolean).join('\n'))
+          if(command?.kind==='history'){
+            const current=deps.orchestration?.history(privateOwner),legacy=dispatchHistoryItems(ledger,sessionId)
+            return pass({statusReply:true,accepted:true,message:[current,legacy.length?dispatchHistory(ledger,sessionId):''].filter(Boolean).join('\n')||'暂无派发记录。',
+              taskHistory:[...(deps.orchestration?.historyItems?.(privateOwner)||[]),...legacy]})
+          }
           if(command?.kind==='create'){
             if(!command.cwd)return local(createHelp)
             try{

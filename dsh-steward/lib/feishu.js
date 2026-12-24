@@ -853,6 +853,40 @@ export function looksLikeMarkdown(input) {
   return false
 }
 
+// Task metadata is trusted, assistant text is not. Keep it in native plain_text
+// nodes: structured sections rather than a single Markdown string that could
+// reinterpret a mention, link or card component in a helper's report.
+const receiptLiteral=s=>convertMarkdownTables(cleanVisibleText(s)).replace(/\r\n?/g,'\n')
+    .replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm,'').replace(/^\x60{3,}[^\n]*$/gm,'')
+    .replace(/\*\*([^*\n]+)\*\*/g,'$1').replace(/\x60([^\x60\n]+)\x60/g,'$1').trim()
+function taskHistoryCards(items){
+  const trim=(v,limit)=>{const chars=Array.from(receiptLiteral(String(v||'')));return chars.length>limit?chars.slice(0,limit-1).join('')+'…':chars.join('')}
+  const div=content=>({tag:'div',text:{tag:'plain_text',content}})
+  const pages=[],count=items.length
+  for(let start=0;start<Math.max(count,1);start+=3){
+    const elements=[]
+    for(const [i,row] of items.slice(start,start+3).entries()){
+      if(i)elements.push({tag:'hr'})
+      elements.push(div((start+i+1)+'. '+trim(row.goal||'任务',70)+'\n状态：'+trim(row.statusText,55)+' · '+trim(row.id,40)+(row.label?'\n助手：'+trim(row.label,55):'')))
+      if(row.reason)elements.push(div('说明：'+trim(row.reason,140)))
+      if(row.result)elements.push(div('助手回报：\n'+trim(row.result,180)))
+      if(row.notice)elements.push(div('通知：'+trim(row.notice,65)))
+    }
+    if(!elements.length)elements.push(div('暂无派发记录。'))
+    pages.push({config:{wide_screen_mode:true},header:{template:'blue',title:{tag:'plain_text',content:'派发记录 · '+(count?'第 '+(start+1)+'–'+Math.min(count,start+3)+' 项／共 '+count+' 项':'暂无记录')}},elements})
+  }
+  return pages
+}
+function taskReceiptPayload(receipt) {
+  const title='系统任务回执 · '+receipt.statusText
+  const meta=(receipt.goal?receiptLiteral(receipt.goal)+'\n':'')+'任务：'+receipt.id+(receipt.label?'\n助手：'+receipt.label:'')
+  const sections=[meta,...(receipt.reason?['说明：'+receipt.reason]:[]),...(receipt.result?['助手回报：\n'+receiptLiteral(receipt.result)]:[])]
+  const plain=content=>({tag:'plain_text',content})
+  return {card:{config:{wide_screen_mode:true},header:{title:plain(title),template:receipt.status==='returned'?'green':'blue'},
+    elements:sections.flatMap((s,i)=>[...(i?[{tag:'hr'}]:[]),{tag:'div',text:plain(s)}])},
+    fallback:[title,...sections].join('\n\n')}
+}
+
 function pendingText(row) {
   const parts = []
   const q = typeof row?.pendingQuestions === 'number' ? row.pendingQuestions : 0
@@ -2029,6 +2063,7 @@ export function createFeishuGateway(deps) {
     const prose = text !== '' ? text : (reason !== '' && reason !== 'completed' ? `（总管家这一轮结束了，原因：${reason}）` : '')
     const footer=deps.orchestration?.footer?.(requestId)||''
     const body=[prose,footer].filter(Boolean).join('\n\n')
+    if(!body&&deps.orchestration?.alreadyNotified?.(requestId))return
     if(entry.ownerBinding){const to=entry.ownerBinding,c=settingsOf();if(!c.enabled||to.appId!==c.appId||to.openId!==c.boundOpenId||to.chatId!==c.boundChatId||to.boundAt!==c.boundAt)return}
     if(entry.privateImageTo){
       const to=entry.privateImageTo, valid=()=>{const b=imageBinding(ledger.snapshot().settings);return b&&b.appId===to.appId&&b.openId===to.openId&&b.chatId===to.chatId&&b.boundAt===to.boundAt}
@@ -2212,12 +2247,12 @@ export function createFeishuGateway(deps) {
   async function sendPlainPage(client,chatId,text,options,start) {
     let end=start+1100
     if(/[\uD800-\uDBFF]/.test(text[end-1]||'')) end--
-    const suffix=text.length>end?'\n回复「续读 '+remember({text,start:end})+'」查看下一段':''
+    const suffix=text.length>end?'\n回复「续读 '+remember({text,start:end,...(options?.guard?{guard:options.guard}:{})})+'」查看下一段':''
     return sendRaw(client,chatId,'text',JSON.stringify({text:text.slice(start,end)+suffix}),options)
   }
 
   async function sendCards(client,chatId,cards,options) {
-    return sendPage(client,chatId,cards,options,cards.length>1?remember({cards}):null,0)
+    return sendPage(client,chatId,cards,options,cards.length>1?remember({cards,...(options?.guard?{guard:options.guard}:{})}):null,0)
   }
 
   // ── 渲染（调用面板 op）──
@@ -2592,9 +2627,10 @@ export function createFeishuGateway(deps) {
       if(item?.summaryReport||num!==undefined){
         return viewSummaryPage(id,num===undefined?0:/^[1-9]\d{0,4}$/.test(num)?Number(num)-1:-1,to)
       }
-      if(!item?.text||!samePrivateBinding(item.scope)||item.expires<Date.now())return sendText(chatId,'续读已过期，请重新请求。')
+      if(!item?.text||(item.guard&&!item.guard())||!samePrivateBinding(item.scope)||item.expires<Date.now())return sendText(chatId,'续读已过期，请重新请求。')
       const client=await withClient()
-      if(client&&samePrivateBinding(item.scope))return sendPlainPage(client,openId,item.text,{receiveIdType:'open_id'},item.start)
+      const guard=()=>samePrivateBinding(item.scope)&&(!item.guard||item.guard())
+      if(client&&guard())return sendPlainPage(client,openId,item.text,{receiveIdType:'open_id',guard},item.start)
       return
     }
     const started=performance.now(), created=Number(message.create_time), lag=Date.now()-created
@@ -2691,7 +2727,18 @@ export function createFeishuGateway(deps) {
       replyRelays.set(requestId, { chatId, ownerBinding:currentOwner, at: Date.now(), active: false, assistant: '' })
       try {
         const result=await callOp('ask', { sessionId: stewardId, text: delivery.text, mode, requestId },{privateOwner:currentOwner,routingId:ctx.messageId?'feishu:'+ctx.messageId:requestId,explicitReport:!!(delivery.expected||delivery.query)})
-        if(result?.delegation||result?.statusReply){if(result.status!=='reserved')deps.reports?.drop?.(delivery.requestId);replyRelays.delete(requestId);await reply(result.message);return}
+        if(result?.delegation||result?.statusReply){
+          if(result.status!=='reserved')deps.reports?.drop?.(delivery.requestId)
+          replyRelays.delete(requestId)
+          if(Array.isArray(result.taskHistory)){
+            const guard=()=>samePrivateBinding(currentOwner)&&(!deps.getStewardId||deps.getStewardId()===stewardId)
+            if(!guard())return
+            const client=await withClient()
+            if(client&&guard())await sendCards(client,chatId,taskHistoryCards(result.taskHistory),{guard})
+            return
+          }
+          await reply(result.message);return
+        }
       } catch (err) {
         replyRelays.delete(requestId)
         await reply(`发送失败：${cleanError(err)}`)
@@ -3065,12 +3112,13 @@ export function createFeishuGateway(deps) {
         }
         case 'page': {
           const item=pages.get(value.id)
-          if(!item?.cards || !ctx.privateContext || !samePrivateBinding(item.scope) || item.scope.openId!==ctx.openId || item.expires<Date.now() || !Number.isSafeInteger(value.page) || !item.cards[value.page]) {
+          if(!item?.cards || (item.guard&&!item.guard()) || !ctx.privateContext || !samePrivateBinding(item.scope) || item.scope.openId!==ctx.openId || item.expires<Date.now() || !Number.isSafeInteger(value.page) || !item.cards[value.page]) {
             await sendText(chatId,'页面已过期，请重新打开。')
             return
           }
           const client=await withClient()
-          if(client&&samePrivateBinding(item.scope))await sendPage(client,ctx.openId,item.cards,{receiveIdType:'open_id'},value.id,value.page)
+          const guard=()=>samePrivateBinding(item.scope)&&(!item.guard||item.guard())
+          if(client&&guard())await sendPage(client,ctx.openId,item.cards,{receiveIdType:'open_id',guard},value.id,value.page)
           return
         }
         case 'custom': {
@@ -3311,11 +3359,20 @@ export function createFeishuGateway(deps) {
         return {state:v?.code===0&&validReceiptId(v.data?.message_id)?'sent':'unknown'}
       }catch{return {state:'unknown'}}
     },
-    async notifyOrchestration(text,to){
+    async notifyOrchestration(text,to,receipt){
       const valid=()=>samePrivateBinding(to)
       if(!valid())return {state:'scope'}
       const client=await withClient();if(!client||!valid())return {state:valid()?'not-sent':'scope'}
-      try{const id=await sendRaw(client,to.openId,'text',JSON.stringify({text}),{receiveIdType:'open_id'});return {state:id?'sent':'unknown'}}catch{return {state:'unknown'}}
+      if(receipt){
+        const {card,fallback}=taskReceiptPayload(receipt)
+        try{
+          const id=await sendRaw(client,to.openId,'interactive',JSON.stringify(card),{receiveIdType:'open_id',uuid:randomUUID()})
+          return {state:validReceiptId(id)?'sent':'unknown'}
+        }catch(err){if(!feishuCardRejected(err))return {state:'unknown'}}
+        if(!valid())return {state:'scope'}
+        text=fallback
+      }
+      try{const id=await sendRaw(client,to.openId,'text',JSON.stringify({text}),{receiveIdType:'open_id',uuid:randomUUID()});return {state:validReceiptId(id)?'sent':'unknown'}}catch{return {state:'unknown'}}
     },
     async notifySummary({id,report,owner,to,stillValid}){
       if(!samePrivateBinding(to))return {state:'scope'}

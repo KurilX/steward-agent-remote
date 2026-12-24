@@ -75,7 +75,7 @@ async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createT
    const worklog=createWorklog?.({getCtx:()=>wrapped,ledger,getStewardId:()=>owner,model:async()=>{
      weeklyModelCalls++;throw Error('Verbatim worklog must not call the model')
    }})
-   const orch=createOrchestration({getCtx:()=>wrapped,ledger,send:(text,to)=>gateway.notifyOrchestration(text,to)}),stop=orch.start()
+   const orch=createOrchestration({getCtx:()=>wrapped,ledger,send:(...args)=>gateway.notifyOrchestration(...args)}),stop=orch.start()
    createTools({getCtx,ledger,getStewardId:()=>owner,orchestration:orch})
    class Client {
      async request(){return {bot:{open_id:'ou_synthetic_robot'}}}
@@ -153,15 +153,16 @@ async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createT
      }
      await inbound('fixture-first') // owner sends the first genuine conversation request just once
      await until(()=>outputs.find(p=>asText(p.data).includes(fromOwner)))
+     const receiptBody=p=>{const out=JSON.parse(p.data.content||'{}');return out.header?.title?.content==='系统任务回执 · 助手已回传'&&out.elements?.some(e=>e.text?.content==='助手回报：\n'+sentinel)}
      const blocked=toolResults.some(t=>t.includes('无法核实本轮所有者或工具守卫'))
      if(!blocked){
        await until(()=>orch.view().jobs.some(j=>j.status==='returned'))
-       await until(()=>outputs.find(p=>JSON.parse(p.data.content||'{}')?.text?.includes('助手回报：'+sentinel)))
+       await until(()=>outputs.find(receiptBody))
      }
      // SDK duplicate callback is not a second user utterance and must not create a new turn/job.
      await inbound('fixture-first');await sleep(150)
      const [j]=ledger.snapshot().orchestrationJobs||[],logical=ledger.snapshot().longQueries||[]
-     const echo=outputs.filter(p=>JSON.parse(p.data.content||'{}')?.text?.includes('助手回报：'+sentinel))
+     const echo=outputs.filter(receiptBody)
      const ownerEcho=outputs.filter(p=>asText(p.data).includes(fromOwner))
      assert.equal(delegations,1);assert.equal(ownerMessages,1)
      assert.ok(ownerEcho.every(p=>p.data.receive_id===dm&&!asText(p.data).includes(sentinel)))

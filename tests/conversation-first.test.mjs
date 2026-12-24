@@ -37,14 +37,14 @@ test('W09 enabled guarded dispatch remains separate from weekly-work commands (r
   assert.equal((await call('worklog.apply',{id:w.value.proposal})).value.state,'applied')
   assert.equal((await call('worklog.get',{key:'2030-01-07'})).value.revision,1)
 })
-function f({workers=true,ack={accepted:true},supported=true,busy=false,tempDir,worklogFactory}={}){
+function f({workers=true,ack={accepted:true},supported=true,busy=false,tempDir,worklogFactory,noticeState}={}){
  let guard,clock=Date.now(),stop,del=0,notifications=[]
  const ledger=createLedgerStub({settings:{stewardId:'root',feishu:{enabled:true,boundOpenId:'o',boundChatId:'p',appId:'app',boundAt:7}},watch:workers?{a:{sessionId:'a',tag:'管家助手',alias:'调研助手A'},b:{sessionId:'b',tag:'管家助手',alias:'执行助手B'}}:{}})
  if(tempDir)ledger.dir=tempDir
  const calls=[],controller={list:async()=>({items:['a','b','root'].map(sessionId=>({sessionId,cwd:tmpdir()}))}),state:async()=>({active:true,running:busy,queue:[],pendingInput:[]}),prompt:async req=>{calls.push(req);return req.sessionId==='root'?{accepted:true}:ack}}
  const ctx=createCtxStub({sessionController:controller,agents:{get:id=>({id})}})
  ctx.tools=supported?{guard:g=>{guard=g;return ()=>{guard=null}},checkGuards:e=>{const reason=guard?.(e);return reason?{reason}:undefined}}:{}
- const o=createOrchestration({ledger,getCtx:()=>ctx,reports:{},send:async(text,to)=>notifications.push({text,to}),now:()=>clock})
+ const o=createOrchestration({ledger,getCtx:()=>ctx,reports:{},send:async(text,to,receipt)=>{notifications.push({text,to,receipt});return noticeState?{state:noticeState}:undefined},now:()=>clock})
  stop=o.start()
  const deps={ledger,getCtx:()=>ctx,confirms:createConfirmsStub(),getStewardId:()=>ledger.state.settings.stewardId,requests:new Map(),orchestration:o}
  const worklog=worklogFactory?.(deps),ops=createOps({...deps,worklog})
@@ -261,4 +261,41 @@ test('an explicit host refusal or a different published session identity revokes
    assert.equal(x.ledger.state.orchestrationJobs,undefined)
   }finally{x.stop()}
  }
+})
+
+test('forwarded Receipt: preserve body structure once; unknown send retains truthful status, no duplicated report',async()=>{
+ for(const state of ['sent','unknown','not-sent']){
+  const x=f({noticeState:state});try{
+    await x.o.configure(true)
+    const who={privateOwner:source,routingId:'feishu:x'}
+    await x.make('交给 调研助手A 核对代码','r',who);await x.o.tick()
+    const req=x.calls.at(-1);assert.equal(req.sessionId,'a')
+    await x.ev('a','user/message',{source:{kind:'user',rpcId:req.requestId}})
+    const lines=['**测试结果**','第二段']
+    await x.ev('a','assistant/message',{message:{content:lines.map(text=>({type:'text',text}))}})
+    await x.ev('a','turn/end',{reason:{kind:'completed'},turn:1})
+    await x.ev('root','turn/end',{reason:{kind:'completed'}})
+    assert.equal(x.notifications.filter(n=>n.receipt?.status==='returned').length,1)
+    assert.equal(x.notifications.at(-1).receipt.result,lines.join('\n'))
+    assert.equal(x.o.alreadyNotified('r'),state==='sent')
+    if(state==='sent')assert.equal(x.o.footer('r'),'')
+    else {assert.match(x.o.footer('r'),/助手已回传/);assert.doesNotMatch(x.o.footer('r'),/第二段/)}
+    const history=(await x.owner('/tasks','s',who)).value
+    assert.equal(history.taskHistory.length,1);assert.equal(history.taskHistory[0].result,lines.join('\n'))
+    assert.doesNotMatch(history.message,/暂无派发记录/);assert.match(x.ledger.state.orchestrationReceipts.root.text,/测试结果\*\*\n第二段/)
+  }finally{x.stop()}
+ }
+})
+test('history keeps mixed legacy and formal records distinct, excludes wrong owner, old binding and duplicate strict lease',async()=>{
+ const x=f();try{
+  await x.ledger.mutate(s=>{
+    const j={id:'T-ok',owner:'root',status:'returned',goal:'现在的任务',result:'done',to:source}
+    s.orchestrationJobs=[j,{...j,id:'T-old',to:{...source,boundAt:4}},{...j,id:'T-wrong',owner:'different'}]
+    const l={id:'old-12345678',owner:'root',status:'queued',label:'旧助手'}
+    s.longQueries=[l,{...l,id:'neverEcho',strictReceipt:true}]
+  })
+  const r=(await x.owner('查看派发记录','s',{privateOwner:source,routingId:'s'})).value
+  assert.deepEqual(r.taskHistory.map(x=>x.id),['T-ok','12345678'])
+  assert.equal(r.taskHistory[1].statusText,'宿主已接受');assert.doesNotMatch(JSON.stringify(r),/T-old|T-wrong|neverEcho/)
+ }finally{x.stop()}
 })
