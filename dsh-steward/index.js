@@ -8,6 +8,7 @@ import { createImageRelay } from './lib/image-relay.js'
 import { createReports } from './lib/report-delivery.js'
 import { createSupervisorModels } from './lib/supervisor-models.js'
 import { createLedger } from './lib/ledger.js'
+import { createWorklog } from './lib/worklog.js'
 import { createConfirmStore } from './lib/confirm.js'
 import { createTools } from './lib/tools.js'
 import { createRoute, createOps } from './lib/route.js'
@@ -73,6 +74,7 @@ export function apply(ctx, config) {
 
   // ── 0.4.0：飞书分享通道（全局一个；面板与工具共用）──
   // 它调用面板 op 时走 opsRef.handle（由面板 route 的 createOps 填充），保证与面板同一套逻辑。
+  const worklog = createWorklog({ledger,getCtx,getStewardId})
   const switches = createSwitches({getCtx,ledger,logger})
   ctx.effect(()=>switches.start(),'steward: model queue')
   const revisions = new Map()
@@ -89,7 +91,7 @@ export function apply(ctx, config) {
   const feishu = createFeishuGateway({
     orchestration,
     reports,models,images,getStewardId,perfStats,
-    managedQuestions:true,
+    managedQuestions:true,worklog,
     getCtx,
     ledger,
     logger,
@@ -136,6 +138,7 @@ export function apply(ctx, config) {
       }
       for(const off of [offError,offReportTool,offNativeReport])if(typeof off==='function')off()
       images.dispose()
+      worklog.dispose()
       feishu.dispose()
     }
   }, 'steward: feishu gateway')
@@ -165,7 +168,7 @@ export function apply(ctx, config) {
 
   // HTTP、飞书和 Typert 共用相同的只读快照与游标；所有者标记仍逐请求校验。
   const panelDeps = { perfStats,planner,getCtx,ledger,confirms,getStewardId,logger,feishu,opsRef,
-    switches,inbox,revisions,liveText,requests,reports,models,images,orchestration,
+    switches,inbox,revisions,liveText,requests,reports,models,images,orchestration,worklog,
     renderOverview:(rows,options)=>renderOverview(rows,{...options,ctx}) }
   const ops = createOps(panelDeps)
   ctx.effect(() => createRoute({...panelDeps,ops})(), 'steward: panel route')

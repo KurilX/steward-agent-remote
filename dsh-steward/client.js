@@ -977,6 +977,7 @@ window.__ModuleLoader__.load({
     // ───────────────────────────── 样式 ─────────────────────────────
 
     const CSS = [
+      '.stw-week{max-width:940px;margin:0 auto;width:100%;display:grid;grid-template-columns:minmax(0,1fr);box-sizing:border-box;color:var(--stw-cr-ink);line-height:1.55}.stw-week :where(h3,p,ol){margin:0}.stw-week :where(label,article,section,div){min-width:0}.stw-week-box{border:1px solid var(--stw-cr-line);border-radius:10px;background:var(--stw-cr-surface);padding:clamp(9px,2cqw,15px);display:grid;gap:9px;min-width:0}.stw-week-box[open]{display:block}.stw-week-box[open]>ol{margin-block-start:8px;padding-inline-start:22px}.stw-week-row{display:flex;gap:6px 8px;align-items:center;flex-wrap:wrap;min-width:0}.stw-week-row>:is(small,strong){overflow-wrap:anywhere}.stw-week-box :is(label,.stw-textarea,.stw-select){display:block;width:100%;min-width:0;max-width:100%;box-sizing:border-box}.stw-week-box .stw-textarea{margin-top:4px;resize:vertical}.stw-week-item{border-top:1px solid var(--stw-cr-line);padding-top:8px;display:grid;gap:6px}.stw-week-text,.stw-week-diff p,.stw-week-status{white-space:pre-wrap;overflow-wrap:anywhere}.stw-week-status:empty{display:none}.stw-week-status [role=alert]{color:var(--stw-cr-amber)}.stw-week-tag{border-radius:99px;padding:2px 7px;font-size:11px;background:var(--stw-cr-tint);color:var(--stw-cr-accent)}.stw-week-groups,.stw-week-diff{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:8px;align-items:start}.stw-week-diff>div{border:1px solid var(--stw-cr-line);padding:8px;border-radius:6px}.stw-week-diff>div:last-child{background:var(--stw-cr-soft)}.stw-week-diff p{margin:4px 0}.stw-week .stw-btn{min-height:38px}.stw-week small{font-size:12px}.stw-week-nav{margin:0 auto 8px;max-width:940px;display:flex;gap:6px;flex-wrap:wrap}.stw-week-nav .stw-btn[aria-pressed=true]{color:var(--stw-cr-accent);background:var(--stw-cr-tint);border-color:var(--stw-cr-accent)}',
       "\n.stw-cruise-page .stw-generation-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));min-width:0}\n.stw-cruise-page .stw-generation-row{min-width:0;max-width:100%;border-color:var(--stw-cr-line);background:var(--stw-cr-surface)}\n.stw-cruise-page .stw-cruise-completion{width:100%;padding:10px;border:1px solid var(--stw-cr-line);border-inline-start:3px solid var(--stw-cr-accent);border-radius:8px;background:var(--stw-cr-surface);display:grid;grid-template-columns:minmax(0,1fr);gap:6px}\n.stw-cruise-completion>.stw-row{gap:4px 8px}\n.stw-cruise-completion>.stw-row .stw-space{display:none}\n.stw-cruise-completion-badge{background:var(--stw-cr-tint);color:var(--stw-cr-accent);border-radius:20px;padding:2px 7px;font-size:11px;line-height:1.4;max-width:100%;overflow-wrap:anywhere}\n.stw-cruise-model-ident{font:11px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}\n",
       "/* Scoped to the three Cruise pages: host drawer, summary, chat, and sidebar keep their own tokens. */\n.stw-cruise-page{color-scheme:light dark;--stw-cr-bg:light-dark(#f4f5fb,#14161e);--stw-cr-surface:light-dark(#fff,#202430);--stw-cr-ink:light-dark(#202744,#ecedff);--stw-cr-muted:light-dark(#4b536d,#b6b9cd);--stw-cr-line:light-dark(#c8cce2,#414459);--stw-cr-accent:light-dark(#4759ba,#b9c4ff);--stw-cr-tint:light-dark(#e6e9fb,#30354b);--stw-cr-amber:light-dark(#844718,#ffd486);--stw-cr-amber-bg:light-dark(#fff0d1,#4a352b);--stw-cr-soft:light-dark(#f0f1fa,#181b27);--stw-border:var(--stw-cr-line);--stw-border-soft:var(--stw-cr-line);--stw-tertiary:var(--stw-cr-muted);--stw-ink:var(--stw-cr-ink);--stw-wash:var(--stw-cr-tint);--stw-hover:var(--stw-cr-tint);--stw-active:var(--stw-cr-tint);color:var(--stw-cr-ink);background:var(--stw-cr-bg);min-width:0;align-items:stretch;gap:12px;padding:clamp(9px,2cqw,20px);overflow-wrap:anywhere}\nhtml[data-ds-theme=dark] .stw-cruise-page{color-scheme:dark}html[data-ds-theme=light] .stw-cruise-page{color-scheme:light}\n.stw-cruise-page :where(.stw-hint,.stw-cruise-head p,small){color:var(--stw-cr-muted)}\n.stw-cruise-head{min-width:0;border:1px solid var(--stw-cr-line);border-radius:12px;padding:13px clamp(10px,3cqw,19px);background:var(--stw-cr-surface);box-shadow:inset 3px 0 var(--stw-cr-accent)}\n.stw-cruise-head :is(h3,p){margin:3px 0 0}.stw-cruise-head h3{font-size:clamp(17px,3cqw,23px);line-height:1.28;letter-spacing:.01em}.stw-cruise-kicker{font:700 10px/1.3 ui-monospace,monospace;letter-spacing:.17em;color:var(--stw-cr-accent)!important}\n.stw-cruise-toolbar,.stw-cruise-group,.stw-cruise-tag-tools,.stw-cruise-lane,.stw-cruise-tags>.stw-tag-section{border:1px solid var(--stw-cr-line);border-radius:9px;padding:10px;background:var(--stw-cr-surface);min-width:0}\n.stw-cruise-toolbar,.stw-cruise-group,.stw-cruise-tool,.stw-cruise-session-info,.stw-cruise-lane,.stw-cruise-tags{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;min-width:0}\n.stw-cruise-tool{padding:10px;background:var(--stw-cr-soft);border:1px solid var(--stw-cr-line);border-radius:7px;justify-items:start}\n.stw-cruise-tool :is(p,pre){margin:0;min-width:0;max-width:100%}.stw-cruise-tool>:is(.stw-settings-section,.stw-section,textarea,label){width:100%;min-width:0}\n.stw-cruise-group>.stw-section{border-radius:7px;background:var(--stw-cr-soft)}\n.stw-cruise-group-title,.stw-cruise-lane h4{font-size:13px;line-height:1.4;margin:0;color:var(--stw-cr-ink)}\n.stw-cruise-group-title{display:flex;align-items:center;gap:6px;padding-bottom:7px;border-bottom:1px solid var(--stw-cr-line)}\n.stw-cruise-group-title::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--stw-cr-accent)}\n.stw-cruise-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,255px),1fr));gap:9px;align-items:start;min-width:0}\n.stw-cruise-lane-head{display:flex;gap:6px;align-items:center;justify-content:space-between;padding:4px 3px;min-width:0}\n.stw-cruise-lane-head span{border-radius:50px;padding:2px 7px;background:var(--stw-cr-tint);color:var(--stw-cr-accent);font:700 11px/1.5 ui-monospace,monospace}\n.stw-cruise-lane[data-stw-lane=action] .stw-cruise-lane-head span{background:var(--stw-cr-amber-bg);color:var(--stw-cr-amber)}\n.stw-cruise-session{padding:6px!important;border:1px solid var(--stw-cr-line)!important;border-radius:8px!important;background:var(--stw-cr-soft)!important}\n.stw-cruise-session .stw-card{min-width:0;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px;align-items:start;background:var(--stw-cr-surface);padding:5px}\n.stw-cruise-session .stw-card>.stw-badge{grid-column:1/-1;justify-self:start}\n.stw-cruise-session .stw-card-main{min-width:0;border-radius:7px;padding:5px;overflow-wrap:anywhere}\n.stw-cruise-session .stw-card-active,.stw-cruise-session .stw-card-main:hover{background:var(--stw-cr-tint)}\n.stw-cruise-session .stw-card-top{display:flex;flex-wrap:wrap;min-width:0;gap:4px}.stw-cruise-session .stw-name{flex:1 1 64px;min-width:0;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}\n.stw-cruise-session .stw-edit-title{flex:none;min-width:34px;min-height:36px}\n.stw-cruise-session-tag,.stw-cruise-count{color:var(--stw-cr-muted);font-size:12px;min-width:0;overflow-wrap:anywhere}\n.stw-cruise-count{margin-inline-start:auto}\n.stw-cruise-session-info{padding:0 5px}.stw-cruise-session-info:not([open]),.stw-cruise-tag-tools{display:block}\n.stw-cruise-page summary{cursor:pointer;padding-block:3px;color:var(--stw-cr-accent);min-width:0;overflow-wrap:anywhere}\n.stw-cruise-page summary:focus-visible,.stw-cruise-page :is(input,select,textarea,button):focus-visible{outline:2px solid var(--stw-cr-accent);outline-offset:0}\n.stw-cruise-page .stw-btn:not(.stw-btn-danger,.stw-btn-primary,.stw-btn-warn){color:var(--stw-cr-ink);background:var(--stw-cr-surface);border-color:var(--stw-cr-line)}\n.stw-cruise-page :is(.stw-input,.stw-select,.stw-textarea){color:var(--stw-cr-ink);background:var(--stw-cr-surface);border-color:var(--stw-cr-line)}\n.stw-cruise-page :is(.stw-btn-primary,.stw-btn-primary:hover:not(:disabled)){background:var(--stw-cr-accent);color:var(--stw-cr-bg)}\n.stw-cruise-page :is(.stw-cruise-filter,.stw-cruise-view){min-height:34px;font-size:12px;padding:5px 8px}\n.stw-cruise-page .stw-btn[aria-pressed=true]:is(.stw-cruise-filter,.stw-cruise-view){color:var(--stw-cr-accent);border-color:var(--stw-cr-accent);background:var(--stw-cr-tint);font-weight:700}\n.stw-cruise-tool :is(button,input,select,textarea){min-width:0;max-width:100%}\n.stw-cruise-tool :is(button,select):not([class]){font:inherit;color:var(--stw-cr-ink);background:var(--stw-cr-surface);border:1px solid var(--stw-cr-line);border-radius:7px;padding:5px 8px}\n.stw-cruise-tool button:not([class]):disabled{opacity:.55}\n.stw-cruise-tool :is(input:not([type]),textarea){border:1px solid var(--stw-cr-line);border-radius:6px;padding:4px;color:var(--stw-cr-ink);background:var(--stw-cr-surface)}\n.stw-cruise-tool textarea,.stw-cruise-tool pre{width:100%}\n@container steward-panel (max-width:460px){.stw-cruise-page{gap:8px;padding:8px}.stw-cruise-grid{grid-template-columns:minmax(0,1fr)}.stw-cruise-count{margin-inline-start:0}.stw-cruise-group{padding:8px}.stw-cruise-tool{padding:8px}.stw-cruise-page .stw-btn[aria-pressed]{min-height:36px}}\n",
       // live 主题 token 之外的别名一律走 --stw-* 兜底（0.3：不再引用不存在的 token）
@@ -1454,6 +1455,240 @@ window.__ModuleLoader__.load({
     function localOrchestrationOwner(access) {
       return access?.mode==='owner' && access.readOnly===false && !globalThis.__DSH_LIVESHARE_VIEWER__;
     }
+    // The weekly log mounts on demand; normal polling, summary, and chat do not load its contents.
+    const WEEK_GROUPS={progress:'推进',blocked:'阻塞',next:'下一步'};
+    const worklogOpId=()=>globalThis.crypto?.randomUUID?.() || 'wl-'+Date.now()+'-'+Math.random().toString(36).slice(2);
+    const weekOffset=(date,weeks)=>new Date(Date.parse(date+'T00:00:00Z')+weeks*604800000).toISOString().slice(0,10);
+    function WeeklyWorklog({access,sid,active=true,initialWeek,initialNonce}) {
+      const allowed=localOrchestrationOwner(access);
+      const [week,setWeek]=React.useState(null),[loading,setLoading]=React.useState(true),[busy,setBusy]=React.useState(false);
+      const [notice,setNotice]=React.useState(null),[editor,setEditor]=React.useState(null),[assistant,setAssistant]=React.useState(null);
+      const [proposal,setProposal]=React.useState(null),[zone,setZone]=React.useState(''),[zoneOpen,setZoneOpen]=React.useState(false);
+      const mounted=React.useRef(false), flight=React.useRef(null), readSequence=React.useRef(0), focus=React.useRef(null);
+      const opener=React.useRef(null), seenKey=React.useRef(null), diffHeading=React.useRef(null);
+      const status=(text,error=false)=>setNotice({text,error});
+      const keep=(e)=>{if(mounted.current)status(e?.message||'请求失败，请重试。',true);};
+      const inspect=async (id,choose,guard=()=>true)=>{
+        if(!id)return;
+        try{
+          const item=await timedRead('worklog.inspect',{id},4200);
+          if(mounted.current&&guard())choose(item);
+        }catch(e){if(mounted.current&&guard())choose({id,state:'failed',message:e?.message||'无法读取该提案。可以稍后刷新。'});}
+      };
+      async function load(key,{silent=false}={}){
+        if(!allowed||globalThis.__DSH_LIVESHARE_VIEWER__)return;
+        const seq=++readSequence.current, current=()=>mounted.current&&seq===readSequence.current;
+        if(!silent)setLoading(true);
+        try{
+          const w=await timedRead('worklog.get',key?{key}:{},5500);
+          if(!current())return;
+          setWeek(w);setZone(w.settingZone);
+          if(w.proposal)void inspect(w.proposal,setProposal,current);
+          else setProposal(p=>p?.key===w.key&&['applied','rejected','stale','failed'].includes(p.state)?p:null);
+        }catch(e){if(current())keep(e);}
+        finally{if(current())setLoading(false);}
+      }
+      React.useEffect(()=>{
+        mounted.current=true;
+        return ()=>{mounted.current=false;readSequence.current++;};
+      },[]);
+      React.useEffect(()=>{
+        if(!allowed||!active)return;
+        const jump=initialNonce&&initialNonce!==seenKey.current;
+        if(jump)seenKey.current=initialNonce;
+        if(jump&&(editor||assistant)&&initialWeek&&week?.key!==initialWeek){
+          status('另一周有新请求。这里仍保留你的草稿，请先处理后再切换。');return;
+        }
+        void load(jump?initialWeek:week?.key);
+      },[allowed,active,initialNonce]);
+      const draftId=proposal?.state==='drafting'?proposal.id:null;
+      React.useEffect(()=>{
+        if(!draftId||!active||!allowed)return;
+        let cancelled=false,timer;
+        const check=async()=>{
+          if(!globalThis.document?.hidden)await inspect(draftId,p=>setProposal(old=>old?.id===draftId&&old.state==='drafting'?{...old,...p}:old),
+            ()=>!cancelled&&!globalThis.document?.hidden);
+          if(!cancelled)timer=setTimeout(check,1150);
+        };
+        timer=setTimeout(check,450);
+        return ()=>{cancelled=true;clearTimeout(timer);};
+      },[draftId,active,allowed]);
+      React.useEffect(()=>{
+        if(active&&(editor?.kind||assistant))focus.current?.focus();
+      },[editor?.kind,editor?.id,Boolean(assistant),active]);
+      React.useEffect(()=>{
+        if(active&&allowed&&proposal?.state==='pending'&&week?.key===proposal.key&&diffHeading.current){
+          diffHeading.current.focus({preventScroll:true});diffHeading.current.scrollIntoView({block:'nearest'});
+        }
+      },[active,allowed,proposal?.id,proposal?.state,week?.key]);
+      if(!allowed)return null;
+      const start=()=>{if(flight.current||loading)return false;flight.current={};setBusy(true);return true;};
+      const end=()=>{flight.current=null;if(mounted.current)setBusy(false);};
+      const restoreFocus=()=>{const el=opener.current;setTimeout(()=>{if(el?.isConnected)el.focus();else globalThis.document?.querySelector('[data-stw-week-new]')?.focus();},0);};
+      const begin=(e,item,remove=false)=>{
+        opener.current=e.currentTarget;
+        setEditor({kind:remove?'delete':item?'edit':'add',id:item?.id,text:item?.text??'',section:item?.section??'progress',rev:week.revision,key:week.key,zone:week.zone,operationId:worklogOpId()});
+        setNotice(null);
+      };
+      const enterModel=(e,item)=>{
+        opener.current=e.currentTarget;setAssistant({id:item?.id,text:'',requestId:worklogOpId()});setNotice(null);
+      };
+      const changed=patch=>setEditor(e=>({...e,...patch,operationId:worklogOpId()}));
+      const save=async()=>{
+        if(!editor||editor.stale||!start())return;
+        const draft=editor;
+        try{
+          const {kind,id,section,text}=draft;
+          const out=await timedRead('worklog.edit',{key:draft.key,baseRev:draft.rev,expectedZone:draft.zone,operationId:draft.operationId,change:{kind,id,section,text}},8000);
+          if(mounted.current){setEditor(null);await load(draft.key,{silent:true});status(out.replayed?'已找回原保存回执，没有重复修改。':kind==='delete'?'已删除。可以撤销这次操作。':'已保存。');restoreFocus();}
+        }catch(e){
+          if(mounted.current&&e?.details?.latest?.key===draft.key){
+            setWeek(w=>({...w,...e.details.latest}));setEditor(cur=>cur?.operationId===draft.operationId?{...cur,stale:true}:cur);
+          }
+          keep(e);
+        }finally{end();}
+      };
+      const undo=async()=>{
+        if(!week?.undoId||!start())return;
+        try{
+          const out=await timedRead('worklog.undo',{key:week.key,baseRev:week.revision,expectedZone:week.zone,
+            operationId:'undo:'+week.undoId+':'+week.revision,changeId:week.undoId},8000);
+          if(mounted.current){await load(week.key,{silent:true});status(out.replayed?'已找回撤销回执，没有再次撤销。':'已撤销上一笔改动。');}
+        }catch(e){keep(e);if(e?.details?.latest)setWeek(w=>({...w,...e.details.latest}));}
+        finally{end();}
+      };
+      const suggest=async()=>{
+        if(!assistant?.text.trim()||!start())return;
+        try{
+          const item=await timedRead('worklog.propose',{key:week.key,instruction:assistant.text,requestId:assistant.requestId,
+            ...(assistant.id?{entryIds:[assistant.id]}:{})},6500);
+          if(mounted.current){setProposal(item);status('已开始拟稿，原记录未改。可以回到对话继续聊。');}
+        }catch(e){
+          if(mounted.current){const matches=e?.details?.matches;status((e?.message||'没能发起提案。')+
+            (matches?.length?'\n'+matches.map((x,i)=>(i+1)+'. '+WEEK_GROUPS[x.section]+'：'+x.excerpt).join('\n'):''),true);}
+        }finally{end();}
+      };
+      const decide=async yes=>{
+        if(proposal?.state!=='pending'||!start())return;
+        try{
+          const r=await timedRead(yes?'worklog.apply':'worklog.reject',{id:proposal.id},8000);
+          if(mounted.current){setProposal(r);setAssistant(null);await load(week.key,{silent:true});status(r.replayed?'提案已处理，没有重复执行。':r.message);restoreFocus();}
+        }catch(e){
+          if(mounted.current&&['steward/worklog-conflict','steward/worklog-expired','steward/worklog-scope','steward/worklog-decided'].includes(e?.code)){
+            setProposal(p=>({...p,state:'stale',diff:null}));setAssistant(p=>p?{...p,requestId:worklogOpId()}:p);
+            await load(week.key,{silent:true});
+          }
+          keep(e);
+        }finally{end();}
+      };
+      const applyZone=async()=>{
+        if(!start())return;
+        try{
+          await timedRead('worklog.zone',{zone},8000);
+          if(mounted.current){setZoneOpen(false);await load(week?.key,{silent:true});status('工作时区已保存，不改变历史周归属。');}
+        }catch(e){keep(e);}
+        finally{end();}
+      };
+      const copy=async()=>{
+        try{
+          const lines=[week.key+' 至 '+week.end+' · '+week.zone];
+          for(const [id,label] of Object.entries(WEEK_GROUPS)){
+            const rs=week.entries.filter(x=>x.section===id);if(rs.length)lines.push('\n'+label,...rs.map(r=>'- '+r.text));
+          }
+          await globalThis.navigator.clipboard.writeText(lines.join('\n'));
+          status('已复制这周的原记录，不含修订历史。');
+        }catch{status('未复制。可以直接选中文本复制。',true);}
+      };
+      const blocked=busy||loading, dirty=!!(editor||assistant), open=!!week;
+      const nav=key=>{if(blocked||dirty)return;setNotice(null);void load(key);};
+      const button=(label,onClick,{off=false,tone='',...attrs}={})=>h('button',{type:'button',onClick,disabled:off,
+        className:'stw-btn'+(tone?' stw-btn-'+tone:''),...attrs},label);
+      const body=(value,empty)=>value?h(React.Fragment,null,h('strong',null,WEEK_GROUPS[value.section]),h('p',null,value.text)):h('p',null,empty);
+      const original=editor?.id?week?.entries.find(x=>x.id===editor.id):null;
+      const pending=proposal?.state==='pending';
+      const working=proposal?.state==='drafting';
+      return h('section',{className:'stw-week stw-cruise-page','aria-label':'本周工作'},
+        h('header',{className:'stw-cruise-head'},h('small',{className:'stw-cruise-kicker'},'WORK LOG / 私有记录'),
+          h('h3',null,'本周工作'),h('p',null,'你手写，或明确请管家代改。不自动汇总，不触发任务。')),
+        h('div',{className:'stw-week-status','aria-live':'polite','aria-atomic':'true'},
+          loading?'正在加载周记录…':notice?h('span',{role:notice.error?'alert':undefined},notice.text):null),
+        open?h(React.Fragment,null,
+          h('div',{className:'stw-week-box'},
+            h('div',{className:'stw-week-row'},h('strong',null,week.key+' 至 '+week.end),
+              h('span',{className:'stw-week-tag'},week.key===week.current?'本周':'历史周'),
+              h('small',null,week.zone+' · 版本 '+week.revision)),
+            h('div',{className:'stw-week-row'},
+              button('上周',()=>nav(weekOffset(week.key,-1)),{off:blocked||dirty||week.key<='1900-01-01'}),
+              button('本周',()=>nav(),{off:blocked||dirty||week.key===week.current}),
+              button('下周',()=>nav(weekOffset(week.key,1)),{off:blocked||dirty||week.key>=week.current}),
+              button('刷新',()=>void load(week.key),{off:blocked||dirty})),
+            h('div',{className:'stw-week-row'},
+              button('＋ 亲自记',e=>begin(e,null),{off:blocked||dirty,tone:'primary','data-stw-week-new':true}),
+              button('请管家代改',e=>enterModel(e,null),{off:blocked||dirty||working||pending||!sid}),
+              button('撤销上一笔',()=>void undo(),{off:blocked||dirty||!week.undoId}),
+              button('复制记录',()=>void copy(),{off:blocked||!week.entries.length}),
+              button('工作时区',()=>setZoneOpen(p=>!p),{off:blocked||dirty,'aria-expanded':zoneOpen})),
+            zoneOpen?h('form',{className:'stw-week-row',onSubmit:e=>{e.preventDefault();void applyZone();}},
+              h('input',{className:'stw-input',value:zone,onChange:e=>setZone(e.target.value),maxLength:100,'aria-label':'工作时区'}),
+              h('button',{className:'stw-btn stw-btn-primary',type:'submit',disabled:blocked||!zone.trim()},'保存时区'),
+              h('small',null,'例如 Asia/Shanghai。改变新周切换时间，不移动旧记录。')):null,
+            dirty?h('small',null,'切换周次前请先处理当前草稿。'):null),
+          editor?h('form',{className:'stw-week-box',onSubmit:e=>{e.preventDefault();void save();},'aria-label':'手写工作记录'},
+            h('strong',null,editor.kind==='delete'?'确认删除':editor.kind==='edit'?'编辑原记录':'添加一条记录'),
+            editor.stale?h('div',{className:'stw-week-diff'},
+              h('div',null,h('strong',null,'最新内容'),body(original,'此条已被删')),
+              h('div',null,h('strong',null,'保留的草稿'),h('p',null,editor.text)),
+              button('按最新版本重审',()=>changed({rev:week.revision,zone:week.zone,stale:false}),{off:!original&&editor.kind!=='add'})):null,
+            editor.kind==='delete'?h('p',{className:'stw-week-text'},original?.text??editor.text):h(React.Fragment,null,
+              h('label',null,'所属分类',h('select',{className:'stw-select',value:editor.section,disabled:blocked,
+                onChange:e=>changed({section:e.target.value})},Object.entries(WEEK_GROUPS).map(([id,label])=>h('option',{value:id,key:id},label)))),
+              h('label',null,'工作正文',h('textarea',{className:'stw-textarea',ref:focus,rows:4,value:editor.text,maxLength:4000,disabled:blocked,
+                onChange:e=>changed({text:e.target.value}),placeholder:'记录已经做的事、卡点或下一步。'})),
+              h('small',null,Array.from(editor.text).length+' / 2000 字')),
+            h('div',{className:'stw-week-row'},
+              h('button',{className:'stw-btn '+(editor.kind==='delete'?'stw-btn-warn':'stw-btn-primary'),type:'submit',
+                ref:editor.kind==='delete'?focus:null,disabled:blocked||editor.stale||
+                  (editor.kind!=='delete'&&(!editor.text.trim()||Array.from(editor.text).length>2000))},editor.kind==='delete'?'确认删除':'保存记录'),
+              button('取消手写',()=>{setEditor(null);setNotice(null);restoreFocus();},{off:blocked}))):null,
+          assistant&&!pending?h('form',{className:'stw-week-box',onSubmit:e=>{e.preventDefault();void suggest();},'aria-label':'请管家代改'},
+            h('strong',null,'让管家拟出差异'),
+            h('small',null,'只会把下方指令和明确选中的条目交给当前管家模型；不读完整聊天、其他周或本机文件。'),
+            assistant.id?body(week.entries.find(x=>x.id===assistant.id),'原条目已不在本周'):null,
+            h('label',null,'代改指令',h('textarea',{className:'stw-textarea',ref:focus,rows:3,value:assistant.text,maxLength:2600,disabled:blocked||working||pending,
+              placeholder:'帮我加一条：已完成 3 轮回归。或把「待复测」改成……',
+              onChange:e=>setAssistant(p=>({...p,text:e.target.value,requestId:worklogOpId()}))})),
+            h('div',{className:'stw-week-row'},
+              h('button',{className:'stw-btn stw-btn-primary',type:'submit',disabled:blocked||working||pending||!assistant.text.trim()},'生成差异'),
+              button('收起草稿',()=>{setAssistant(null);restoreFocus();},{off:blocked}))):null,
+          proposal&&proposal.key===week.key?h('section',{className:'stw-week-box','aria-label':'管家代改差异'},
+            h('strong',pending?{tabIndex:-1,ref:diffHeading}:null,'管家代改 · '+(working?'正在拟稿':pending?'等待确认':proposal.state==='applied'?'已写入':proposal.state==='rejected'?'已放弃':'请重新检查')),
+            working?h('small',null,'等待管家返回。尚未修改原记录。'):proposal.message?h('p',null,proposal.message):null,
+            pending?h(React.Fragment,null,h('small',null,'基于版本 '+proposal.baseRev+'。记录有变化时旧差异不会覆盖。'),
+              proposal.diff.map((x,i)=>h('div',{className:'stw-week-diff',key:x.id||i},
+                h('div',null,h('small',null,'改前'),h('div',null,body(x.before,'无（拟新增）'))),
+                h('div',null,h('small',null,'改后'),h('div',null,body(x.after,'移除此条记录'))))),
+              h('div',{className:'stw-week-row'},
+                button('确认写入',()=>void decide(true),{tone:'primary',off:blocked||!!editor}),
+                button('放弃提案',()=>void decide(false),{off:blocked}))):null):null,
+          h('div',{className:'stw-week-groups'},Object.entries(WEEK_GROUPS).map(([id,label])=>{
+            const entries=week.entries.filter(x=>x.section===id);
+            return h('section',{key:id,className:'stw-week-box','aria-label':label},
+              h('div',{className:'stw-week-row'},h('strong',null,label),h('span',{className:'stw-week-tag'},entries.length)),
+              entries.length? entries.map((r,i)=>h('article',{className:'stw-week-item',key:r.id},
+                h('p',{className:'stw-week-text'},r.text),
+                h('div',{className:'stw-week-row'},h('small',null,(r.by==='assistant'?'总管家代改（已确认）':'本人编辑')+
+                  ' · '+new Date(r.updatedAt).toLocaleString('zh-CN',{timeZone:week.zone,hour12:false,month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})),
+                  button('编辑',e=>begin(e,r),{off:blocked||dirty,'aria-label':'编辑'+label+'第'+(i+1)+'条'}),
+                  button('删除',e=>begin(e,r,true),{off:blocked||dirty,'aria-label':'删除'+label+'第'+(i+1)+'条'}),
+                  button('请管家改',e=>enterModel(e,r),{off:blocked||dirty||working||pending||!sid,'aria-label':'请管家改'+label+'第'+(i+1)+'条'})))):
+                h('small',null,'暂无记录。'));
+          })),
+          week.history?.length?h('details',{className:'stw-week-box'},h('summary',null,'最近修改 · '+week.history.length),
+            h('ol',null,week.history.map(r=>h('li',{key:r.id},'版本 '+r.revision+' · '+(r.kind==='undo'?'撤销':r.kind==='proposal'?'确认代改':'手写')+
+              ' · '+(r.channel==='dm'?'飞书本人私聊':'本机面板')+' · '+r.count+' 条 · '+new Date(r.at).toLocaleString('zh-CN',{timeZone:week.zone}))))):null
+        ):!loading?button('重试读取',()=>void load(initialWeek)):null);
+    }
+
     function OwnerOrchestration({sid,access,compact,t}) {
       const [view,setView]=React.useState(null), [working,setWorking]=React.useState(false), [note,setNote]=React.useState('');
       const active=React.useRef(false), flight=React.useRef(null), controller=React.useRef(null);
@@ -1583,7 +1818,7 @@ window.__ModuleLoader__.load({
       // 旧记录批量归档只使用宿主 owner-only HTTP，不走 viewer 可见的 Typert Remote。
       const ownerMemoArchive=op==='memo' && ['archive.preview','archive','archive.restore'].includes(body?.action);
       const ownerCompletionModel = op === 'settings.generation' && body?.kind === 'completion';
-      if (rpc && !ownerMemoArchive && !ownerCompletionModel && op!=='settings.patrol' && op!=='diagnostics' && op!=='owner.ask' && op!=='session.confirm' && !op.startsWith('supervisor.')) {
+      if (rpc && !ownerMemoArchive && !ownerCompletionModel && !op.startsWith('worklog.') && op!=='settings.patrol' && op!=='diagnostics' && op!=='owner.ask' && op!=='session.confirm' && !op.startsWith('supervisor.')) {
         let result;
         try {
           result = await rpc.call('/api', 'steward/call', { args: { request } }, signal);
@@ -4090,6 +4325,17 @@ window.__ModuleLoader__.load({
               }catch(err){if(aliveRef.current)setNotice({tone:'error',text:errorMessage(err)})}
               finally{busyRef.current=false;if(aliveRef.current)setBusy(false)}return;
             }
+            if(/^(?:\/worklog(?=$|[\s：:])|本周记录(?=$|[\s：:]))/iu.test(text.trim())){
+              try {
+                if(!localOrchestrationOwner(accessRef.current))throw Error('本周工作只在本机面板开放。');
+                const result=await timedRead('owner.ask',{sessionId,text,mode,requestId:worklogOpId()},6500);
+                if(aliveRef.current){setWorklogLink({key:result.worklogKey});setNotice({tone:'success',text:result.message});setAskText(prev=>prev===text?'':prev);}
+              }catch(err){if(aliveRef.current){
+                const matches=err?.details?.matches;
+                setNotice({tone:'error',text:(err?.message||'没有创建提案。')+(matches?.length?' '+matches.map((x,i)=>(i+1)+'. '+WEEK_GROUPS[x.section]+'：'+x.excerpt).join('；'):'')});
+              }}finally{busyRef.current=false;if(aliveRef.current)setBusy(false);}
+              return;
+            }
             // 0.3.8：用户发送消息时强制滚到底部（即使之前正在中间阅读）
             chatForceRef.current = true;
             chatStickRef.current = true;
@@ -5934,6 +6180,11 @@ window.__ModuleLoader__.load({
           const [cruiseQuery,setCruiseQuery] = React.useState('');
           const [cruiseFilter,setCruiseFilter] = React.useState('all');
           const [cruiseView,setCruiseView] = React.useState('status');
+          const [planMode,setPlanMode]=React.useState('agenda'), [worklogMounted,setWorklogMounted]=React.useState(false),
+            [worklogLink,setWorklogLink]=React.useState(null), [worklogJump,setWorklogJump]=React.useState(null);
+          const openWorklog=(link=null)=>{
+            setWorklogMounted(true);setPlanMode('worklog');setTab('plan');if(link)setWorklogJump({key:link.key,nonce:worklogOpId()});
+          };
 
           const renderUsage = (usage) => {
             if (!usage?.length) return h('span',{className:'stw-hint'},'暂无用量记录');
@@ -6417,12 +6668,19 @@ window.__ModuleLoader__.load({
             tabPanel('summary', 'stw-summary-page', renderSummaryPage()),
             tabPanel('list', 'stw-list-page', renderCruiseList()),
             tabPanel('chat', 'stw-chat-page', selected !== null
-              ? renderDetail()
+              ? h(React.Fragment,null,worklogLink&&localOrchestrationOwner(access)?h('div',{className:'stw-week-nav'},
+                  h('button',{type:'button',className:'stw-btn',onClick:()=>{openWorklog(worklogLink);setWorklogLink(null);}},'打开本周工作')):null,renderDetail())
               : h('div', { className: 'stw-tab-empty' },
                   h('div', { className: 'stw-note' }, t('tabChatHint')),
                   h('div', { className: 'stw-row' },
                     h('button', { type: 'button', className: 'stw-btn stw-btn-primary', onClick: () => setTab('list') }, t('tabList'))))),
-            tabPanel('plan', 'stw-plan', activeTab === 'plan' ? renderPlan() : null),
+            tabPanel('plan', 'stw-plan', h(React.Fragment,null,
+              activeTab==='plan'&&localOrchestrationOwner(access)?h('nav',{className:'stw-week-nav','aria-label':'日程视图'},
+                h('button',{type:'button',className:'stw-btn','aria-pressed':planMode==='agenda',onClick:()=>setPlanMode('agenda')},'排班与时间线'),
+                h('button',{type:'button',className:'stw-btn','aria-pressed':planMode==='worklog',onClick:()=>openWorklog()},'本周工作')):null,
+              activeTab==='plan'&&(planMode!=='worklog'||!localOrchestrationOwner(access))?renderPlan():null,
+              worklogMounted&&localOrchestrationOwner(access)?h('div',{hidden:activeTab!=='plan'||planMode!=='worklog'},
+                h(WeeklyWorklog,{access,sid:stewardId,active:activeTab==='plan'&&planMode==='worklog',initialWeek:worklogJump?.key,initialNonce:worklogJump?.nonce})):null)),
             tabPanel('more', 'stw-more-panel', renderMorePage()),
             tabPanel('settings', 'stw-settings-panel', renderSessionSettings()));
 
@@ -6694,7 +6952,7 @@ window.__ModuleLoader__.load({
           call, openFollowStream, detectAccess,
           activeHeat, cruiseBuckets, cruiseMatches,
           setRuntimeCtx(ctx) { runtimeCtx = ctx; },
-          PanelApp, OwnerImages, OwnerOrchestration, orchestrationView, localOrchestrationOwner, SessionActions, StarIcon, PanelIcon, zh, en, CSS,
+          PanelApp, WeeklyWorklog, OwnerImages, OwnerOrchestration, orchestrationView, localOrchestrationOwner, SessionActions, StarIcon, PanelIcon, zh, en, CSS,
         };
       },
     };

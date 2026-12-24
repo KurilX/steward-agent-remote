@@ -22,9 +22,125 @@ import {
 } from '../dsh-steward/lib/feishu.js'
 import { createLedgerStub } from './helpers.mjs'
 
+
+// Worklog real gateway + production ops + isolated filesystem, simulated Feishu SDK (no network).
+async function weeklyFixture(t,{rejectCards=false,missingReceipt=false,model}={}){
+  const {createWorklog}=await import('../dsh-steward/lib/worklog.js')
+  const {createOps}=await import('../dsh-steward/lib/route.js')
+  const {createConfirmsStub}=await import('./helpers.mjs')
+  const fs=await import('node:fs/promises'),os=await import('node:os'),path=await import('node:path')
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'steward-weekly-feishu-'))
+  const ledger=createLedgerStub({settings:{stewardId:'weekly-test-steward'}});ledger.dir=dir
+  const credentials=makeCredentialService()
+  const ctx={get:n=>n==='credentials'?credentials:undefined}
+  const fake=makeFakeSdk({rejectCards,missingReceipt})
+  const calls=[],modelCalls=[]
+  const deps={ledger,getCtx:()=>ctx,getStewardId:()=>ledger.state.settings.stewardId,confirms:createConfirmsStub()}
+  const worklog=createWorklog({...deps,model:async args=>{
+    modelCalls.push(args.instruction)
+    if(model)return model(args)
+    return {changes:[{kind:'add',section:'progress',text:'飞书 WEEKLY-QA\n<head>**文字无自动格式**</head>'}]}
+  }})
+  const ops=createOps({...deps,worklog})
+  const gateway=createFeishuGateway({...deps,logger:{warn:msg=>calls.push(msg)},worklog,loadSdk:()=>fake.sdk,
+    handle:(op,body,scope)=>ops.handle(op,body,scope)})
+  t.after(async()=>{gateway.dispose();worklog.dispose();await fs.rm(dir,{recursive:true,force:true})})
+  await gateway.configure({appId:CRED,appSecret:'synthetic-only'})
+  await seedBinding(gateway,ledger)
+  const incoming=(text,id,{openId='ou_owner',chat='oc_chat_1',kind='p2p'}={})=>gateway._internal.handleInbound({
+    sender:{sender_id:{open_id:openId},sender_type:'user'},message:{
+      message_id:id,chat_id:chat,chat_type:kind,message_type:'text',content:JSON.stringify({text}),mentions:[{id:{open_id:'ou_bot'}}]}})
+  const click=(value,{openId='ou_owner',chat='oc_chat_1'}={})=>gateway._internal.handleCardAction({
+    operator:{open_id:openId},context:chat?{open_chat_id:chat}:{},action:{value}})
+  const sent=fake.created.sent
+  const until=async predicate=>{
+    for(let i=0;i<120;i++){const found=sent.find(predicate);if(found)return found;await wait(8)}
+    throw Error('did not receive fixture reply: '+JSON.stringify(sent.map(p=>[p.msg_type,JSON.parse(p.content).header?.title?.content??JSON.parse(p.content).text])))
+  }
+  const status=(key='2030-01-07')=>ops.handle('worklog.get',{key},{ownerHttp:true}).then(r=>r.value)
+  return {gateway,ledger,ops,incoming,click,sent,status,until,modelCalls,calls}
+}
+const weeklyKey='2030-01-07'
+const cardTitle=msg=>msg.msg_type==='interactive'?JSON.parse(msg.content).header?.title?.content:null
+const actionButtons=card=>JSON.parse(card.content).elements.filter(e=>e.tag==='action').flatMap(row=>row.actions)
+
+test('W04/M3 Feishu fake SDK: exact bound DM only, plaintext long diff, copied card and replay cannot write twice',async t=>{
+  const f=await weeklyFixture(t)
+  const text='本周记录 '+weeklyKey+'：帮我加一条合成内容'
+  await f.incoming(text,'wrong-chat',{chat:'oc_forwarded'})
+  await f.incoming(text,'wrong-id',{openId:'ou_other'})
+  await f.incoming(text,'worklog-group',{kind:'group',chat:'oc_group'})
+  assert.equal(f.modelCalls.length,0);assert.equal(f.ledger.state.settings.feishu.boundChatId,'oc_chat_1')
+  await f.incoming(text,'weekly-owner-text')
+  await f.incoming(text,'weekly-owner-text')
+  const proposal=await f.until(m=>cardTitle(m)==='本周工作 · 待确认')
+  assert.equal(proposal.receive_id,'oc_chat_1');assert.equal(f.modelCalls.length,1)
+  const body=JSON.parse(proposal.content)
+  assert.equal(body.config.enable_forward,false)
+  assert.ok(body.elements.every(e=>e.tag==='action'||e.text.tag==='plain_text'))
+  assert.ok(body.elements.some(x=>x.text?.content.includes('<head>**文字无自动格式**</head>')))
+  assert.equal((await f.status()).revision,0)
+  const buttons=actionButtons(proposal)
+  assert.deepEqual(buttons.map(x=>x.text.content),['确认写入','放弃提案'])
+  assert.ok(buttons.every(b=>Object.keys(b.value).sort().join()===['a','apply','id'].join()))
+  await f.click(buttons[0].value,{chat:'oc_forwarded'})
+  await f.click(buttons[0].value,{openId:'ou_other'})
+  await f.click(buttons[0].value,{chat:null})
+  await wait(35);assert.equal((await f.status()).revision,0)
+  await f.click(buttons[0].value);await f.click(buttons[0].value)
+  const receipt=await f.until(m=>m.msg_type==='text'&&JSON.parse(m.content).text==='已写入本周工作记录。')
+  assert.equal(receipt.receive_id,'oc_chat_1')
+  await f.until(m=>m.msg_type==='text'&&JSON.parse(m.content).text.includes('没有重复操作'))
+  const week=await f.status();assert.equal(week.revision,1);assert.equal(week.history[0].channel,'dm')
+  assert.equal(week.entries[0].text,'飞书 WEEKLY-QA\n<head>**文字无自动格式**</head>')
+  await f.incoming('本周记录 '+weeklyKey+'：查看','weekly-look')
+  const view=await f.until(m=>cardTitle(m)==='本周工作 · 记录')
+  assert.ok(view.content.includes('WEEKLY-QA'))
+})
+
+test('W04/M3 private cards use an isolated week, binding change and forwarded contexts reject old approvals',async t=>{
+  const f=await weeklyFixture(t)
+  const edit='本周记录 '+weeklyKey+'：帮我加一条合成内容'
+  await f.incoming(edit,'qa-rebind-first')
+  const old=await f.until(m=>cardTitle(m)==='本周工作 · 待确认')
+  await f.ledger.mutate(x=>{x.settings.feishu.boundAt='2030-02-01T00:00:00Z'})
+  await f.click(actionButtons(old)[0].value)
+  await f.until(m=>m.msg_type==='text'&&JSON.parse(m.content).text.includes('提案已过期'))
+  assert.equal((await f.status()).revision,0)
+  assert.equal((await f.status('2030-01-14')).revision,0)
+  await f.incoming(edit,'qa-rebind-second')
+  const fresh=await f.until(m=>cardTitle(m)==='本周工作 · 待确认'&&m!==old)
+  await f.click(actionButtons(fresh)[1].value)
+  await f.until(m=>m.msg_type==='text'&&JSON.parse(m.content).text.includes('已放弃'))
+  assert.equal((await f.status()).revision,0)
+})
+
+test('W07/M3 unsupported card explicitly refuses to offer alternate confirmation; opaque transport result is not resent',async t=>{
+  const long='🧵段'.repeat(968)+'\n结束原文'
+  const f=await weeklyFixture(t,{rejectCards:true,model:async()=>({changes:[{kind:'add',section:'next',text:long}]})})
+  await f.incoming('本周记录 '+weeklyKey+'：帮我加一条长文本','qa-rejected-card')
+  const rejected=await f.until(m=>m.msg_type==='text'&&JSON.parse(m.content).text.includes('这次不提供确认入口'))
+  assert.ok(!rejected.content.includes('段'))
+  const attempt=f.sent.find(m=>cardTitle(m)==='本周工作 · 待确认')
+  assert.ok(attempt.content.includes('结束原文'));assert.ok(Buffer.byteLength(attempt.content)<24000)
+  const elements=JSON.parse(attempt.content).elements
+  const parts=elements.slice(elements.findIndex(x=>x.text?.content==='下一步')+1,-1).map(x=>x.text.content)
+  assert.equal(parts.join(''),long)
+  assert.equal((await f.status()).revision,0)
+  const g=await weeklyFixture(t,{missingReceipt:true})
+  await g.incoming('本周记录 '+weeklyKey+'：帮我加一条回归','qa-unknown-receipt')
+  await g.until(m=>cardTitle(m)==='本周工作 · 待确认')
+  await wait(40)
+  assert.equal(g.sent.filter(m=>cardTitle(m)==='本周工作 · 待确认').length,1)
+  assert.ok(!g.sent.some(m=>m.content.includes('已写入')))
+  assert.equal((await g.status()).revision,0)
+})
+
+
 // ───────────── 纯函数 ─────────────
 
 test('0.4.0 飞书：parseCommand 识别面板类指令与参数', () => {
+  assert.deepEqual(parseCommand('本周记录 2030-01-07：查看'), { cmd: 'worklog', args: [{key:'2030-01-07',instruction:'查看'}] })
   assert.deepEqual(parseCommand('面板'), { cmd: 'panel', args: [] })
   assert.deepEqual(parseCommand('刷新'), { cmd: 'panel', args: [] })
   assert.deepEqual(parseCommand('列表'), { cmd: 'list', args: [] })

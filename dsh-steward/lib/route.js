@@ -1,6 +1,8 @@
 import {queueSummary,summaryState} from './summary-work.js'
 import {setMaxListeners} from 'node:events'
 import { parseReport } from './report-delivery.js'
+import {isWorklogView, worklogArguments} from './worklog.js'
+import {WorklogError} from './worklog-store.js'
 import { singleRead, deadline, createReadLanes } from './perf-read.js'
 import { createExportReview } from './export-review.js'
 // dsh-steward / lib/route.js
@@ -556,7 +558,7 @@ export function createOps(deps) {
     }
   }
 
-  async function handle(op, body, {ownerHttp=false,privateOwner=null,routingId='',explicitReport=false} = {}) {
+  async function handle(op, body, {ownerHttp=false,privateOwner=null,routingId='',explicitReport=false,worklogDm=false} = {}) {
     const ctx = getCtx()
     const input = body && typeof body === 'object' ? body : {}
     const isOwnerCall=()=>{
@@ -564,6 +566,16 @@ export function createOps(deps) {
       return ownerHttp || (!!privateOwner && bound?.enabled!==false && !!bound?.boundOpenId && !!bound.boundChatId && privateOwner.openId===bound.boundOpenId && privateOwner.chatId===bound.boundChatId && privateOwner.appId===bound.appId && privateOwner.boundAt===bound.boundAt)
     }
     const ownerCall=isOwnerCall()
+    const worklogCall=async(action,args,scope,requestId)=>{
+      if(!deps.worklog)return fail('本周工作暂不可用','steward/worklog-unavailable')
+      try{return pass(await deps.worklog.handle(action,args,scope,requestId))}
+      catch(err){return err instanceof WorklogError?fail(err.message,err.code,err.details):fail('本周工作操作失败，请稍后重试。','steward/worklog-internal')}
+    }
+    if(typeof op==='string'&&op.startsWith('worklog.')){
+      if(ownerHttp)return worklogCall(op,input,{channel:'panel'},input.requestId)
+      if(worklogDm&&ownerCall&&privateOwner)return worklogCall(op,input,{channel:'dm',binding:privateOwner},routingId)
+      return fail('本周工作是私有记录，不通过共享或模型工具开放。','steward/owner-only')
+    }
 
     switch (op) {
       case 'snapshot':
@@ -604,6 +616,14 @@ export function createOps(deps) {
         }catch(err){return fail(err.message)}
       case 'owner.ask': {
         if(!ownerHttp)return fail('仅本机所有者可以操作','steward/owner-only')
+        const weekRequest=worklogArguments(input.text)
+        if(weekRequest){
+          if(!getStewardId()||String(input.sessionId)!==getStewardId())return fail('请在总管家自己的对话或日程 → 本周工作操作，不会把这条指令转发给子会话。','steward/worklog-scope')
+          if(!weekRequest.instruction||isWorklogView(weekRequest.instruction))
+            return pass({worklog:true,worklogKey:weekRequest.key??null,message:'请在日程 → 本周工作查看。没有生成汇总。'})
+          const res=await worklogCall('worklog.propose',weekRequest,{channel:'panel'},input.requestId)
+          return res.ok?pass({worklog:true,worklogKey:res.value.key,message:res.value.message}):res
+        }
         if(String(input.sessionId)===getStewardId() && /^\/models(?:\s|$)/i.test(String(input.text||'').trim()))return handle('supervisor.models',{key:String(input.text).trim().slice(7).trim()},{ownerHttp:true})
         try{
           const original=String(input.text??'')
