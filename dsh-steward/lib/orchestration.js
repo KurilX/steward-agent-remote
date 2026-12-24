@@ -23,6 +23,22 @@ const format=entry=>{const j=visible(entry);return j.id+' · '+labels[j.status]+
 const same=(s,b)=>!b||!!(s.feishu?.enabled&&s.feishu.boundOpenId===b.openId&&s.feishu.boundChatId===b.chatId&&s.feishu.boundAt===b.boundAt&&s.feishu.appId===b.appId)
 function exactWorkspace(input,cwd){if(typeof cwd!=='string'||!cwd)return false;const at=norm(input),needle=norm(cwd),i=at.indexOf(needle);if(i<0)return false;const end=i+needle.length;return (i===0||/[\s（("'“‘：:，]/.test(at[i-1]))&&(end===at.length||/[\s）)"'”’。；，,]/.test(at[end]))}
 const norm=s=>String(s||'').normalize('NFKC').toLowerCase().trim()
+// Chat text is never the task status authority. Keep independent answers and
+// questions from a mixed dispatch turn, but not status narration or a replay of
+// the helper's result. Ordinary non-dispatch chat never passes through this filter.
+function supplementalReply(prose,j){
+ const result=receiptText(j.result||'').toLowerCase()
+ const lifecycle=/(?:已经?|刚刚?|现已|正在|尚未|仍在|开始|等待|稍等|稍候|排队|回传|接单|入队|派发|正在处理|执行中|进行中|完成后|结束后|状态待核实|交给|转交给|指派|委托|(?:任务|助手).{0,15}(?:处理中|跑起来|动手|开工|接手|工作中|收尾|处理好了)|稍后.{0,12}(?:回复|通知|告知)|\b(?:dispatch(?:ed|ing)?|queued|running|in progress|started|completed|finished|waiting|on it|handed off)\b)/i
+ const heading=/^\s*(?:[*#【\[]*\s*)?(?:任务进度|派发状态|系统任务回执|进度同步|任务状态|progress update)\s*[:：】\]*]*\s*$/i
+ // Generic aspect markers alone ("已经支持中文") are not a task status.
+ const concrete=/(?:进度|助手|任务|派发|执行|转交|受理|接单|交给|安排|提交|处理|回传|接手|动手|开工|开跑|运行|跑起来|完成|结束|通知|告知|排队|派给|入队|等待|稍等|稍候|working|helper|task|dispatch|delegat|queued|running|in progress|started|completed|finished|waiting|on it|handed off)/i
+ return receiptText(prose).split(/\n+/).map(line=>{
+   if(heading.test(line))return ''
+   // Split independently meaningful sentences, not identifiers or file paths.
+   return (line.match(/[^。！？!?]+[。！？!?]*|[。！？!?]+/g)||[])
+     .filter(part=>{const t=part.trim();return t&&!(lifecycle.test(t)&&concrete.test(t))&&!(result&&result.includes(t.replace(/[。.!！?？]+$/,'').toLowerCase()))}).join('').trim()
+ }).filter(Boolean).join('\n')
+}
 export function targetOf(text,watch){
  const input=norm(text)
  const candidates=Object.values(watch||{}).filter(e=>e.tag==='管家助手'&&e.sessionId)
@@ -94,12 +110,14 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
  }
  // Only the RPC which actually acted on a bound task uses the canonical reply.
  // A normal follow-up, /tasks or unrelated conversation keeps its own prose.
- function deliverTaskReply(rpc,emit){
+ function deliverTaskReply(rpc,emit,prose=''){
    const j=footers.get(rpc);if(!j||typeof j!=='object')return null
    const at=j.at,status=j.status,reason=j.reason,version=j.version
    return ordered(j.id,async()=>{
      const valid=()=>current(j)&&j.at===at&&j.status===status&&j.reason===reason&&j.version===version&&!sent(j)
-     if(valid())await emit(statusLine(j),valid)
+     const extra=current(j)?supplementalReply(prose,j):''
+     if(extra)await emit(extra,()=>current(j),true)
+     if(valid())await emit(statusLine(j),valid,false)
    })
  }
  const svc=n=>{try{return getCtx().get(n)}catch{return null}}
@@ -201,7 +219,7 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
    t.job=id;if(t.rpc){originRpcs.set(j,t.rpc);reports?.bindTask?.(t.rpc,id)}kick();return {message:format(j)}
  }
  const kick=()=>{const h=setTimeout(()=>void tick().catch(()=>{}),0);h.unref?.()}
- async function update(j,next,reason='',extra={}){
+ async function update(j,next,reason='',extra={},background=false){
   // Late controller failures or repeated child events cannot reopen a terminal job.
   if(final(j))return
   const previous=visible(j)
@@ -241,25 +259,27 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
     await ledger.mutate(()=>{if(valid()&&j.notified===signature)j.noticeState=['sent','not-sent','scope'].includes(outcome?.state)?outcome.state:'unknown'})
   })
   // Attach a rejection handler even if an earlier network send holds the lane.
+  if(background){flush.catch(()=>{});await persisted;return}
   await Promise.all([persisted,flush])
  }
  async function reconcile(j){
+   const updateInBackground=(next,reason,extra)=>update(j,next,reason,extra,true)
    const r=(s().longQueries||[]).find(k=>k.id===j.rpc&&k.owner===j.owner)
-   if(!r){if(j.status==='sending'&&!held.has(j.id))await update(j,'unknown','没有可核实的投递记录。');return}
+   if(!r){if(j.status==='sending'&&!held.has(j.id))await updateInBackground('unknown','没有可核实的投递记录。');return}
    const meta={helper:r.helper||null,label:plain(r.label||'').slice(0,60)}
-   if(r.status==='reserved'){if(!held.has(j.id)&&j.status==='sending'&&now()-j.at>10000)await update(j,'unknown','按原命令号等待核实。',meta);return}
-   if(r.status==='queued'&&['sending','unknown'].includes(j.status))await update(j,'accepted','',meta)
-   else if(r.status==='unknown'&&j.status!=='running')await update(j,'unknown','不会重发或换人。',meta)
-   else if(r.status==='returned'&&!final(j))await update(j,'returned','',meta)
-   else if(r.status==='ended'&&!final(j))await update(j,'ended','未核实正常回传。',meta)
+   if(r.status==='reserved'){if(!held.has(j.id)&&j.status==='sending'&&now()-j.at>10000)await updateInBackground('unknown','按原命令号等待核实。',meta);return}
+   if(r.status==='queued'&&['sending','unknown'].includes(j.status))await updateInBackground('accepted','',meta)
+   else if(r.status==='unknown'&&j.status!=='running')await updateInBackground('unknown','不会重发或换人。',meta)
+   else if(r.status==='returned'&&!final(j))await updateInBackground('returned','',meta)
+   else if(r.status==='ended'&&!final(j))await updateInBackground('ended','未核实正常回传。',meta)
    else if(r.status==='waiting'&&j.status==='sending'){
     // A proven workspace mismatch cannot be resolved by waiting for this
     // pinned assistant to become idle. Never switch targets or infer scope.
     if(r.reasonCode==='workspace'&&j.only){
-      await update(j,'refused','指定助手不在本次任务的本地工作区，未投递。请带上目标工作区的绝对路径重新发送，或改选同工作区的助手。',meta)
+      await updateInBackground('refused','指定助手不在本次任务的本地工作区，未投递。请带上目标工作区的绝对路径重新发送，或改选同工作区的助手。',meta)
     }else if(retryableWait(r)){
-     j.nextAt=now()+Math.min(90000,5000*2**Math.min(5,j.attempt));await update(j,'waiting',reasons[r.reasonCode],meta)
-    }else await update(j,'refused',reasons[r.reasonCode]||'授权检查未通过。',meta)
+     j.nextAt=now()+Math.min(90000,5000*2**Math.min(5,j.attempt));await updateInBackground('waiting',reasons[r.reasonCode],meta)
+    }else await updateInBackground('refused',reasons[r.reasonCode]||'授权检查未通过。',meta)
    }
  }
  async function tick(){
@@ -269,7 +289,7 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
    for(const j of jobs){if(['sending','accepted','running','unknown'].includes(j.status))await reconcile(j)}
    if(!on()||!verified())return
    const j=jobs.find(x=>['pending','waiting'].includes(x.status)&&x.nextAt<=now()&&!held.has(x.id));if(!j)return
-   if(!same(s().settings,j.to)){await update(j,'refused','授权绑定已改变。');return}
+   if(!same(s().settings,j.to)){await update(j,'refused','授权绑定已改变。',{},true);return}
    held.add(j.id)
    try{
      let key;const retry=j.status==='waiting'
@@ -285,7 +305,7 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
      await dispatchLongQuery({ctx:getCtx(),ledger,owner:j.owner,text:j.goal,requestId:key,generic:true,onlyHelper:j.only,canDispatch:can,strictReceipt:true,retryWaiting:retry||j.attempt>1,scopeText:j.instruction,
       transfer:(target,id)=>reports?.handoffTask?.(j.id,target,id)})
      await reconcile(j)
-   }catch{await update(j,'unknown','无法核实接单，未重试。')}
+   }catch{await update(j,'unknown','无法核实接单，未重试。',{},true)}
    finally{held.delete(j.id)}
   }finally{busy=false}
  }

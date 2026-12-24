@@ -1696,9 +1696,9 @@ async function receiptOrderFixture(t,{intercept,refuse=false}={}){
   const {createOrchestration}=await import('../dsh-steward/lib/orchestration.js')
   const {tmpdir}=await import('node:os')
   const {createConfirmsStub}=await import('./helpers.mjs')
-  const ledger=createLedgerStub({settings:{stewardId:'root'},watch:{a:{sessionId:'a',tag:'管家助手',alias:'助手A'}}})
+  const ledger=createLedgerStub({settings:{stewardId:'root'},watch:{a:{sessionId:'a',tag:'管家助手',alias:'助手A'},b:{sessionId:'b',tag:'管家助手',alias:'助手B'}}})
   const calls=[],credentials=makeCredentialService(),fake=makeFakeSdk({intercept})
-  const ctl={list:async()=>({items:['a','root'].map(sessionId=>({sessionId,cwd:tmpdir()}))}),state:async()=>({active:true,running:false,queue:[],pendingInput:[]}),prompt:async r=>{calls.push(r);return {accepted:!(refuse&&r.sessionId==='a')}}}
+  const ctl={list:async()=>({items:['a','b','root'].map(sessionId=>({sessionId,cwd:tmpdir()}))}),state:async()=>({active:true,running:false,queue:[],pendingInput:[]}),prompt:async r=>{calls.push(r);return {accepted:!(refuse&&r.sessionId==='a')}}}
   let guard,gateway
   const services={agents:{get:id=>({id})},credentials,sessionController:ctl}
   const ctx={get:k=>services[k],tools:{guard:g=>{guard=g;return()=>{guard=null}},checkGuards:arg=>{const reason=guard?.(arg);return reason?{reason}:null}}}
@@ -1797,4 +1797,33 @@ test('FS-ORDER terminal card cannot overtake initial queue text already on the w
  await wait(6);assert.deepEqual(order,[]);assert.ok(!f.sent.some(m=>m.content.includes('系统任务回执 · 助手已回传')))
  release.resolve();await Promise.all([incoming,attempt,done,f.drain(rpc)])
  assert.deepEqual(order,['ingress','terminal'])
+})
+
+test('FS-ORDER a mixed dispatch turn keeps useful facts/clarifications without stale model progress or copied result',async t=>{
+ const f=await receiptOrderFixture(t),r=await f.begin()
+ await f.enter('a',r.helper);await f.finishHelper()
+ await f.ev('root','assistant/message',{content:'助手刚开始执行。入口在设置页。需要保留导出按钮吗？\nFINAL-RESULT-QA'})
+ await f.ev('root','turn/end',{reason:'completed'});await f.drain(r.owner)
+ const tail=f.sent.filter(m=>m.content.includes('入口在设置页'))
+ assert.equal(tail.length,1);assert.match(tail[0].content,/需要保留导出按钮吗/)
+ assert.doesNotMatch(tail[0].content,/助手刚开始执行|FINAL-RESULT-QA/)
+ assert.equal(f.sent.filter(m=>m.content.includes('FINAL-RESULT-QA')).length,1)
+})
+test('FS-ORDER one task stuck at Feishu does not block scheduling an unrelated helper', {timeout:2500},async t=>{
+ const entered=deferredNotice(),release=deferredNotice()
+ const f=await receiptOrderFixture(t,{intercept:async p=>{
+   if(p.data.msg_type==='interactive'&&p.data.content.includes('系统任务回执 · 宿主已接受')&&p.data.content.includes('助手A')){
+     entered.resolve();await release.promise
+   }
+ }})
+ try{
+  const r1=await f.begin();await entered.promise
+  await f.finishOwner()
+  await run(f.fake,f.gateway,'交给 助手B 核对另一项工作')
+  const rpc=f.calls.filter(c=>c.sessionId==='root').at(-1).requestId
+  await f.enter('root',rpc);await f.o.propose({action:'delegate',goal:'独立的验证任务',helper:'b'});await f.o.tick()
+  assert.ok(f.calls.some(c=>c.sessionId==='b'),'another job reached the host while first Feishu send is unresolved')
+  await f.finishOwner()
+  release.resolve();await Promise.all([f.drain(r1.owner),f.drain(rpc)])
+ }finally{release.resolve()}
 })

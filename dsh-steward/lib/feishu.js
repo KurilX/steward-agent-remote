@@ -2064,14 +2064,15 @@ export function createFeishuGateway(deps) {
     const prose = text !== '' ? text : (reason !== '' && reason !== 'completed' ? `（总管家这一轮结束了，原因：${reason}）` : '')
     // A linked dispatch turn is a status reply, not an independent free-text
     // announcement. Bind to its authoritative task and share the notice lane.
-    const linked=deps.orchestration?.deliverTaskReply?.(requestId,async(line,current)=>{
+    const linked=deps.orchestration?.deliverTaskReply?.(requestId,async(line,current,supplemental)=>{
       const to=entry.ownerBinding||entry.privateImageTo
       const valid=()=>!!(to&&samePrivateBinding(to)&&current())
       if(!valid())return
       if(ingressAcks.has(requestId))await ingressAcks.get(requestId).catch(()=>{})
+      if(supplemental)return sendReply(to.openId,line,{receiveIdType:'open_id',guard:valid})
       const client=await withClient();if(!client||!valid())return
       await sendRaw(client,to.openId,'text',JSON.stringify({text:line}),{receiveIdType:'open_id'})
-    })
+    },text)
     if(linked){void linked.catch(err=>logger?.warn?.('飞书任务状态回传失败：'+cleanError(err)));return}
     const footer=deps.orchestration?.footer?.(requestId)||''
     const body=[prose,footer].filter(Boolean).join('\n\n')
@@ -2137,19 +2138,20 @@ export function createFeishuGateway(deps) {
    * 可读文本，再按内容决定走互动卡片（有标题/列表/粗体等富文本）还是纯文本。
    * 卡片被拒时 sendCards 自带纯文本回退；长回复折叠展示。
    */
-  async function sendReply(chatId, rawText) {
+  async function sendReply(chatId, rawText, options) {
     const raw = cleanVisibleText(rawText)
     const rich = looksLikeMarkdown(raw) || /\n\s*\n/.test(raw)
     const body = formatReplyText(raw)
     if (body === '') return
     const client = await withClient()
     if (!client) throw new Error('飞书未连接，无法发送消息')
+    if(options?.guard&&!options.guard())return
     if (!rich && body.length <= 450) {
-      await sendText(chatId, body)
+      await sendPlainPage(client,chatId,body,options,0)
       return
     }
     const cards = buildCards({ title: '总管家回复', template: 'blue', parts: body.split(/\n(?:[ \t]*\n|(?=\*\*[^\n]+\*\*|#{1,4} |【[^】]+】))/) })
-    await sendCards(client, chatId, cards)
+    await sendCards(client, chatId, cards,options)
   }
 
   // 不连续刷屏。页码绑定当前用户，正文留在进程内，回调只携带随机句柄。
