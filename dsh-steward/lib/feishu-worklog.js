@@ -5,11 +5,8 @@ const div=content=>({tag:'div',text:{tag:'plain_text',content}})
 const button=(content,value,type='default')=>({tag:'button',text:{tag:'plain_text',content},value,type})
 const week=w=>w.key+' 至 '+w.end+' · '+w.zone
 const shell=(title,elements)=>({config:{wide_screen_mode:true,enable_forward:false},header:{template:'blue',title:{tag:'plain_text',content:title}},elements})
-const blocks=({section,text})=>[
-  div(SECTIONS[section]??'推进'),
-  // Do not use line limits or truncate the source; split long sections only for card legibility.
-  ...(text.match(/[\s\S]{1,500}/gu)||[]).map(div)
-]
+// One opaque text block preserves original line boundaries and cannot parse Markdown or mentions.
+const blocks=({section,text})=>[div(SECTIONS[section]??'推进'),div(text)]
 export function worklogWeekCard(w,pageId){
   const actions=[
     ...(w.page>0?[button('上一页',{a:'worklogPage',id:pageId,page:w.page-1})]:[]),

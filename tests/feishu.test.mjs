@@ -47,9 +47,9 @@ async function weeklyFixture(t,{rejectCards=false,missingReceipt=false,model}={}
   t.after(async()=>{gateway.dispose();worklog.dispose();await fs.rm(dir,{recursive:true,force:true})})
   await gateway.configure({appId:CRED,appSecret:'synthetic-only'})
   await seedBinding(gateway,ledger)
-  const incoming=(text,id,{openId='ou_owner',chat='oc_chat_1',kind='p2p'}={})=>gateway._internal.handleInbound({
+  const incoming=(text,id,{openId='ou_owner',chat='oc_chat_1',kind='p2p',type='text',rich=null}={})=>gateway._internal.handleInbound({
     sender:{sender_id:{open_id:openId},sender_type:'user'},message:{
-      message_id:id,chat_id:chat,chat_type:kind,message_type:'text',content:JSON.stringify({text}),mentions:[{id:{open_id:'ou_bot'}}]}})
+      message_id:id,chat_id:chat,chat_type:kind,message_type:type,content:JSON.stringify(rich??{text}),mentions:[{id:{open_id:'ou_bot'}}]}})
   const click=(value,{openId='ou_owner',chat='oc_chat_1'}={})=>gateway._internal.handleCardAction({
     operator:{open_id:openId},context:chat?{open_chat_id:chat}:{},action:{value}})
   const sent=fake.created.sent
@@ -96,6 +96,53 @@ test('W04/M3 Feishu fake SDK: exact bound DM only, plaintext long diff, copied c
   await f.incoming('本周记录 '+weeklyKey+'：查看','weekly-look')
   const view=await f.until(m=>cardTitle(m)==='本周工作 · 记录')
   assert.ok(view.content.includes('WEEKLY-QA'))
+})
+
+test('W10 Feishu SDK event: literal replacement preserves five labeled lines and formatting inside one plain block',async t=>{
+  const f=await weeklyFixture(t)
+  const old=await f.ops.handle('worklog.edit',{key:weeklyKey,baseRev:0,operationId:'literal-fs-seed-id',
+    change:{kind:'add',section:'blocked',text:'WEEKLY-QA-1445 原文'}},{ownerHttp:true})
+  assert.ok(old.ok)
+  const lines=[
+    '  第一行：WEEKLY-QA-1445 合成修改样本，无生产数据。',
+    '第二行：连续中文、0123456789 与 ASCII 标签 <QA-ONLY>。',
+    '第三行：请保留左右括号（测试）、引号「示例」、|、字面 **不加粗** 与单星号 *。  ',
+    '第四行：检查下面一行的独立尾标和按钮。字面 @_user_665 与\u00a0不换行空格。',
+    '第五行：WEEKLY-QA-LONG-END-1445  '
+  ]
+  const body=lines.join('\n')+'\n'
+  const header='本周记录 '+weeklyKey+'：把「WEEKLY-QA-1445」改成下列五行，分类不变，逐字保留换行与末尾标记：'
+  await f.incoming(header+'\n'+body,'fs-verbatim-edit')
+  const card=await f.until(m=>cardTitle(m)==='本周工作 · 待确认')
+  const content=JSON.parse(card.content)
+  const rendered=content.elements.find(e=>e.text?.content===body)
+  assert.ok(rendered,JSON.stringify(content));assert.equal(rendered.text.tag,'plain_text')
+  assert.ok(content.elements.some(e=>e.text?.content==='WEEKLY-QA-1445 原文'))
+  assert.equal(f.modelCalls.length,0)
+  let week=await f.status();assert.equal(week.revision,1)
+  await f.click(actionButtons(card)[0].value)
+  await f.until(m=>m.msg_type==='text'&&JSON.parse(m.content).text==='已写入本周工作记录。')
+  week=await f.status();assert.equal(week.revision,2);assert.equal(week.entries[0].section,'blocked');assert.equal(week.entries[0].text,body)
+  await f.incoming('本周记录 '+weeklyKey+'：查看','fs-verbatim-preview-after')
+  const actual=await f.until(m=>cardTitle(m)==='本周工作 · 记录')
+  assert.ok(JSON.parse(actual.content).elements.some(n=>n.text?.content===body))
+})
+test('W10 Feishu text-only post retains blank and styled post fails closed instead of modifying text',async t=>{
+  const f=await weeklyFixture(t)
+  const formatted={zh_cn:{title:'本周记录 '+weeklyKey+'：帮我加一条',content:[
+    [{tag:'text',text:'正文逐字记录：'}],[{tag:'text',text:'这一段还有样式信息。',style:['bold']}]
+  ]}}
+  await f.incoming('','fs-formatted-post',{type:'post',rich:formatted})
+  await f.until(m=>m.msg_type==='text'&&JSON.parse(m.content).text.includes('请用纯文本重发'))
+  assert.equal(f.modelCalls.length,0)
+  assert.equal((await f.status()).revision,0)
+  const raw={zh_cn:{title:'本周记录 '+weeklyKey+'：帮我加一条',content:[
+    [{tag:'text',text:'正文逐字记录：'}],[{tag:'text',text:'  一'},{tag:'text',text:' 与二  '}],[],[{tag:'text',text:'三：**字面**'}]
+  ]}}
+  await f.incoming('','fs-text-post',{type:'post',rich:raw})
+  const card=await f.until(m=>cardTitle(m)==='本周工作 · 待确认')
+  assert.ok(JSON.parse(card.content).elements.some(x=>x.text?.content==='  一 与二  \n\n三：**字面**'))
+  assert.equal(f.modelCalls.length,0);assert.equal((await f.status()).revision,0)
 })
 
 test('W04/M3 private cards use an isolated week, binding change and forwarded contexts reject old approvals',async t=>{

@@ -106,10 +106,21 @@ const page='<!DOCTYPE html><html data-ds-theme="light"><meta charset=utf-8><styl
     await new Promise(r=>setTimeout(r,160));await snapshot('worklog-diff-390-dark')
     await click('确认写入',area())
     await until(()=>text().includes('已写入')&&text().includes('总管家代改（已确认）'),'应用差异')
+    const one=(await op('worklog.get',{key:'2030-01-07'})).value
+    need(one.entries[0].section==='next','没保存')
+    const exact='  第一行：照原样留下标签。\n\n第三行：<QA> **字面**  \n';
+    const exactRow=[...area().querySelectorAll('article')].find(e=>e.innerText.includes('安卓已验收'))
+    await click('请管家改',exactRow)
+    input(await until(()=>area().querySelector('form textarea')),'把「安卓已验收」改成以下正文，分类不变\n正文逐字记录：\n'+exact)
+    await click('生成差异',area())
+    await until(()=>[...area().querySelectorAll('.stw-week-diff p')].some(e=>e.textContent===exact),'逐字差异包含空行、符号与边界空格')
+    need((await op('worklog.get',{key:'2030-01-07'})).value.revision===one.revision,'逐字差异未确认前不得写入')
+    await click('确认写入',area())
+    await until(()=>[...area().querySelectorAll('article p')].some(e=>e.textContent===exact),'逐字写入结果')
     const latest=(await op('worklog.get',{key:'2030-01-07'})).value
-    need(latest.entries[0].section==='next','没保存')
+    need(latest.entries[0].text===exact,'逐字正文与读回不一致')
     await click('上周',area());await until(()=>text().includes('2029-12-31')&&!text().includes('新版'),'周切换')
-    await click('本周',area());await until(()=>text().includes('安卓已验收'),'回到本周')
+    await click('本周',area());await until(()=>text().includes('照原样留下标签'),'回到本周')
     await click('＋ 亲自记',area())
     input(await until(()=>area().querySelector('form textarea')), '保留草稿')
     await op('worklog.edit',{key:latest.key,baseRev:latest.revision,operationId:'race-browser-oxide',change:{kind:'add',section:'progress',text:'外部手改'}})
@@ -176,7 +187,7 @@ try{
   const report=await Promise.race([result,new Promise((_,j)=>{timer=setTimeout(()=>j(Error('browser did not report')),45000)})])
   assert.equal(report.ok,true,JSON.stringify(report));assert.equal(report.layout.length,8);assert.equal(model.length,1)
   assert.equal(prompts.length,0);assert.ok(requests.includes('worklog.propose')&&requests.includes('worklog.apply'))
-  console.log('PASS (local Chromium + installed DSH React, isolated routes): 4 widths × light/dark, tab, focus, manual edit, undo, confirmed diff, conflict, week navigation.')
+  console.log('PASS (local Chromium + installed DSH React, isolated routes): 4 widths × light/dark, tab, focus, manual edit, undo, model/verbatim confirmed diff, conflict, week navigation.')
 }finally{
   clearTimeout(timer);worklog.dispose();ws?.close();server.closeAllConnections();server.close();child.kill()
   if(child.exitCode===null)await Promise.race([new Promise(r=>child.once('exit',r)),wait(1500)])

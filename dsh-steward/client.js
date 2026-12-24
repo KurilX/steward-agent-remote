@@ -1562,7 +1562,7 @@ window.__ModuleLoader__.load({
         try{
           const item=await timedRead('worklog.propose',{key:week.key,instruction:assistant.text,requestId:assistant.requestId,
             ...(assistant.id?{entryIds:[assistant.id]}:{})},6500);
-          if(mounted.current){setProposal(item);status('已开始拟稿，原记录未改。可以回到对话继续聊。');}
+          if(mounted.current){setProposal(item);status(item.state==='pending'?item.message:'已开始拟稿，原记录未改。可以回到对话继续聊。');}
         }catch(e){
           if(mounted.current){const matches=e?.details?.matches;status((e?.message||'没能发起提案。')+
             (matches?.length?'\n'+matches.map((x,i)=>(i+1)+'. '+WEEK_GROUPS[x.section]+'：'+x.excerpt).join('\n'):''),true);}
@@ -1655,7 +1655,7 @@ window.__ModuleLoader__.load({
             h('small',null,'只会把下方指令和明确选中的条目交给当前管家模型；不读完整聊天、其他周或本机文件。'),
             assistant.id?body(week.entries.find(x=>x.id===assistant.id),'原条目已不在本周'):null,
             h('label',null,'代改指令',h('textarea',{className:'stw-textarea',ref:focus,rows:3,value:assistant.text,maxLength:2600,disabled:blocked||working||pending,
-              placeholder:'帮我加一条：已完成 3 轮回归。或把「待复测」改成……',
+              placeholder:'帮我加一条：已完成 3 轮回归。需照原文写时，在单独一行写「正文逐字记录：」，下一行贴正文。',
               onChange:e=>setAssistant(p=>({...p,text:e.target.value,requestId:worklogOpId()}))})),
             h('div',{className:'stw-week-row'},
               h('button',{className:'stw-btn stw-btn-primary',type:'submit',disabled:blocked||working||pending||!assistant.text.trim()},'生成差异'),

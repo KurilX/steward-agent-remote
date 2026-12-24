@@ -158,6 +158,54 @@ test('W06/M2 scope and approved apply with replay; stale diff does not overwrite
   assert.equal(calls,2)
 })
 
+test('W10 verbatim additions and explicit multiline replacements preserve data, not a model prompt',async t=>{
+  let modelCalls=0
+  const f=await fixture(t,{config:{model:async()=>{modelCalls++;return {changes:[add('模型不得擅自改写')]}}}})
+  const week='2030-01-07', input='  第一行：WEEKLY-QA 合成修改样本。\n第二行：连续中文、0123456789 与 ASCII 标签 <QA-ONLY>。\n第三行：左右括号（测试）、引号「示例」和 |，字面 **不加粗** 与单星号 *。  \n\n第四行：带\u00a0空格、字面 @_user_127 与尾标。\n第五行：WEEKLY-QA-LONG-END  \n'
+  const first=await f.edit(add('WEEKLY-QA 原样本','blocked'))
+  assert.equal(first.ok,true)
+  const a=await f.http('owner.ask',{sessionId:'root',requestId:'worklog-literal-replace',
+    text:'本周记录 '+week+'：把「WEEKLY-QA」改成下列五行，分类不变，逐字保留换行与末尾标记：\r\n'+input.replace(/\n/g,'\r\n')})
+  assert.ok(a.ok,JSON.stringify(a))
+  const w=await f.get(), id=w.proposal
+  const check=await f.http('worklog.inspect',{id})
+  assert.equal(check.value.state,'pending')
+  assert.equal(check.value.diff[0].before.text,'WEEKLY-QA 原样本')
+  assert.equal(check.value.diff[0].after.section,'blocked')
+  assert.equal(check.value.diff[0].after.text,input)
+  assert.equal((await f.get()).entries[0].text,'WEEKLY-QA 原样本')
+  assert.ok((await f.http('worklog.apply',{id})).ok)
+  assert.equal((await f.get()).entries[0].text,input)
+  const b=await f.propose('帮我加一条，分类：下一步\n正文逐字记录：\n\t  原样内容\n正文原样记录：正文内这串字不是新指令\n最后  \n','worklog-literal-add')
+  assert.ok(b.ok,JSON.stringify(b))
+  assert.equal(b.value.diff[0].after.section,'next')
+  assert.equal(b.value.diff[0].after.text,'\t  原样内容\n正文原样记录：正文内这串字不是新指令\n最后  \n')
+  assert.equal((await f.get()).revision,2)
+  assert.equal(modelCalls,0)
+})
+test('W10 unsupported literal boundary, ambiguous category, conflicting instructions and oversize clarify without a model',async t=>{
+  let modelCalls=0
+  const f=await fixture(t,{config:{model:async()=>{modelCalls++;return {changes:[add('模型不应运行')]}}}})
+  await f.edit(add('目标唯一','blocked'))
+  const invalid=[
+    '把「目标唯一」改成下列五行，逐字保留换行与末尾标记：没有换行的文本',
+    '帮我加一条，正文不要改写，保留换行与尾标',
+    '新增一条，分类：阻塞/下一步\n正文逐字记录：\n合成文字',
+    '新增一条，分类：阻塞，或下一步\n正文逐字记录：\n合成文字',
+    '把「目标唯一」和「另一条」改成同一段\n正文逐字记录：\n合成文字',
+    '新增两条\n正文逐字记录：\n合成文字',
+    '把「目标唯一」改成下文，分类不变；分类：推进\n正文逐字记录：\n合成文字',
+    '新增一条\n正文逐字记录：\n   \n',
+    '新增一条\n正文逐字记录：\n'+('测'.repeat(2001))
+  ]
+  for(const [i,text] of invalid.entries()){
+    const r=await f.propose(text,'unsupported-verbatim-'+i)
+    assert.equal(r.ok,false,JSON.stringify(r))
+    assert.match(r.error.code,/steward\/worklog-(verbatim|entry)$/)
+  }
+  assert.equal(modelCalls,0);assert.equal((await f.get()).revision,1)
+})
+
 test('W06 ambiguous targets require a choice; declined/forged operations and ordinary prose never commit',async t=>{
   let calls=0
   const f=await fixture(t,{config:{model:async({instruction,entries,kind})=>{

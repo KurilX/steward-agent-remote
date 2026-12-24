@@ -6,18 +6,18 @@ import {deadline} from './perf-read.js'
 
 const TTL=15*60000, REPLAY=60*60000, N=32
 const wl=(code,message,details)=>new WorklogError(code,message,details)
-export const WORKLOG_HELP='本周记录：查看 · 本周记录：帮我加一条已完成回归 · 本周记录：把「回归」改成已完成。历史周可写「本周记录 2026-12-21：查看」。'
-export const worklogCommand=text=>/^(?:\/worklog(?=$|[\s：:])|本周记录(?=$|[\s：:]))[\s：:]*/iu.exec(String(text??'').trim())
+export const WORKLOG_HELP='本周记录：查看 · 本周记录：帮我加一条已完成回归 · 本周记录：把「回归」改成已完成。需照原文写时，用「正文逐字记录：」另起一行，再贴正文。历史周可写「本周记录 2026-12-21：查看」。'
+export const worklogCommand=text=>/^(?:\/worklog(?=$|[\s：:])|本周记录(?=$|[\s：:]))[\s：:]*/iu.exec(String(text??'').trimStart())
 export function worklogArguments(text){
-  const source=String(text??'').trim(), match=worklogCommand(source)
+  const source=String(text??'').trimStart(), match=worklogCommand(source)
   if(!match)return null
   const rest=source.slice(match[0].length)
   const week=/^(\d{4}-\d\d-\d\d)(?=$|[\s：:])[\s：:]*/.exec(rest)
-  const instruction=(week?rest.slice(week[0].length):rest).trim()
+  const instruction=week?rest.slice(week[0].length):rest
   return {key:week?.[1],instruction}
 }
 const VIEW=/^(?:查看|看|列出|打开|show|view|list)(?:本周|工作|记录|\s)*[。.!！]?$/iu
-export const isWorklogView=text=>VIEW.test(text)
+export const isWorklogView=text=>VIEW.test(String(text??'').trim())
 const isAddition=/^(?:请|麻烦|能否|可以|帮|替|给|我|在|把|本周|这周|工作|记录|里|\s){0,22}(?:新增|添加|加(?:一条)?|补(?:充)?(?:一条)?|记(?:录)?(?:下|一条)?|写(?:下|一条)?|(?:please\s+)?(?:add|record|append)\b)/iu
 const isDelete=/(?:删除|删掉|去掉|移除|去除|删去|\bdelete\b|\bremove\b)/iu
 const isEdit=/(?:修改|改[为成]|改一下|改写|替换|更新|移动|挪[到进入]|设[为成]|移到|归[到为]|(?:^|\s)(?:edit|replace|move|update)\b)/iu
@@ -40,6 +40,57 @@ function scopeEntries(week,instruction,entryIds){
     matches:rows.slice(0,5).map(r=>({id:r.id,section:r.section,excerpt:Array.from(r.text).slice(0,56).join('')})),more:rows.length>5})
   if(rows.length!==1)throw wl('target','没找到唯一的目标。请圈出正文关键词（例如「联机验收」），或在面板点某条的「请管家改」。')
   return {kind,entries:rows.map(({id,section,text})=>({id,section,text}))}
+}
+
+
+// A trusted owner may supply an exact body. This is a text boundary, not a
+// prompt convention: words after it are data, never instructions to a model.
+const QUOTED=/「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|"[^"\r\n]*"|'[^'\r\n]*'/gu
+const exactIntent=/(?:逐字|原样|照录|照抄|一字不改|原封不动|按原文|保持原(?:文|样)|不改(?:一个字|正文)|不要(?:润色|改写)|保留(?:原文|换行|字面))/u
+export function requestsVerbatim(text){return exactIntent.test(String(text??'').replace(QUOTED,''))}
+const exactGuide='逐字记录需要明确正文边界。请把「正文逐字记录：」放在独立一行，下一行开始贴正文；如要修改，请指定唯一条目。没有写入。'
+function exactBody(instruction){
+  const markers=/(?:^|[，,；;。！？!?\r\n][ \t]*)(正文逐字记录|正文原样记录|逐字保留正文|逐字保留换行与末尾标记)[ \t]*[：:]/gu
+  // Ignore a marker inside a quoted entry name; don't inspect anything as instructions after the boundary.
+  for(const m of instruction.matchAll(markers)){
+    const at=m.index+m[0].indexOf(m[1]), end=m.index+m[0].length
+    const prefix=instruction.slice(0,at)
+    const quoted=prefix.replace(QUOTED,'')
+    if(/[「『“‘]/u.test(quoted))continue
+    const raw=instruction.slice(end)
+    if(m[1]==='逐字保留换行与末尾标记'&&!/^(?:\r\n|\r|\n)/u.test(raw))continue
+    const text=raw.replace(/^(?:\r\n|\r|\n)/u,'').replace(/\r\n?/g,'\n')
+    if(!text.trim()||Array.from(text).length>2000)throw wl('entry','逐字正文须为 1–2,000 字。没有截断或提交内容。')
+    return {header:prefix.trim().replace(/[，,；;。！？!?\s]+$/u,''),text}
+  }
+  if(requestsVerbatim(instruction))throw wl('verbatim',exactGuide)
+  return null
+}
+const sectionId={推进:'progress',阻塞:'blocked',下一步:'next'}
+const uncertainMeta=/(?:分类|分组|归类|归到|归为|放到|移动到|移到|挪到)/u
+function verbatimChange(exact,week,entryIds){
+  const explicitTarget=entryIds?.length===1
+  const meaningful=exact.header|| (explicitTarget?'改一下':'新增一条')
+  const meta=meaningful.replace(QUOTED,' ')
+  const targetNames=[...meaningful.matchAll(QUOTED)]
+  const namedTarget=quote.exec(meaningful)?.slice(1).find(Boolean)
+  const marked=explicitTarget?week.entries.find(x=>x.id===entryIds[0]):null
+  if(targetNames.length>1||marked&&namedTarget&&!normalize(marked.text).includes(normalize(namedTarget)))
+    throw wl('verbatim','逐字正文只能对应一个明确条目。请保留一个目标，或让所选条目与指令一致。')
+  // A single raw block has exactly one owner-authorized destination.
+  if(notEditing.test(meaningful)||isDelete.test(meta)||/(?:[两多二三四五六七八九十]|[2-9][0-9]*)\s*条|(?:然后|同时|另外|顺便|并且).{0,8}(?:新增|添加|修改|删除|改[为成])/u.test(meta))
+    throw wl('verbatim','逐字正文每次只能新增或改写一条。请明确一条记录与它的分类；没有写入。')
+  const scope=scopeEntries(week,meaningful,entryIds)
+  const choices=[...meta.matchAll(/(?:分类|分组)?(?:归到|归为|归入|放到|移到|挪到|移入)|(?:分类|分组)\s*(?:设为|改为|调整为|为|是|[：:])/gu)]
+    .map(m=>meta.slice(m.index+m[0].length).match(/^[ \t]*(推进|阻塞|下一步)(?:[ \t]*分类)?(?=$|[\s，,；;。！？!?])/u)?.[1])
+  const unchanged=/(?:分类|分组)(?:保持)?不变|(?:保持|沿用)(?:原有|原来|原|当前)(?:分类|分组)/u.test(meta)
+  const alternative=/(?:推进|阻塞|下一步)[ 	]*(?:[，、/]|或(?:者)?|和|及)[ 	]*(?:(?:或(?:者)?|和|及)[ 	]*)?(?:推进|阻塞|下一步)/u.test(meta)
+  if(choices.some(c=>!c)||new Set(choices).size>1||alternative||unchanged&&choices.length||scope.kind==='add'&&unchanged||
+    uncertainMeta.test(meta)&&!unchanged&&!choices.length)
+    throw wl('verbatim','请明确「分类：推进 / 阻塞 / 下一步」，或编辑时写「分类不变」。逐字正文没有改写或保存。')
+  if(scope.kind!=='add'&&scope.kind!=='edit'||explicitTarget&&scope.kind==='add')throw wl('verbatim',exactGuide)
+  const row=scope.entries[0]
+  return {kind:scope.kind,...(row?{id:row.id}:{}),section:sectionId[choices[0]]??row?.section??'progress',text:exact.text}
 }
 
 export async function suggestWorklog({ctx,ledger,owner,instruction,kind,entries,week,signal,maxChanges}){
@@ -99,8 +150,9 @@ export function createWorklog({ledger,getCtx,getStewardId,now=Date.now,fsApi,mod
     const valid=()=>authorized(scope)&&getStewardId()===owner&&access(owner)
     limit()
     if(!valid())throw wl('scope','绑定或总管家已变化，未创建提案。')
-    const instruction=typeof input.instruction==='string'?input.instruction.trim():''
-    if(!instruction||Array.from(instruction).length>2600||/[\x00-\x08\x0b\x0c\x0e-\x1f\u202a-\u202e\u2066-\u2069]/u.test(instruction))
+    const raw=typeof input.instruction==='string'?input.instruction.trimStart():''
+    const instruction=requestsVerbatim(raw)?raw:raw.trim()
+    if(!instruction.trim()||Array.from(instruction).length>2600||/[\x00-\x08\x0b\x0c\x0e-\x1f\u202a-\u202e\u2066-\u2069]/u.test(instruction))
       throw wl('intent','请直接写想修改的内容（最多 2,600 字）；未发送给模型。')
     if(typeof requestId!=='string'||requestId.length<8||requestId.length>180)throw wl('request','缺少可信的请求编号，未生成提案。')
     const unique=JSON.stringify([identity,owner,requestId]), sig=JSON.stringify([input.key,instruction,input.entryIds])
@@ -109,15 +161,19 @@ export function createWorklog({ledger,getCtx,getStewardId,now=Date.now,fsApi,mod
     const week=await store.readWeek(input.key,valid)
     const already=requests.get(unique)
     if(already){if(sig!==already.sig)throw wl('replay','请求编号不能用于另一条编辑指令。');return {...already.ticket,replayed:true}}
-    if(inflight.size>=2||jobs.size>=N||requests.size>=128)throw wl('busy','暂有代改在处理，请稍后重试；手工编辑、正常对话仍可用。')
-    const allowed=scopeEntries(week,instruction,input.entryIds)
+    const exact=exactBody(instruction)
+    const literal=exact?verbatimChange(exact,week,input.entryIds):null
+    if((!literal&&inflight.size>=2)||jobs.size>=N||requests.size>=128)throw wl('busy','暂有代改在处理，请稍后重试；手工编辑、正常对话仍可用。')
+    const allowed=literal?null:scopeEntries(week,instruction,input.entryIds)
     const maxChanges=scope.channel==='dm'?1:3
-    const job={id:randomUUID(),state:'drafting',owner,scope:structuredClone(scope),identity,
+    const job={id:randomUUID(),state:literal?'pending':'drafting',owner,scope:structuredClone(scope),identity,
       week:{key:week.key,end:week.end,zone:week.zone,revision:week.revision},
       expires:now()+TTL, controller:new AbortController()}
-    const ticket={...view(job),message:'已交给总管家拟出差异，没有修改工作记录。'}
+    if(literal){job.changes=[literal];job.diff=store.preview(week,job.changes);job.message='已逐字保留正文，不调用模型。确认后才会写入。'}
+    const ticket={...view(job),message:job.message||'已交给总管家拟出差异，没有修改工作记录。'}
     jobs.set(job.id,job)
     requests.set(unique,{ticket,sig,expires:now()+REPLAY})
+    if(literal)return ticket
     inflight.add(job)
     job.done=Promise.resolve().then(async()=>{
       let run

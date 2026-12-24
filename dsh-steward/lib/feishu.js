@@ -1,6 +1,6 @@
 import {privateImageHandler,sendPrivateImage} from './feishu-images.js'
 import {imageBinding} from './image-relay.js'
-import {isWorklogView,worklogArguments,WORKLOG_HELP} from './worklog.js'
+import {isWorklogView,requestsVerbatim,worklogArguments,WORKLOG_HELP} from './worklog.js'
 import {worklogProposalCard,worklogWeekCard} from './feishu-worklog.js'
 import {buildFeishuSummaryReport,feishuSummaryCard,feishuSummaryPlain,feishuCardRejected,feishuSummaryGlance} from './feishu-summary.js'
 // dsh-steward / lib/feishu.js
@@ -520,6 +520,39 @@ export function extractMessageText(message) {
   return ''
 }
 
+// Feishu's ordinary chat cleanup rewrites mention placeholders, NBSP and
+// whitespace. For an explicit owner worklog command use the message's own
+// character stream instead, never an interpreted/trimmed chat excerpt.
+function extractWorklogMessage(message){
+  const type=message?.message_type
+  if(type!=='text'&&type!=='post')return null
+  let content=message.content
+  if(typeof content==='string'){try{content=JSON.parse(content)}catch{return null}}
+  if(!content||typeof content!=='object')return null
+  const prefix=s=>s.replace(/^(?:[ \t]*@_user_\d+[ \t]+)+/u,'')
+  if(type==='text'){
+    const text=typeof content.text==='string'?prefix(content.text):''
+    return worklogArguments(text)?{text,verbatimSafe:true}:null
+  }
+  const block=content.content?content:(content.zh_cn??content.en_us??Object.values(content)[0])
+  if(!Array.isArray(block?.content))return null
+  const rows=[]
+  let plain=true
+  for(const line of block.content){
+    if(!Array.isArray(line)){plain=false;continue}
+    let text=''
+    for(const item of line){
+      if(item?.tag!=='text'||typeof item.text!=='string'||Array.isArray(item.style)&&item.style.length||
+        item.style&&!Array.isArray(item.style)||item.href||item.url)plain=false
+      if(typeof item?.text==='string')text+=item.text
+    }
+    rows.push(text)
+  }
+  const title=typeof block.title==='string'&&block.title!==''?[block.title]:[]
+  const text=prefix([...title,...rows].join('\n'))
+  return worklogArguments(text)?{text,verbatimSafe:plain}:null
+}
+
 const STATUS_LABEL = {
   working: '在跑',
   'needs-you': '等你拍板',
@@ -557,10 +590,10 @@ const FEISHU_HELP = [
 
 /** 解析文本指令（纯函数）。 */
 export function parseCommand(rawText) {
+  const worklog=worklogArguments(rawText)
+  if(worklog)return {cmd:'worklog',args:[worklog]}
   const text = normalizeText(rawText)
   if (text === '') return { cmd: 'none', args: [] }
-  const worklog=worklogArguments(text)
-  if(worklog)return {cmd:'worklog',args:[worklog]}
   const firstMatch = text.match(/^(\S+)(?:\s+([\s\S]*))?$/)
   const head = firstMatch ? firstMatch[1] : text
   const restText = firstMatch && firstMatch[2] ? firstMatch[2].trim() : ''
@@ -2500,7 +2533,8 @@ export function createFeishuGateway(deps) {
       const addressed = mentions.some((item) => String(item?.id?.open_id ?? item?.id?.openId ?? '') === botOpenId)
       if (!addressed) return
     }
-    const text = extractMessageText(message)
+    const worklogMessage=extractWorklogMessage(message)
+    const text = worklogMessage?.text??extractMessageText(message)
     if(await imageInbound(data,gen,text))return
     if (text === '') return
     const cfg = settingsOf()
@@ -2565,7 +2599,7 @@ export function createFeishuGateway(deps) {
     }
     const started=performance.now(), created=Number(message.create_time), lag=Date.now()-created
     if(created>0 && lag>=0 && lag<86400000)deps.perfStats?.note('feishuArrivalLag',lag)
-    try{await runCommand(parsed, { openId, chatId, chatType, messageId: message.message_id })}
+    try{await runCommand(parsed, { openId, chatId, chatType, messageId: message.message_id, worklogVerbatimSafe:worklogMessage?.verbatimSafe===true })}
     finally{deps.perfStats?.note('feishuHandler',performance.now()-started)}
   }
 
@@ -2689,6 +2723,8 @@ export function createFeishuGateway(deps) {
           const arg=parsed.args[0]
           if(!deps.worklog)return sendWorklog(to,null,'本周工作暂不可用。')
           if(!arg.instruction&&!arg.key)return sendWorklog(to,null,WORKLOG_HELP)
+          if(requestsVerbatim(arg.instruction)&&!ctx.worklogVerbatimSafe)
+            return sendWorklog(to,null,'这条飞书消息包含富文本或无法确认原始字符。请用纯文本重发逐字正文；没有改写或保存。')
           try{
             if(!arg.instruction||isWorklogView(arg.instruction))return await getWorklogPage(to,arg.key)
             if(typeof ctx.messageId!=='string'||ctx.messageId.length===0)return sendWorklog(to,null,'未收到有效消息编号。请重新发送；没有修改记录。')

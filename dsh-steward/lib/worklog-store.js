@@ -33,8 +33,8 @@ export function mondayAt(now, zone){
 }
 function validateRecord(value){
   if(!value||!Object.hasOwn(SECTIONS,value.section)||typeof value.text!=='string')throw error('entry','请填写正文并选择推进、阻塞或下一步。')
-  const text=value.text.replace(/\r\n?/g,'\n').trim()
-  if(!text||Array.from(text).length>2000||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(text))
+  const text=value.text.replace(/\r\n?/g,'\n')
+  if(!text.trim()||Array.from(text).length>2000||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(text))
     throw error('entry','正文应为 1–2,000 字，不含控制字符。')
   return {section:value.section,text}
 }
