@@ -5,21 +5,55 @@ import {createLedgerStub,createCtxStub,createConfirmsStub} from './helpers.mjs'
 import {createOrchestration,targetOf} from '../dsh-steward/lib/orchestration.js'
 import {createOps} from '../dsh-steward/lib/route.js'
 const source={openId:'o',chatId:'p',appId:'app',boundAt:7}
-function f({workers=true,ack={accepted:true},supported=true,busy=false}={}){
+test('W09 enabled guarded dispatch remains separate from weekly-work commands (real modules, fake host)',async t=>{
+  const fs=await import('node:fs/promises'),path=await import('node:path')
+  const {createWorklog}=await import('../dsh-steward/lib/worklog.js')
+  const dir=await fs.mkdtemp(path.join(tmpdir(),'steward-worklog-dispatch-'))
+  let models=0
+  const x=f({tempDir:dir,worklogFactory:deps=>createWorklog({...deps,model:async()=>{
+    models++;return {changes:[{kind:'add',section:'progress',text:'WEEKLY-QA 合成差异'}]}
+  }})})
+  t.after(async()=>{x.stop();x.worklog.dispose();await fs.rm(dir,{recursive:true,force:true})})
+  await x.o.configure(true)
+  const call=(op,body,scope=x.auth)=>x.ops.handle(op,body,scope)
+  const chat=(text,id)=>call('owner.ask',{sessionId:'root',text,requestId:id})
+  const ordinary='请调研助手A核对隔离目录中的合成文档'
+  assert.ok((await chat(ordinary,'qa-weekly-chat-1')).ok)
+  await x.begin('qa-weekly-chat-1')
+  await x.o.propose({action:'delegate',goal:'核对隔离目录中的合成文档',helper:'a'})
+  await x.o.tick()
+  assert.deepEqual(x.calls.map(req=>req.sessionId),['root','a'])
+  assert.equal(x.o.view().jobs[0].status,'accepted')
+  await x.ev('root','turn/end')
+  const r=await chat('本周记录 2030-01-07：帮我记一条完成一轮回归','qa-weekly-log-1')
+  assert.ok(r.ok,JSON.stringify(r));assert.equal(r.value.worklog,true)
+  const w=await call('worklog.get',{key:'2030-01-07'})
+  await x.worklog.settled(w.value.proposal)
+  assert.equal((await call('worklog.get',{key:'2030-01-07'})).value.revision,0)
+  assert.equal(models,1)
+  assert.deepEqual(x.calls.map(req=>req.sessionId),['root','a'])
+  assert.equal(x.o.view().jobs.length,1)
+  assert.equal((await call('worklog.apply',{id:w.value.proposal},{})).ok,false)
+  assert.equal((await call('worklog.apply',{id:w.value.proposal})).value.state,'applied')
+  assert.equal((await call('worklog.get',{key:'2030-01-07'})).value.revision,1)
+})
+function f({workers=true,ack={accepted:true},supported=true,busy=false,tempDir,worklogFactory}={}){
  let guard,clock=Date.now(),stop,del=0,notifications=[]
  const ledger=createLedgerStub({settings:{stewardId:'root',feishu:{enabled:true,boundOpenId:'o',boundChatId:'p',appId:'app',boundAt:7}},watch:workers?{a:{sessionId:'a',tag:'管家助手',alias:'调研助手A'},b:{sessionId:'b',tag:'管家助手',alias:'执行助手B'}}:{}})
+ if(tempDir)ledger.dir=tempDir
  const calls=[],controller={list:async()=>({items:['a','b','root'].map(sessionId=>({sessionId,cwd:tmpdir()}))}),state:async()=>({active:true,running:busy,queue:[],pendingInput:[]}),prompt:async req=>{calls.push(req);return req.sessionId==='root'?{accepted:true}:ack}}
  const ctx=createCtxStub({sessionController:controller,agents:{get:id=>({id})}})
  ctx.tools=supported?{guard:g=>{guard=g;return ()=>{guard=null}},checkGuards:e=>{const reason=guard?.(e);return reason?{reason}:undefined}}:{}
  const o=createOrchestration({ledger,getCtx:()=>ctx,reports:{},send:async(text,to)=>notifications.push({text,to}),now:()=>clock})
  stop=o.start()
- const ops=createOps({ledger,getCtx:()=>ctx,confirms:createConfirmsStub(),getStewardId:()=>ledger.state.settings.stewardId,requests:new Map(),orchestration:o})
+ const deps={ledger,getCtx:()=>ctx,confirms:createConfirmsStub(),getStewardId:()=>ledger.state.settings.stewardId,requests:new Map(),orchestration:o}
+ const worklog=worklogFactory?.(deps),ops=createOps({...deps,worklog})
  const auth={ownerHttp:true}
  const owner=(text,id='p1',auth0=auth)=>ops.handle('ask',{sessionId:'root',text,requestId:id},auth0)
  const ev=(sessionId,type,data={})=>o.event({id:sessionId},{type,data})
  const begin=(rpc,kind='user')=>ev('root','user/message',{source:{kind,rpcId:rpc}})
  const make=async(text='请核对代码',id='p1',auth0=auth)=>{await owner(text,id,auth0);begin(id);return o.propose({action:'delegate',goal:text})}
- return {ledger,calls,ctx,o,ops,auth,owner,ev,begin,make,stop,notifications,clock:n=>clock+=n,worker:()=>{ledger.state.watch.a={sessionId:'a',tag:'管家助手',alias:'调研助手A'}}}
+ return {ledger,calls,ctx,o,ops,auth,owner,ev,begin,make,stop,worklog,notifications,clock:n=>clock+=n,worker:()=>{ledger.state.watch.a={sessionId:'a',tag:'管家助手',alias:'调研助手A'}}}
 }
 test('disabled default, normal chat admission before discovery; only local owner toggles; missing guard cannot enable',async()=>{const x=f();try{
  assert.equal(x.o.view().enabled,false);assert.equal((await x.ops.handle('supervisor.orchestration',{action:'configure',enabled:true})).ok,false)

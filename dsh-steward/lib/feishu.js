@@ -1,5 +1,7 @@
 import {privateImageHandler,sendPrivateImage} from './feishu-images.js'
 import {imageBinding} from './image-relay.js'
+import {isWorklogView,requestsVerbatim,worklogArguments,WORKLOG_HELP} from './worklog.js'
+import {worklogProposalCard,worklogWeekCard} from './feishu-worklog.js'
 import {buildFeishuSummaryReport,feishuSummaryCard,feishuSummaryPlain,feishuCardRejected,feishuSummaryGlance} from './feishu-summary.js'
 // dsh-steward / lib/feishu.js
 // 飞书分享通道：把总管家面板渲染成飞书互动卡片，推送给绑定的飞书用户；
@@ -518,6 +520,39 @@ export function extractMessageText(message) {
   return ''
 }
 
+// Feishu's ordinary chat cleanup rewrites mention placeholders, NBSP and
+// whitespace. For an explicit owner worklog command use the message's own
+// character stream instead, never an interpreted/trimmed chat excerpt.
+function extractWorklogMessage(message){
+  const type=message?.message_type
+  if(type!=='text'&&type!=='post')return null
+  let content=message.content
+  if(typeof content==='string'){try{content=JSON.parse(content)}catch{return null}}
+  if(!content||typeof content!=='object')return null
+  const prefix=s=>s.replace(/^(?:[ \t]*@_user_\d+[ \t]+)+/u,'')
+  if(type==='text'){
+    const text=typeof content.text==='string'?prefix(content.text):''
+    return worklogArguments(text)?{text,verbatimSafe:true}:null
+  }
+  const block=content.content?content:(content.zh_cn??content.en_us??Object.values(content)[0])
+  if(!Array.isArray(block?.content))return null
+  const rows=[]
+  let plain=true
+  for(const line of block.content){
+    if(!Array.isArray(line)){plain=false;continue}
+    let text=''
+    for(const item of line){
+      if(item?.tag!=='text'||typeof item.text!=='string'||Array.isArray(item.style)&&item.style.length||
+        item.style&&!Array.isArray(item.style)||item.href||item.url)plain=false
+      if(typeof item?.text==='string')text+=item.text
+    }
+    rows.push(text)
+  }
+  const title=typeof block.title==='string'&&block.title!==''?[block.title]:[]
+  const text=prefix([...title,...rows].join('\n'))
+  return worklogArguments(text)?{text,verbatimSafe:plain}:null
+}
+
 const STATUS_LABEL = {
   working: '在跑',
   'needs-you': '等你拍板',
@@ -528,6 +563,7 @@ const STATUS_LABEL = {
 }
 
 const FEISHU_HELP = [
+  '本周记录：查看 / 本周记录：帮我加一条… · 只在本人私聊，确认差异后才写入。',
   '待办 / 待验收 · 查看清单；待办 内容 / 待验收 内容 · 新增',
   '排班 · 时间线 · 排班 YYYY-MM-DD HH:mm 指令（宿主当地时间）',
   '可用指令（只响应绑定的飞书用户）：',
@@ -554,6 +590,8 @@ const FEISHU_HELP = [
 
 /** 解析文本指令（纯函数）。 */
 export function parseCommand(rawText) {
+  const worklog=worklogArguments(rawText)
+  if(worklog)return {cmd:'worklog',args:[worklog]}
   const text = normalizeText(rawText)
   if (text === '') return { cmd: 'none', args: [] }
   const firstMatch = text.match(/^(\S+)(?:\s+([\s\S]*))?$/)
@@ -2191,6 +2229,7 @@ export function createFeishuGateway(deps) {
       const err = res?.error ?? {}
       const error = new Error(err.message || '操作失败')
       error.code = err.code
+      error.details = err.details
       throw error
     }
     return res.value
@@ -2494,7 +2533,8 @@ export function createFeishuGateway(deps) {
       const addressed = mentions.some((item) => String(item?.id?.open_id ?? item?.id?.openId ?? '') === botOpenId)
       if (!addressed) return
     }
-    const text = extractMessageText(message)
+    const worklogMessage=extractWorklogMessage(message)
+    const text = worklogMessage?.text??extractMessageText(message)
     if(await imageInbound(data,gen,text))return
     if (text === '') return
     const cfg = settingsOf()
@@ -2538,6 +2578,8 @@ export function createFeishuGateway(deps) {
     // 已绑定：只认绑定的 open_id
     if (openId !== cfg.boundOpenId) return
     if(message.message_id&&seenMessage('dm:'+message.message_id))return
+    // Weekly work never establishes or repairs a binding: require the current explicit private chat.
+    if(parsed.cmd==='worklog'&&(chatId!==cfg.boundChatId||!cfg.boundAt))return
     // 只允许真实私聊同步 chatId。续读仍要求创建时的原 app / 会话 / 绑定代次。
     if (chatId !== cfg.boundChatId) {
       try { await writeSettings({ boundChatId: chatId }) } catch { return }
@@ -2557,8 +2599,55 @@ export function createFeishuGateway(deps) {
     }
     const started=performance.now(), created=Number(message.create_time), lag=Date.now()-created
     if(created>0 && lag>=0 && lag<86400000)deps.perfStats?.note('feishuArrivalLag',lag)
-    try{await runCommand(parsed, { openId, chatId, chatType, messageId: message.message_id })}
+    try{await runCommand(parsed, { openId, chatId, chatType, messageId: message.message_id, worklogVerbatimSafe:worklogMessage?.verbatimSafe===true })}
     finally{deps.perfStats?.note('feishuHandler',performance.now()-started)}
+  }
+
+  const callWorklog=(op,body,to,id)=>callOp('worklog.'+op,body,{privateOwner:to,worklogDm:true,routingId:id})
+  async function sendWorklog(to,card,text){
+    if(!samePrivateBinding(to))return
+    const client=await withClient().catch(()=>null)
+    if(!client||!samePrivateBinding(to))return
+    if(card){
+      const content=JSON.stringify(card)
+      if(Buffer.byteLength(JSON.stringify({receive_id:to.chatId,msg_type:'interactive',content}))<=MAX_CARD_BYTES){
+        try{
+          const id=await sendRaw(client,to.chatId,'interactive',content)
+          if(!id)logger?.warn?.('steward: worklog card receipt unknown; not resent')
+          return
+        }catch(err){
+          if(!feishuCardRejected(err)){logger?.warn?.('steward: worklog card receipt unknown; not resent');return}
+        }
+      }
+      // No truncation or text confirmation fallback when the owner could not see the full diff.
+      text='飞书未能显示完整工作记录卡片。这次不提供确认入口。请在本机日程 → 本周工作查看或操作。'
+    }
+    if(samePrivateBinding(to)){
+      try{await sendRaw(client,to.chatId,'text',JSON.stringify({text}))}
+      catch{logger?.warn?.('steward: worklog text receipt unknown; not resent')}
+    }
+  }
+  async function getWorklogPage(to,key,page=0,id,revision){
+    const value=await callWorklog('get',{key,page},to)
+    if(!samePrivateBinding(to))return
+    if(id&&value.revision!==revision)return sendWorklog(to,null,'这周已有更新，请发送「本周记录：查看」重新打开。')
+    const pageId=id??(value.pages>1?remember({worklogWeek:value.key,worklogRevision:value.revision}):undefined)
+    return sendWorklog(to,worklogWeekCard(value,pageId))
+  }
+  async function worklogAction(value,ctx){
+    if(!ctx.privateContext||!deps.worklog)return
+    const to=currentPrivateBinding()
+    if(to.openId!==ctx.openId||to.chatId!==ctx.chatId||!samePrivateBinding(to))return
+    try{
+      if(value.a==='worklogPage'){
+        const p=typeof value.id==='string'?pages.get(value.id):null
+        if(!p?.worklogWeek||!samePrivateBinding(p.scope)||p.expires<Date.now())return sendWorklog(to,null,'工作记录页已过期，请重新查看。')
+        await getWorklogPage(to,p.worklogWeek,value.page,value.id,p.worklogRevision)
+      }else if(typeof value.apply==='boolean'){
+        const result=await callWorklog(value.apply?'apply':'reject',{id:value.id},to)
+        await sendWorklog(to,null,result.replayed?'这份提案已处理过，没有重复操作。':result.message)
+      }
+    }catch(err){await sendWorklog(to,null,err?.message||'没有处理此提案，请在本机检查。')}
   }
 
   async function runCommand(parsed, ctx) {
@@ -2628,6 +2717,34 @@ export function createFeishuGateway(deps) {
     }
     try {
       switch (parsed.cmd) {
+        case 'worklog': {
+          const recipient=privateRecipient(),to=recipient&&{...recipient,domain:settingsOf().domain}
+          if(!to||!samePrivateBinding(to))return
+          const arg=parsed.args[0]
+          if(!deps.worklog)return sendWorklog(to,null,'本周工作暂不可用。')
+          if(!arg.instruction&&!arg.key)return sendWorklog(to,null,WORKLOG_HELP)
+          if(requestsVerbatim(arg.instruction)&&!ctx.worklogVerbatimSafe)
+            return sendWorklog(to,null,'这条飞书消息包含富文本或无法确认原始字符。请用纯文本重发逐字正文；没有改写或保存。')
+          try{
+            if(!arg.instruction||isWorklogView(arg.instruction))return await getWorklogPage(to,arg.key)
+            if(typeof ctx.messageId!=='string'||ctx.messageId.length===0)return sendWorklog(to,null,'未收到有效消息编号。请重新发送；没有修改记录。')
+            const ticket=await callWorklog('propose',arg,to,'feishu-worklog:'+ctx.messageId)
+            if(ticket.replayed)return
+            const ack=sendWorklog(to,null,ticket.message)
+            void deps.worklog.settled(ticket.id).then(async()=>{
+              await ack
+              if(!samePrivateBinding(to))return
+              const result=await callWorklog('inspect',{id:ticket.id},to)
+              if(result.state==='pending')await sendWorklog(to,worklogProposalCard(result))
+              else if(result.message)await sendWorklog(to,null,result.message)
+            }).catch(()=>{}) // Stale binding, restart or expired request: don't send private content.
+          }catch(e){
+            const labels={progress:'推进',blocked:'阻塞',next:'下一步'}
+            const choices=e?.details?.matches?.map((r,i)=>(i+1)+'. '+labels[r.section]+'：'+r.excerpt).join('\n')
+            await sendWorklog(to,null,e.message+(choices?'\n'+choices:'')+(e?.details?.more?'\n还有更多，请缩小范围。':''))
+          }
+          return
+        }
         case 'supervisor.models': {
           if(!privateRecipient()||!deps.models)return
           const result=await deps.models.command(parsed.args[0],privateRecipient());await reply(result.message);return
@@ -2852,6 +2969,11 @@ export function createFeishuGateway(deps) {
     const chatId = String(data?.context?.open_chat_id ?? data?.context?.openChatId ?? cfg.boundChatId ?? '').trim()
     // A forwarded answer card is not an authorization to answer from another chat.
     if (value.a==='ans' && cfg.boundChatId && chatId!==cfg.boundChatId) return {}
+    if(['worklogDecision','worklogPage'].includes(value.a)){
+      if(!(data?.context?.open_chat_id||data?.context?.openChatId)||chatId!==cfg.boundChatId)return {}
+      void worklogAction(value,{chatId,openId,privateContext:true}).catch(()=>{})
+      return {}
+    }
     const ctxName = String(data?.operator?.name ?? '').trim()
     if (value.a === 'submit' || value.a==='customSubmit') {
       const text = String(data?.action?.form_value?.instruction || '').trim()
