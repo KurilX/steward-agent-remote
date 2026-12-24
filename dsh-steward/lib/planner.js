@@ -7,7 +7,7 @@ import { resolveLlmService, resolveOutlineModel } from './outline.js'
 
 export const labels = {
   planned: '待执行', queued: '已提交', running: '执行中', done: '已结束',
-  failed: '执行异常', cancelled: '已取消', unknown: '需核对',
+  failed: '执行异常', summary_failed: '总结失败', cancelled: '已取消', unknown: '需核对',
 }
 
 export function agenda(state) {

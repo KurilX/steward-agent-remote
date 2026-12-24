@@ -19,6 +19,7 @@ function fixture(extra={}) {
   const services={modelController:{catalog:async()=>({groups:[{id:selected.provider,models:[{id:selected.model}]}]})},
     sessionController:{list:async()=>({items:[]}),prompt:async x=>{prompts.push(x);return {accepted:true}},selectModel:switches},
     llm:{async *stream(x){calls.push(x);if(extra.gate)await extra.gate
+      if(extra.chunks){yield* extra.chunks(x);return}
       yield {type:'text-delta',text:'汇总：已执行大小检查。'}
       yield {type:'finish',reason:extra.failure?'error':'stop'}}},agents:{get:()=>({model:{select:switches}})}}
   const ctx=createCtxStub(services), opts={getCtx:()=>ctx,ledger,logger:{warn:x=>errors.push(x)},
@@ -97,7 +98,7 @@ test('catalog outage, partial stream failure, and absent evidence keep marked sn
  const f=fixture({failure:mode==='finish'});t.after(()=>f.notify.dispose());await f.save(selected)
  if(mode==='catalog')f.services.modelController.catalog=async()=>({groups:[]})
  f.event(f.notify,'a',12,mode==='empty'?'':'真实摘录');await f.notify.flush();await f.notify.settleReports()
- const row=agenda(f.ledger.snapshot())[0];assert.equal(row.generated,false);assert.equal(row.status,'unknown');assert.match(row.note,/未生成/);assert.doesNotMatch(row.note,/已执行大小检查/)
+ const row=agenda(f.ledger.snapshot())[0];assert.equal(row.generated,false);assert.equal(row.status,'summary_failed');assert.match(row.note,/未生成/);assert.doesNotMatch(row.note,/已执行大小检查/)
  assert.equal(f.calls.length,mode==='finish'?1:0);assert.equal(f.reports.length,1);assert.equal(f.prompts.length,0)
  }
 })
@@ -112,4 +113,66 @@ test('slow report leaves ordinary queue free; reset or rebind cannot deliver sta
  if(change==='dispose')f.notify.dispose()
  release();await f.notify.settleReports();assert.equal(f.reports.length,change==="selection"?1:0);assert.equal(f.calls.length,1)
  }
+})
+
+const out=(text)=>({type:'text-delta',text})
+const stop={type:'finish',reason:{kind:'stop'}}
+const usage=outputTokens=>({type:'usage',usage:{inputTokens:123,outputTokens}})
+test('reasoning budget exceeds 850; explicit stop is valid with or without usage',async t=>{
+ for(const hasUsage of [true,false]){
+  const f=fixture({chunks:x=>[
+    {type:'reasoning-delta',text:'private reasoning, do not send'},
+    out('**完成**：检查通过。'),stop,...(hasUsage?[usage(1700)]:[])
+  ]})
+  t.after(()=>f.notify.dispose());await f.save(selected);f.event();await f.notify.flush();await f.notify.settleReports()
+  assert.equal(f.calls.length,1);assert.equal(f.calls[0].maxTokens,4096)
+  const row=agenda(f.ledger.snapshot())[0]
+  assert.equal(row.status,'done');assert.equal(row.generated,true);assert.equal(row.summaryFailure,undefined)
+  assert.equal(f.reports.length,1);assert.match(f.reports[0][0],/\*\*完成\*\*/)
+  assert.doesNotMatch(f.reports[0][0],/private reasoning/)
+  const metered=f.ledger.snapshot().digest.usage['session:super'][0]
+  assert.equal(metered.output,hasUsage?1700:0);assert.equal(metered.missing,hasUsage?0:1)
+ }
+})
+test('truncation, broken stream, upstream rejection and empty body retain distinct causes',async t=>{
+ for(const [name,chunks,code,msg,output,providerCode] of [
+  ['limit',x=>[out('不要展示这段半成品'),{type:'finish',reason:{kind:'max-tokens'}},usage(x.maxTokens)],'token_limit',/token 上限.*4096/,4096],
+  ['silent disconnect',()=>[out('不要展示这段半成品')],'stream_interrupted',/未收到正常结束信号/,0],
+  ['aborted frame',()=>[out('不要展示这段半成品'),{type:'finish',reason:'aborted'}],'stream_interrupted',/未收到正常结束信号/,0],
+  ['empty',()=>[{type:'reasoning-delta',text:'不要展示这段半成品'},stop],'empty_output',/没有可显示的正文/,0],
+  ['provider rejection',()=>[out('不要展示这段半成品'),{type:'error',error:{message:'PRIVATE-CREDENTIAL',status:429,code:11133}},{type:'finish',reason:{kind:'error'}},usage(233)],'provider_error',/HTTP 429.*11133/,233,'11133'],
+  ['socket reset',()=>{throw Object.assign(Error('PRIVATE-CREDENTIAL'),{code:'ECONNRESET'})},'stream_interrupted',/输出流中断/,0],
+  ['transport timeout',()=>{throw Object.assign(Error('PRIVATE-CREDENTIAL'),{code:'ETIMEDOUT'})},'timeout',/请求超时/,0],
+  ['too long',()=>[out('长'.repeat(3001)),stop],'output_too_long',/超出安全长度/,0],
+ ]){
+  const f=fixture({chunks});t.after(()=>f.notify.dispose());await f.save(selected)
+  f.event(f.notify,'a',13,'子会话原始摘录');await f.notify.flush();await f.notify.settleReports()
+  const row=agenda(f.ledger.snapshot())[0]
+  assert.equal(row.status,'summary_failed',name);assert.equal(row.generated,false,name)
+  assert.equal(row.summaryFailure.code,code,name);assert.equal(row.summaryFailure.providerCode,providerCode,name)
+  assert.match(row.note,msg,name);assert.match(row.note,/子会话原始摘录/)
+  assert.match(f.reports[0][0],msg);assert.match(f.errors[0],new RegExp(code))
+  assert.doesNotMatch(JSON.stringify([row.note,f.reports,f.errors]),/PRIVATE-CREDENTIAL|不要展示这段半成品/)
+  assert.equal(f.ledger.snapshot().digest.usage['session:super'][0].output,output)
+  assert.equal(f.ledger.snapshot().digest.usage['session:super'][0].missing,output===0?1:0)
+  const again=f.make();t.after(()=>again.dispose());f.event(again,'a',13);await again.flush();await again.settleReports()
+  assert.equal(f.calls.length,1,name);assert.equal(f.reports.length,1,name)
+ }
+})
+test('background hard deadline cancels the stream and records timeout without a second request',async t=>{
+ const f=fixture();t.after(()=>f.notify.dispose());await f.save(selected)
+ let cancelled=false
+ f.services.llm.stream=async function*(x){
+  f.calls.push(x);yield out('不要展示这段半成品')
+  await new Promise(resolve=>x.signal.addEventListener('abort',()=>{cancelled=true;resolve()},{once:true}))
+ }
+ const {runCompletionReport,captureSummaryRecipient}=await import('../dsh-steward/lib/completion-report.js')
+ const recipient=captureSummaryRecipient(f.ledger.snapshot().settings.feishu)
+ await runCompletionReport({ctx:createCtxStub(f.services),ledger:f.ledger,stewardId:chief,selection:selected,recipient,
+  current:()=>true,pushReport:async(...x)=>f.reports.push(x),timeoutMs:30,
+  items:[{sessionId:'a',target:'a',turn:40,title:'A',reply:'子会话原始摘录',reason:'completed'}]})
+ assert.equal(cancelled,true);assert.equal(f.calls.length,1);assert.equal(f.reports.length,1)
+ const row=agenda(f.ledger.snapshot())[0]
+ assert.equal(row.summaryFailure.code,'timeout');assert.equal(row.status,'summary_failed')
+ assert.doesNotMatch(row.note,/不要展示这段半成品/)
 })
