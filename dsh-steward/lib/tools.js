@@ -65,7 +65,12 @@ export function createTools(deps) {
 
   const disposers = []
 
-  function register(definition) {
+  function register(draft) {
+    // Raw ctx.tools.register expects JSON Schema, unlike the host's defineTool authoring DSL.
+    const definition = {
+      ...draft,
+      parameters: normalizeSchema({ type: 'object', properties: draft.parameters }),
+    }
     deps.orchestration?.registerDefinition?.(definition)
     const dispose = getCtx().tools.register(definition, {
       when: (context) => {
