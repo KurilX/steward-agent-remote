@@ -206,6 +206,8 @@ export async function dispatchLongQuery({ctx,ledger,owner,text,requestId,generic
   }
   const leased=(s,helper)=>records(s).some(j=>j.helper===helper&&active(j)&&(j.strictReceipt||Date.now()-j.at<=86400000))
   const assess=async key=>{
+    // Report a known mismatch even when a pinned helper has an active lease.
+    if(strictReceipt&&onlyHelper&&policy(key)==='workspace')return 'workspace'
     if(leased(ledger.snapshot(),key))return 'lease'
     if(listed.get(key)?.running===true&&liveLocal(ctx,key)?.state!=='local')return 'busy'
     const first=await idle(key,readBudget,315)
@@ -256,7 +258,7 @@ export async function dispatchLongQuery({ctx,ledger,owner,text,requestId,generic
     // Retain the old request ID: even when the lease expires it is never replayed.
     for(const j of s.longQueries)if(!j.strictReceipt&&active(j)&&Date.now()-j.at>86400000){j.status='ended';j.reason='回传超时，请人工核对'}
     const helper=assessments.find(({e,code})=>!code&&canRead(e.sessionId)&&allowedHelper(s.watch?.[e.sessionId])&&!leased(s,e.sessionId))?.e
-    const counts=new Set(assessments.map(({e,code})=>leased(s,e.sessionId)?'lease':!allowedHelper(s.watch?.[e.sessionId])?'scope':code||'unknown'))
+    const counts=new Set(assessments.map(({e,code})=>!canRead(e.sessionId)||!allowedHelper(s.watch?.[e.sessionId])?'scope':strictReceipt&&onlyHelper&&code==='workspace'?'workspace':leased(s,e.sessionId)?'lease':code||'unknown'))
     const code=!canRead(owner)?'denied':!generic&&!targets.length?
       (catalog.state==='timeout'?'timeout':catalog.state==='error'?'host':'target'):
       targets.length>4?'broad':helper?null:!candidates.length?'none':

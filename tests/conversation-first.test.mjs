@@ -186,7 +186,7 @@ test('original owner worktree still constrains dispatch when missing from brief'
   await x.owner('派给 a 在 /different-qa-workspace 核对代码','scope');x.begin('scope')
   assert.match((await x.o.propose({action:'delegate',goal:'核对代码'})).message,/已入队/)
   await x.o.tick();assert.equal(x.calls.filter(call=>call.sessionId!=='root').length,0)
-  assert.equal(x.o.view().jobs[0].status,'waiting')
+  assert.equal(x.o.view().jobs[0].status,'refused')
  }finally{x.stop()}
 })
 
@@ -361,9 +361,34 @@ test('selector rejects ambiguous and conflicting names and never falls back from
   await x.begin('wrong-location')
   assert.match((await x.o.propose({action:'delegate',goal:receiptQaLine})).message,/已入队/)
   await x.o.tick()
-  assert.equal(x.o.view().jobs[0].status,'waiting')
-  assert.match(x.o.view().jobs[0].detail,/工作区/)
+  assert.equal(x.o.view().jobs[0].status,'refused')
+  assert.match(x.o.view().jobs[0].detail,/目标工作区的绝对路径/)
   assert.deepEqual(x.calls.map(c=>c.sessionId),['root'])
+ }finally{x.stop()}
+})
+
+test('Feishu: pinned cross-workspace name fails once, never substitutes, and accepts a new owner-scoped request',async()=>{
+ const x=f({noticeState:'sent'});try{
+  await x.ledger.mutate(s=>{s.watch=receiptQaWatch();s.longQueries=[{id:'already-accepted',helper:receiptQaId,owner:'root',status:'queued',strictReceipt:true,at:Date.now()}]})
+  const c=x.ctx.get('sessionController')
+  c.list=async()=>({items:[{sessionId:'root',cwd:tmpdir()},{sessionId:receiptQaId,cwd:receiptQaFolder},{sessionId:'b',cwd:tmpdir()}]})
+  await x.o.configure(true)
+  const submit=async(text,id)=>{
+   assert.ok((await x.owner(text,id,{privateOwner:source,routingId:id})).ok);await x.begin(id)
+   assert.match((await x.o.propose({action:'delegate',goal:receiptQaLine})).message,/已入队/)
+   await x.o.tick()
+  }
+  await submit(receiptQaInput[4],'only-name')
+  assert.equal(x.o.view().jobs[0].status,'refused')
+  assert.match(x.o.view().jobs[0].detail,/未投递.*绝对路径/)
+  for(let i=0;i<3;i++){x.clock(100001);await x.o.tick()}
+  assert.deepEqual(x.calls.map(c=>c.sessionId),['root'])
+  assert.deepEqual(x.notifications.map(n=>n.receipt.status),['refused'])
+  x.ledger.state.longQueries.find(j=>j.id==='already-accepted').status='returned'
+  await x.ev('root','turn/end')
+  await submit(receiptQaInput[0],'owner-gave-explicit-workspace')
+  assert.deepEqual(x.calls.map(c=>c.sessionId),['root','root',receiptQaId])
+  assert.equal(x.o.view().jobs[0].status,'accepted')
  }finally{x.stop()}
 })
 

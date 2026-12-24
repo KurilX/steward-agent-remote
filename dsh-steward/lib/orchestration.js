@@ -214,7 +214,11 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
    else if(r.status==='returned'&&!final(j))await update(j,'returned','',meta)
    else if(r.status==='ended'&&!final(j))await update(j,'ended','未核实正常回传。',meta)
    else if(r.status==='waiting'&&j.status==='sending'){
-    if(retryableWait(r)){
+    // A proven workspace mismatch cannot be resolved by waiting for this
+    // pinned assistant to become idle. Never switch targets or infer scope.
+    if(r.reasonCode==='workspace'&&j.only){
+      await update(j,'refused','指定助手不在本次任务的本地工作区，未投递。请带上目标工作区的绝对路径重新发送，或改选同工作区的助手。',meta)
+    }else if(retryableWait(r)){
      j.nextAt=now()+Math.min(90000,5000*2**Math.min(5,j.attempt));await update(j,'waiting',reasons[r.reasonCode],meta)
     }else await update(j,'refused',reasons[r.reasonCode]||'授权检查未通过。',meta)
    }
