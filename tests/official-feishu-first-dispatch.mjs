@@ -7,13 +7,14 @@ import path from 'node:path'
 import os from 'node:os'
 import {spawn} from 'node:child_process'
 import {pathToFileURL} from 'node:url'
-const [app,base]=process.argv.slice(2)
-if(!app)throw Error('Usage: node tests/official-feishu-first-dispatch.mjs <DeepSeek Harness.exe> [baseline tree]')
+const [app,...options]=process.argv.slice(2)
+const withWorklog=options.includes('--with-worklog'),base=options.find(a=>a!=='--with-worklog')
+if(!app||base&&withWorklog)throw Error('Usage: node tests/official-feishu-first-dispatch.mjs <DeepSeek Harness.exe> [baseline tree | --with-worklog]')
 const pkg=path.join(path.dirname(app),'resources','app.asar','dsh','node_modules','@deepseek-ai')
 const cli=path.join(pkg,'dsh-desktop-host','lib','cli.js')
 const adapter=pathToFileURL(path.join(pkg,'dsh-llm','lib','index.js')).href
 const marker='FIRST_FEISHU_RESULT '
-async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createTools,createOps,createFeishuGateway,fs,path,assert}){
+async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createTools,createOps,createFeishuGateway,createWorklog,fs,path,assert}){
  const home=process.env.DSH_HOME,seed=process.env.COLD_PHASE==='seed',controller=ctx.sessionController,ledger=createLedger()
  const sleep=ms=>new Promise(r=>setTimeout(r,ms))
  const until=async fn=>{for(let i=0;i<300;i++){const x=fn();if(x)return x;await sleep(35)}throw Error('Fixture condition timed out')}
@@ -70,6 +71,10 @@ async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createT
    const creds={readRecord:async()=>({kind:'grant',payload:{appSecret:'fixture-only'}})}
    const wrapped={get:k=>k==='credentials'?creds:ctx.get(k),tools:ctx.tools}
    let gateway
+   let weeklyModelCalls=0
+   const worklog=createWorklog?.({getCtx:()=>wrapped,ledger,getStewardId:()=>owner,model:async()=>{
+     weeklyModelCalls++;throw Error('Verbatim worklog must not call the model')
+   }})
    const orch=createOrchestration({getCtx:()=>wrapped,ledger,send:(text,to)=>gateway.notifyOrchestration(text,to)}),stop=orch.start()
    createTools({getCtx,ledger,getStewardId:()=>owner,orchestration:orch})
    class Client {
@@ -80,9 +85,9 @@ async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createT
    class WSClient {constructor(p){this.p=p}async start(){this.p.onReady?.()}getConnectionStatus(){return {state:'connected'}} close(){}}
    class EventDispatcher {register(v){hooks=v;return this}}
    let ops
-   gateway=createFeishuGateway({getCtx:()=>wrapped,ledger,getStewardId:()=>owner,orchestration:orch,
+   gateway=createFeishuGateway({getCtx:()=>wrapped,ledger,getStewardId:()=>owner,orchestration:orch,worklog,
     loadSdk:()=>({Client,WSClient,EventDispatcher,LoggerLevel:{error:1}}),handle:(...args)=>ops.handle(...args)})
-   ops=createOps({getCtx:()=>wrapped,ledger,getStewardId:()=>owner,requests:new Map(),orchestration:orch,feishu:gateway})
+   ops=createOps({getCtx:()=>wrapped,ledger,getStewardId:()=>owner,requests:new Map(),orchestration:orch,feishu:gateway,worklog})
    const off=ctx.on('session/event',(s,e)=>{
      if(s.id===helper&&e.type==='user/message'&&e.data?.source?.rpcId?.startsWith('steward-work-'))helperMessages++
      if(s.id===owner&&e.type==='user/message'&&e.data?.source?.rpcId==='steward-feishu-fixture-first')ownerMessages++
@@ -95,11 +100,58 @@ async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createT
      const config=orch.view()
      assert.equal(config.enabled,true);assert.equal(config.supported,false)
      assert.equal(ctx.agents.get(owner),undefined);assert.equal(ctx.agents.get(helper),undefined)
-     const inbound=(id,who=openId,chat=dm,type='p2p')=>hooks['im.message.receive_v1']({sender:{sender_type:'user',sender_id:{open_id:who}},
-      message:{message_id:id,chat_id:chat,chat_type:type,message_type:'text',content:JSON.stringify({text:instruction})}})
+     const inbound=(id,who=openId,chat=dm,type='p2p',text=instruction)=>hooks['im.message.receive_v1']({sender:{sender_type:'user',sender_id:{open_id:who}},
+      message:{message_id:id,chat_id:chat,chat_type:type,message_type:'text',content:JSON.stringify({text})}})
      await inbound('bad-sender','ou_other')
      assert.equal(ctx.agents.get(owner),undefined)
-     await inbound('fixture-first') // owner sends the natural-language request just once
+     let weekly
+     if(worklog){
+       const week='2030-01-07'
+       const body='  第一行：仅合成内容。\n第二行：先保留分类、标签与折行。\n\n第三行：<QA> **原样** | @_user_87。\n第四行：Iori-QA 和\u00a0空白。\n第五行：END-WEEKLY-COLD  \n'
+       const text='本周记录 '+week+'：帮我加一条，分类：下一步\n正文逐字记录：\n'+body
+       const post=(id,content)=>inbound(id,openId,dm,'p2p',content)
+       const decode=p=>JSON.parse(p.data.content||'{}')
+       const resultSince=(start,re)=>until(()=>outputs.slice(start).find(p=>p.data.receive_id===dm&&re.test(decode(p).text||'')))
+       const read=async()=>{
+         const r=await ops.handle('worklog.get',{key:week},{ownerHttp:true})
+         assert.equal(r.ok,true);return r.value
+       }
+       async function propose(id,content){
+         const start=outputs.length
+         await post(id,content)
+         const wire=await until(()=>outputs.slice(start).find(p=>p.data.receive_id===dm&&decode(p).header?.title?.content==='本周工作 · 待确认'))
+         const card=decode(wire), exact=card.elements.find(x=>x.text?.content===body)
+         assert.equal(exact?.text?.tag,'plain_text')
+         const [apply,reject]=card.elements.filter(x=>x.tag==='action').flatMap(x=>x.actions)
+         assert.deepEqual([apply.text.content,reject.text.content],['确认写入','放弃提案'])
+         return {apply,reject}
+       }
+       const click=(b,chat=dm)=>hooks['card.action.trigger']({operator:{open_id:openId},context:{open_chat_id:chat},action:{value:b.value}})
+       const reject=await propose('weekly-reject',text)
+       assert.equal((await read()).revision,0)
+       let start=outputs.length
+       await click(reject.reject);await resultSince(start,/已放弃/)
+       start=outputs.length
+       await click(reject.apply);await resultSince(start,/不再可确认|已经处理/)
+       assert.equal((await read()).revision,0)
+       const accept=await propose('weekly-accept',text)
+       await click(accept.apply,'oc_scope_fixture_wrong')
+       assert.equal((await read()).revision,0)
+       start=outputs.length
+       await click(accept.apply);await resultSince(start,/已写入本周工作记录/)
+       start=outputs.length
+       await click(accept.apply);await resultSince(start,/没有重复操作/)
+       const result=await read()
+       assert.equal(result.revision,1);assert.equal(result.entries.length,1)
+       assert.equal(result.entries[0].section,'next');assert.equal(result.entries[0].text,body)
+       await post('weekly-view','本周记录 '+week+'：查看')
+       await until(()=>outputs.find(p=>p.data.receive_id===dm&&decode(p).header?.title?.content==='本周工作 · 记录'&&decode(p).elements.some(x=>x.text?.content===body)))
+       assert.equal(weeklyModelCalls,0)
+       assert.equal(ctx.agents.get(owner),undefined);assert.equal(ctx.agents.get(helper),undefined)
+       assert.equal(orch.view().jobs.length,0)
+       weekly={verbatim:true,onlyOneWrite:true,declineAndOldCard:true,coldSurvived:true,models:weeklyModelCalls}
+     }
+     await inbound('fixture-first') // owner sends the first genuine conversation request just once
      await until(()=>outputs.find(p=>asText(p.data).includes(fromOwner)))
      const blocked=toolResults.some(t=>t.includes('无法核实本轮所有者或工具守卫'))
      if(!blocked){
@@ -115,16 +167,16 @@ async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createT
      assert.ok(ownerEcho.every(p=>p.data.receive_id===dm&&!asText(p.data).includes(sentinel)))
      assert.ok(echo.every(p=>p.data.receive_id===openId||p.data.receive_id===dm))
      if(workerInputs.length)assert.ok(workerInputs.every(p=>p.includes(brief)&&!p.includes(instruction)))
-     return {coldOwnerAndHelper:coldBefore,dispatchEnabled:config.enabled,status:j?.status||'no-task',blocked,helperMessages,ownerMessages,records:logical.length,echoes:echo.length,storedLiteral:j?.result===sentinel}
-   }finally{off();stop();gateway.dispose()}
+     return {coldOwnerAndHelper:coldBefore,dispatchEnabled:config.enabled,status:j?.status||'no-task',blocked,helperMessages,ownerMessages,records:logical.length,echoes:echo.length,storedLiteral:j?.result===sentinel,...(weekly?{weekly}:{})}
+   }finally{off();stop();gateway.dispose();worklog?.dispose()}
  }finally{offModel()}
 }
 const source=[
  'import assert from "node:assert/strict";import fs from "node:fs/promises";import path from "node:path";',
  'import {LlmAdapter} from '+JSON.stringify(adapter),
- ...[['ledger','createLedger'],['orchestration','createOrchestration'],['tools','createTools'],['route','createOps'],['feishu','createFeishuGateway']].map(([f,n])=>'import {'+n+'} from "../steward/dsh-steward/lib/'+f+'.js"'),
+ ...[['ledger','createLedger'],['orchestration','createOrchestration'],['tools','createTools'],['route','createOps'],['feishu','createFeishuGateway'],...(withWorklog?[['worklog','createWorklog']]:[])].map(([f,n])=>'import {'+n+'} from "../steward/dsh-steward/lib/'+f+'.js"'),
  'export const name="coldhelperfixture";export const inject=["agents","tools","llm","sessionController","workingDirectory","sessionQuery"];',
- 'export function apply(ctx){ctx.effect(()=>{setTimeout(()=>('+exercise.toString()+')(ctx,{LlmAdapter,createLedger,createOrchestration,createTools,createOps,createFeishuGateway,fs,path,assert}).then(p=>console.log("FIRST_FEISHU_RESULT "+JSON.stringify(p)),e=>console.log("FIRST_FEISHU_RESULT "+JSON.stringify({error:String(e.stack).slice(0,1000)}))),450);return ()=>{};})}'
+ 'export function apply(ctx){ctx.effect(()=>{setTimeout(()=>('+exercise.toString()+')(ctx,{LlmAdapter,createLedger,createOrchestration,createTools,createOps,createFeishuGateway,createWorklog:typeof createWorklog==="function"?createWorklog:undefined,fs,path,assert}).then(p=>console.log("FIRST_FEISHU_RESULT "+JSON.stringify(p)),e=>console.log("FIRST_FEISHU_RESULT "+JSON.stringify({error:String(e.stack).slice(0,1000)}))),450);return ()=>{};})}'
 ].join('\n')
 async function start(home,phase){
  const child=spawn(app,['--expose-internals',cli,'--profile','web','--host','127.0.0.1','--port','0','--no-open'],{cwd:home,env:{...process.env,DSH_HOME:home,COLD_PHASE:phase,ELECTRON_RUN_AS_NODE:'1',npm_config_offline:'true',DSH_DISABLE_TELEMETRY:'1'},stdio:['ignore','pipe','pipe'],windowsHide:true})
@@ -148,4 +200,5 @@ async function run(tree){
 }
 if(base){const old=await run(base);console.log('baseline',old);assert.equal(old.status,'no-task');assert.equal(old.blocked,true);assert.equal(old.helperMessages,0)}
 const fixed=await run(process.cwd());console.log('candidate',fixed)
-assert.deepEqual(fixed,{coldOwnerAndHelper:true,dispatchEnabled:true,status:'returned',blocked:false,helperMessages:1,ownerMessages:1,records:1,echoes:1,storedLiteral:true})
+assert.deepEqual(fixed,{coldOwnerAndHelper:true,dispatchEnabled:true,status:'returned',blocked:false,helperMessages:1,ownerMessages:1,records:1,echoes:1,storedLiteral:true,
+ ...(withWorklog?{weekly:{verbatim:true,onlyOneWrite:true,declineAndOldCard:true,coldSurvived:true,models:0}}:{})})

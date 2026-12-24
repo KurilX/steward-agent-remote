@@ -45,6 +45,7 @@
 - Chromium + 安装版 DSH React：运行 node tests/worklog-browser.mjs "<本机 DSH resources/app.asar>" "<已安装 Chromium>" [合成截图目录]。循环使用隔离目录，通过真实客户端 React、真实插件路由和原子文件写入验收；无真实模型/账号/远程。
 - 假 SDK 会记录实际出站卡片结构、发送对象、字节预算、失败时不重发。它不能证明真实飞书一定显示卡片或回调正确。
 - 安装版 DSH 宿主 W09：运行 node tests/official-worklog-dispatch.mjs "<本机 DeepSeek Harness.exe>"。隔离配置内创建两个真实测试会话，使用真实宿主工具守卫及助手探测，模拟模型/提交回执，不联网；校验先通普通派发、再从对话进入仅提案的周记录路径。
+- v0.8.1 上 W09/W10 联合冷启动：运行 node tests/official-feishu-first-dispatch.mjs "<本机 DeepSeek Harness.exe>" --with-worklog。官方 DSH 用同一隔离配置启动两次、提供真实宿主守卫/冷会话恢复，本地替身模型与 Feishu SDK 不联网。派发开关已启用时，先从私聊替身发送逐字五行；验证放弃/旧卡不能写、新卡确认与重按合计一个版本、读回全文、没有模型调用、没有加载总管家/助手、没有派单。随后同一入口的首条普通请求必须恢复总管家和助手，助手收到执行正文并回传唯一标记，派发记录与回传各一条。Windows 候选已通过这一离线组合；不等同真实飞书视觉验收。
 
 ### 真实飞书复验：只在隔离配置执行
 
