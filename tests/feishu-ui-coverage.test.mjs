@@ -699,6 +699,8 @@ test('completion report sends an expanded interactive card; model status still s
   const mk=p.json.elements.filter(e=>e.tag==='markdown')
   assert.ok(mk.some(e=>e.content.includes('模型：测试配置')))
   assert.ok(mk.some(e=>e.content.includes('- 已写入 **验收重点**')&&e.content.includes('- 换行、列表')))
+  assert.ok(mk.some(e=>e.content.includes('**完成内容**')&&e.content.includes('「QA-STYLE」')))
+  assert.doesNotMatch(mk.map(e=>e.content).join('\n'),/###|`QA-STYLE`/)
   assert.ok(!p.json.elements.some(e=>e.tag==='collapsible_panel'))
   await h.gateway.notifyModel('独立探活完成',h.originalBinding())
   assert.equal(h.sent.at(-1).tag,'text')

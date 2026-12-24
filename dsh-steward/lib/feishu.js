@@ -3210,6 +3210,10 @@ export function createFeishuGateway(deps) {
       // Keep them outside the rich Markdown, and preserve the body's list/bold boundaries.
       const [title,model,...lines]=cleanVisibleText(text).replace(/\r\n?/g,'\n').trim().split('\n')
       const body=formatReplyText(lines.join('\n'))
+        .replace(/^ {0,3}#{1,6}[ \t]+([^\n]+)$/gm, (_, heading) =>
+          '**'+heading.replace(/[ \t]+#+[ \t]*$/,'').replace(/\*\*/g,'').trim()+'**')
+        .replace(/^`{3,}[^\n]*$/gm,'')
+        .replace(/`{1,2}([^`\n]+)`{1,2}/g, (_, code) => '「'+code.replace(/\*/g,'＊')+'」')
       if(!body)return {state:'not-sent'}
       const cards=buildCards({title,template:'green',maxChars:3500,parts:[model,body]}).map(c=>({...c,_kind:'completion-report'}))
       try {
