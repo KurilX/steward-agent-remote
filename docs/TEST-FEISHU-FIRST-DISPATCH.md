@@ -26,3 +26,10 @@ node tests/official-feishu-first-dispatch.mjs "<DeepSeek Harness.exe>" "<旧版�
 ```powershell
 node --test tests/conversation-first.test.mjs tests/cold-helper-dispatch.test.mjs tests/cold-routing.test.mjs tests/long-query-route.test.mjs tests/feishu.test.mjs
 ```
+
+## 真实飞书验收：2026-12-24（Windows DSH）
+
+- 候选代码：fc6323c。退出桌面宿主后重新后台启动，不打开总管家或测试助手会话。经已绑定的飞书私聊只发送一条带唯一标记的自然语言委托，限定为已登记的测试助手和空测试工作区，不运行命令、不读写文件。
+- 本机台账恰有一条新任务和一条对应投递记录，目标匹配，尝试次数为 1，最终 returned；回传正文逐字等于测试标记。真实飞书私聊看到了接单和助手原样回传，无需补发，也没有换人。
+- 视觉检查另记一项：独立「助手已回传」消息和「总管家回复」卡片尾部都显示同一份结果，属于回执重复展示，不是重复投递。正文完整。本轮不把该展示问题记为通过。
+- 验收后移除测试助手的常用登记并恢复原安装文件；不改飞书绑定，不推送、不合并。
