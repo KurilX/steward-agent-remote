@@ -154,3 +154,77 @@ test('original owner worktree still constrains dispatch when missing from brief'
   assert.equal(x.o.view().jobs[0].status,'waiting')
  }finally{x.stop()}
 })
+
+function coldOwner({restore,denyGuard=false,budget=100,remote,withHelper=true}={}){
+ const ledger=createLedgerStub({settings:{stewardId:'root',orchestration:{enabled:true,owner:'root'},feishu:{enabled:true,boundOpenId:'o',boundChatId:'p',appId:'app',boundAt:7}},
+  watch:withHelper?{a:{sessionId:'a',tag:'管家助手',alias:'助手甲'}}:{}})
+ const root={id:'root',header:{cwd:tmpdir()}},actor={id:'root',session:root},calls=[]
+ let attached,guard,last,proposal,promptAck={accepted:true}
+ const controller={list:async()=>({items:[]}),state:async()=>null,
+  resolveAgent:async()=>{
+   calls.push('restore')
+   if(restore)return restore({ledger,actor,attach:()=>attached=actor})
+   attached=actor;return {agent:actor}
+  },
+  prompt:async({sessionId,requestId,content})=>{
+   assert.equal(sessionId,'root');calls.push('prompt');last={requestId,content}
+   return promptAck
+  }}
+ const ctx=createCtxStub({sessionController:controller,agents:{get:id=>id==='root'?attached:null},sessions:{get:id=>id==='root'?attached?.session:null},remoteAccess:remote})
+ ctx.tools={guard:g=>{guard=g;return ()=>{guard=null}},checkGuards:e=>{const reason=!denyGuard&&guard?.(e);return reason?{reason}:undefined}}
+ const o=createOrchestration({getCtx:()=>ctx,ledger,ownerRestoreMs:budget}),stop=o.start()
+ const ops=createOps({getCtx:()=>ctx,ledger,getStewardId:()=>ledger.state.settings.stewardId,requests:new Map(),orchestration:o})
+ const ingress=(id,auth={privateOwner:source,routingId:'feishu:'+id})=>ops.handle('ask',{sessionId:'root',text:'交给 助手甲 验证首条',requestId:id},auth)
+ const enter=(rpcId,def=root)=>o.event(def,{type:'user/message',data:{source:{kind:'user',rpcId}}})
+ const delegate=()=>o.propose({action:'delegate',goal:'验证首条'})
+ return {ledger,controller,ctx,o,stop,calls,root,actor,ingress,enter,delegate,prompt:()=>last,setAck:v=>promptAck=v}
+}
+test('first authenticated private ingress restores then reserves ticket before synchronous host user event',async()=>{
+ const x=coldOwner();try{
+  assert.equal(x.o.view().enabled,true);assert.equal(x.o.view().supported,false);await x.o.tick();assert.deepEqual(x.calls,[])
+  const prompt=x.controller.prompt;x.controller.prompt=async p=>{await x.enter(p.requestId);return prompt(p)}
+  assert.ok((await x.ingress('private-first')).ok);assert.deepEqual(x.calls,['restore','prompt'])
+  assert.match((await x.delegate()).message,/已入队/);assert.equal(x.ledger.state.orchestrationJobs.length,1)
+  assert.deepEqual(x.ledger.state.orchestrationJobs[0].to,source)
+ }finally{x.stop()}
+})
+test('owner panel uses same cold admission without Feishu authority or hidden refresh',async()=>{
+ const x=coldOwner();try{
+  assert.ok((await x.ingress('local-first',{ownerHttp:true})).ok);assert.deepEqual(x.calls,['restore','prompt'])
+  await x.enter(x.prompt().requestId);assert.match((await x.delegate()).message,/已入队/)
+  assert.equal(x.ledger.state.orchestrationJobs[0].to,null)
+ }finally{x.stop()}
+})
+test('wrong owner, disabled binding and revoked scope never restore or forward',async()=>{
+ for(const option of ['wrong-owner','binding-disabled','scope']){
+  const x=coldOwner({remote:option==='scope'?{allows:()=>false}:undefined});try{
+   if(option==='binding-disabled')x.ledger.state.settings.feishu.enabled=false
+   const r=await x.ingress('unauthorized',{privateOwner:option==='wrong-owner'?{...source,openId:'foreign'}:source})
+   assert.equal(r.ok,false);assert.deepEqual(x.calls,[])
+  }finally{x.stop()}
+ }
+})
+test('rebinding during cold restore never prompts; bad guard, failed restore and timeout preserve chat without a ticket',async()=>{
+ const rebound=coldOwner({restore:({ledger,actor,attach})=>{ledger.state.settings.feishu.boundAt++;attach();return {agent:actor}}})
+ try{assert.equal((await rebound.ingress('rebound')).ok,false);assert.deepEqual(rebound.calls,['restore'])}finally{rebound.stop()}
+ for(const option of ['bad-guard','rejected','timeout']){
+  let settle, complete
+  const x=coldOwner({budget:20,denyGuard:option==='bad-guard',restore:option==='timeout'?v=>new Promise(r=>{settle=r;complete=()=>{v.attach();settle({agent:v.actor})}}):option==='rejected'?()=>({error:{code:'session/not-found'}}):undefined})
+  try{
+   assert.ok((await x.ingress('fallback')).ok);assert.deepEqual(x.calls,['restore','prompt'])
+   complete?.()
+   await x.enter('fallback');assert.match((await x.delegate()).message,/无法核实/);assert.equal(x.ledger.state.orchestrationJobs,undefined)
+  }finally{x.stop()}
+ }
+})
+test('an explicit host refusal or a different published session identity revokes/invalidates the ingress ticket',async()=>{
+ for(const refused of [true,false]){
+  const x=coldOwner();try{
+   if(refused)x.setAck({accepted:false})
+   assert.equal((await x.ingress('attempt')).ok,!refused)
+   await x.enter('attempt',refused?x.root:{id:'root',header:{cwd:tmpdir()}})
+   assert.match((await x.delegate()).message,/无法核实/)
+   assert.equal(x.ledger.state.orchestrationJobs,undefined)
+  }finally{x.stop()}
+ }
+})

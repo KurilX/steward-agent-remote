@@ -561,7 +561,7 @@ export function createOps(deps) {
     const input = body && typeof body === 'object' ? body : {}
     const isOwnerCall=()=>{
       const bound=ledger.snapshot().settings.feishu
-      return ownerHttp || (!!privateOwner && !!bound?.boundOpenId && !!bound.boundChatId && privateOwner.openId===bound.boundOpenId && privateOwner.chatId===bound.boundChatId && privateOwner.appId===bound.appId && privateOwner.boundAt===bound.boundAt)
+      return ownerHttp || (!!privateOwner && bound?.enabled!==false && !!bound?.boundOpenId && !!bound.boundChatId && privateOwner.openId===bound.boundOpenId && privateOwner.chatId===bound.boundChatId && privateOwner.appId===bound.appId && privateOwner.boundAt===bound.boundAt)
     }
     const ownerCall=isOwnerCall()
 
@@ -999,9 +999,16 @@ export function createOps(deps) {
           if(!isOwnerCall())return fail('飞书所有者绑定已改变','steward/owner-only')
         }
         const controller = ctx.get('sessionController')
+        let revokeIngress
         try {
           const requestId=customRequestId||`steward-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,8)}`
-          if(ownerCall&&sessionId===getStewardId())deps.orchestration?.remember(requestId,{text,sourceId:routingId||requestId,to:privateOwner})
+          if(ownerCall&&sessionId===getStewardId()){
+            const authorized=()=>sessionId===getStewardId()&&isOwnerCall()&&canSeeSession(ctx,sessionId)
+            if(deps.orchestration?.prepareIngress){
+              revokeIngress=await deps.orchestration.prepareIngress(sessionId,requestId,{text,sourceId:routingId||requestId,to:privateOwner,authorized})
+            }
+            if(!authorized()){revokeIngress?.();return fail('总管家或飞书所有者授权已改变','steward/owner-only')}
+          }
           const response=await controller.prompt(
             {requestId,
               sessionId,
@@ -1011,8 +1018,9 @@ export function createOps(deps) {
             },
             NO_ABORT_SIGNAL,
           )
-          if(response?.accepted===false||response?.ok===false)return fail('宿主拒绝发送消息','steward/ask-refused')
+          if(response?.accepted===false||response?.ok===false){revokeIngress?.();return fail('宿主拒绝发送消息','steward/ask-refused')}
         } catch (err) {
+          revokeIngress?.()
           return fail(`发送失败：${err?.code ?? ''} ${err?.message ?? String(err)}`)
         }
         await ledger.audit({ action: 'ask', target: sessionId, after: { mode, text: text.slice(0, 120) }, confirmation: 'once' })
