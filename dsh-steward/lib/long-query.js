@@ -1,5 +1,6 @@
 // Owner work and scoped investigations share one lease per registered helper.
 import path from 'node:path'
+import {restoreLane} from './helper-restore.js'
 import {createHelp} from './dispatch-control.js'
 import { createHash, randomUUID } from 'node:crypto'
 import {createReadLanes} from "./perf-read.js"
@@ -89,6 +90,7 @@ const reasons={
   lease:'可用助手有未结的派发记录，请先核对接单和回传',
   timeout:'等待宿主确认助手或工作区超时，当前无法确认空闲',
   host:'宿主会话读取失败，当前无法确认空闲',
+  cold:'已登记助手尚未能安全恢复；请在 DSH 打开该助手并核对工作区',
   unknown:'宿主没有提供足够的当前状态来确认助手与工作区',
   scope:'助手不再在允许派发的范围内',
   target:'没有明确匹配的常用目标',
@@ -121,11 +123,14 @@ function liveLocal(ctx,id){
     return {state:'local',workspace:current}
   }catch{return null}
 }
-export async function dispatchLongQuery({ctx,ledger,owner,text,requestId,generic=false,transfer,onlyHelper=null,canDispatch=()=>true,perfStats,strictReceipt=false,scopeText=text}) {
+// Only an orchestration retry of a provably pre-delivery wait can reopen an ID.
+export const retryableWait=j=>j?.status==='waiting'&&['none','busy','lease','workspace','host','unknown','timeout','cold'].includes(j.reasonCode)
+export async function dispatchLongQuery({ctx,ledger,owner,text,requestId,generic=false,transfer,onlyHelper=null,canDispatch=()=>true,perfStats,strictReceipt=false,retryWaiting=false,scopeText=text}) {
   if(!generic && !investigation(text)) return null
   const id=(generic?'steward-work-':'long-query-')+digest(owner+'\0'+(requestId||randomUUID()))
   const old=records(ledger.snapshot()).find(j=>j.id===id && j.owner===owner)
-  if(old)return receipt(old)
+  const reopen=old&&retryWaiting&&strictReceipt&&old.strictReceipt&&retryableWait(old)
+  if(old&&!reopen)return receipt(old)
   const controller=ctx.get('sessionController'), read=readHost(controller)
   const steward=ledger.snapshot(), entries=Object.values(steward.watch||{})
   const allowedHelper=e=>generic?e?.tag==='管家助手':assistant(e)
@@ -152,13 +157,24 @@ export async function dispatchLongQuery({ctx,ledger,owner,text,requestId,generic
     const dir=absolute(item?.cwd)
     return dir?{state:'listed',workspace:dir}:null
   }
+  const localMatches=(project,root)=>Boolean(project?.workspace&&(paths.length?paths.every(p=>inside(p,project.workspace)):same(project.workspace,root?.workspace)))
+  const restoredSession=new Map()
+  const coldIds=new Set([...listed.values()].filter(i=>i.agentAvailable===false).map(i=>i.sessionId))
   const policy=helper=>{
     if(!canRead(helper))return 'scope'
     const item=listed.get(helper)
     const local=liveLocal(ctx,helper)
     if(item?.remote===true||item?.host||local?.state==='workspace')return 'workspace'
     if(!item && local?.state!=='local')return catalog.state==='timeout'?'timeout':catalog.state==='error'?'host':'unknown'
-    if(item?.agentAvailable===false&&local?.state!=='local')return 'unknown'
+    if(coldIds.has(helper)){
+      const ownerLocal=liveLocal(ctx,owner), listedRoot=absolute(item.cwd)
+      if(item.origin==='subagent'||(item.formatStatus&&item.formatStatus!=='current'))return 'scope'
+      if(!listedRoot||same(listedRoot,path.parse(listedRoot).root)||ownerLocal?.state!=='local')return 'unknown'
+      if(!localMatches({workspace:listedRoot},ownerLocal))return 'workspace'
+      if(local?.state!=='local')return 'cold'
+      if(!localMatches(local,ownerLocal))return 'workspace'
+      if(restoredSession.has(helper)&&ctx.get('agents')?.get?.(helper)?.session!==restoredSession.get(helper))return 'unknown'
+    }
     if(generic){
       const project=currentProject(helper), root=paths.length?null:currentProject(owner)
       if(root?.state==='workspace')return 'workspace'
@@ -175,7 +191,7 @@ export async function dispatchLongQuery({ctx,ledger,owner,text,requestId,generic
     const v=r.value
     if(v?.running===true || Array.isArray(v?.queue)&&v.queue.length || Array.isArray(v?.pendingInput)&&v.pendingInput.length)return 'busy'
     if(v?.running!==false||!Array.isArray(v.queue)||(v.pendingInput!=null&&!Array.isArray(v.pendingInput)))return 'unknown'
-    if((!listed.has(helper)||listed.get(helper)?.agentAvailable===false) && (v.active!==true||!Array.isArray(v.pendingInput)||liveLocal(ctx,helper)?.state!=='local'))return 'unknown'
+    if((!listed.has(helper)||coldIds.has(helper)) && (v.active!==true||!Array.isArray(v.pendingInput)||liveLocal(ctx,helper)?.state!=='local'))return 'unknown'
     if(v.active===false)return 'unknown'
     return null
   }
@@ -194,9 +210,39 @@ export async function dispatchLongQuery({ctx,ledger,owner,text,requestId,generic
     const code=await assess(key)
     return {e,code}
   },6)
+  // Prefer an already-warm idle helper. Only if none qualifies, activate at
+  // most ONE positively identified cold local candidate, never the whole list.
+  // Persisted cwd is a prefilter, not authorization to send the task.
+  if(!assessments.some(a=>!a.code) && typeof controller?.resolveAgent==='function'){
+    const lane=restoreLane(controller)
+    const canWake=id=>{
+      const s=ledger.snapshot(), item=listed.get(id), project=absolute(item?.cwd), root=liveLocal(ctx,owner)
+      if(!canRead(owner)||s.settings.stewardId!==owner||!canRead(id)||s.watch?.[id]?.tag!=='管家助手'||leased(s,id))return false
+      if(!coldIds.has(id)||item?.running!==false||item.remote===true||item.host||item.origin==='subagent'||(item.formatStatus&&item.formatStatus!=='current'))return false
+      if(!root||root.state!=='local'||!project||same(project,path.parse(project).root)||!localMatches({workspace:project},root))return false
+      try{return !ctx.get('agents')?.get?.(id)&&typeof ctx.get('sessions')?.get==='function'}catch{return false}
+    }
+    const selected=assessments.find(a=>a.code==='cold'&&canWake(a.e.sessionId)&&lane.available(a.e.sessionId))
+    if(selected){
+      const key=selected.e.sessionId
+      const passive=await probe('passive:'+key,s=>controller.state({sessionId:key},s),250,AbortSignal.timeout(280))
+      const pv=passive.value
+      const busy=pv?.running===true||pv?.queue?.length>0||pv?.pendingInput?.length>0
+      const resolved=busy?null:await lane.resolve(key,()=>canWake(key))
+      const session=resolved?.agent?.session
+      const attached=()=>{try{return ctx.get('agents')?.get?.(key)?.session}catch{return null}}
+      // Activation does not constitute acceptance. Verify the published session
+      // object, active state, pending input and live execution host/cwd anew.
+      if(!resolved?.error&&session?.id===key&&session===attached()){
+        restoredSession.set(key,session)
+        selected.code=await idle(key,AbortSignal.timeout(500),460)
+      }else selected.code=busy?'busy':'cold'
+    }
+  }
   const saved=await ledger.mutate(s=>{
     s.longQueries||=[]
-    if(s.longQueries.some(j=>j.id===id))return null
+    const index=s.longQueries.findIndex(j=>j.id===id)
+    if(index>=0&&(!reopen||s.longQueries[index]!==old||!retryableWait(old)))return null
     if(s.settings.stewardId!==owner)throw Error('总管家已变更')
     // Retain the old request ID: even when the lease expires it is never replayed.
     for(const j of s.longQueries)if(!j.strictReceipt&&active(j)&&Date.now()-j.at>86400000){j.status='ended';j.reason='回传超时，请人工核对'}
@@ -205,9 +251,10 @@ export async function dispatchLongQuery({ctx,ledger,owner,text,requestId,generic
     const code=!canRead(owner)?'denied':!generic&&!targets.length?
       (catalog.state==='timeout'?'timeout':catalog.state==='error'?'host':'target'):
       targets.length>4?'broad':helper?null:!candidates.length?'none':
-      ['timeout','host','unknown','lease','busy','workspace','scope'].find(r=>counts.has(r))||'unknown'
+      ['cold','timeout','host','unknown','lease','busy','workspace','scope'].find(r=>counts.has(r))||'unknown'
     const j={id,owner,generic,...(strictReceipt?{strictReceipt:true}:{}),needsHelper:code==='none',goal:generic?'用户委托':'只读对照会话事件与环境证据',targets,targetNames:targets.slice(0,4).map(t=>String(s.watch[t]?.alias||listed.get(t)?.projections?.values?.title||t).slice(0,50)),
       at:Date.now(),status:code?'waiting':'reserved',reason:code?reasons[code]:null,reasonCode:code,helper:code?null:helper.sessionId,label:code?'':String(helper.alias||'管家助手').slice(0,60)}
+    if(index>=0){s.longQueries[index]=j;return j}
     if(s.longQueries.length>=500){const i=s.longQueries.findIndex(x=>!active(x));if(i<0)throw Error('调查记录已满，请人工核对未结调查');s.longQueries.splice(i,1)}
     s.longQueries.push(j);return j
   })

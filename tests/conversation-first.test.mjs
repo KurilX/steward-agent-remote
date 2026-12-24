@@ -76,3 +76,42 @@ test('untrusted child or native user turn without ingress ticket cannot create; 
  x.ledger.state.settings.feishu.boundAt=9;const count=x.notifications.length;await x.ev('a','assistant/message',{message:{content:'private'}});await x.ev('a','turn/end',{reason:'completed',turn:4})
  assert.equal(x.notifications.length,count);assert.doesNotMatch(x.o.context('root'),/private/);await x.ev('root','turn/end');await x.owner('面板查询','local');x.begin('local');assert.match(x.o.context('root'),/private/)
  }finally{x.stop()}})
+
+test('rechecks reuse one pre-send RPC and preserve the visible wait timestamp with one outbound waiting notice',async()=>{const x=f({busy:true});try{
+ await x.o.configure(true);await x.make('请交给 调研助手A 核对文档','fs-repeat',{privateOwner:source})
+ await x.o.tick();const j=x.ledger.state.orchestrationJobs[0],before=x.o.view().jobs[0],rpc=j.rpc
+ for(let i=0;i<4;i++){x.clock(100001);await x.o.tick();assert.equal(x.o.view().jobs[0].updatedAt,before.updatedAt)}
+ assert.equal(x.ledger.state.longQueries.length,1);assert.equal(j.rpc,rpc);assert.equal(j.attempt,5)
+ assert.equal(x.notifications.filter(n=>n.text.includes('等待可用助手')).length,1)
+ assert.equal(x.calls.filter(p=>p.sessionId==='a').length,0)
+ x.ctx.get('sessionController').state=async()=>({active:true,running:false,queue:[],pendingInput:[]})
+ x.clock(100001);await x.o.tick()
+ assert.equal(j.status,'accepted');assert.equal(x.calls.filter(p=>p.sessionId==='a').length,1);assert.equal(x.ledger.state.longQueries.length,1)
+ assert.equal(x.notifications.filter(n=>n.text.includes('宿主已接受')).length,1)
+}finally{x.stop()}})
+test('ordinary chat and pure status do not append no-task footers; an unverified dispatch claim still gets corrected',async()=>{const x=f();try{
+ await x.o.configure(true)
+ for(const [id,text] of [['chat','你好'],['query','查进度'],['claim','做完了吗']]){
+  await x.owner(text,id);x.begin(id);if(id==='query')await x.o.propose({action:'status'})
+  await x.ev('root','assistant/message',{content:id==='claim'?'已派发给助手。':'你好。'});await x.ev('root','turn/end')
+  if(id==='claim')assert.match(x.o.footer(id),/本轮未创建新任务/);else assert.equal(x.o.footer(id),'')
+ }
+}finally{x.stop()}})
+
+test('same status family does not re-notify on fluctuating host details; an ambiguous handoff never becomes a retry',async()=>{const x=f({busy:true});try{
+ await x.o.configure(true);const c=x.ctx.get('sessionController')
+ const states=[()=>({running:false}),()=>{throw Error('synthetic host error')},()=>({active:false,running:false,queue:[],pendingInput:[]})]
+ c.state=states[0];await x.make('交给 调研助手A 核对示例','oscillate',{privateOwner:source});await x.o.tick()
+ for(const fn of states.slice(1)){c.state=fn;x.clock(100001);await x.o.tick()}
+ assert.equal(x.notifications.filter(n=>n.text.includes('等待可用助手')).length,1)
+ assert.equal(x.ledger.state.longQueries.length,1);assert.equal(x.calls.filter(p=>p.sessionId==='a').length,0)
+ c.state=()=>({active:true,running:false,queue:[],pendingInput:[]})
+ const send=c.prompt;c.prompt=async body=>{await send(body);return {}}
+ x.clock(100001);await x.o.tick();assert.equal(x.o.view().jobs[0].status,'unknown')
+ x.clock(999999);await x.o.tick();assert.equal(x.calls.filter(p=>p.sessionId==='a').length,1)
+}finally{x.stop()}})
+test('task promise without any official tool keeps the no-task warning even when phrased indirectly',async()=>{const x=f();try{
+ await x.o.configure(true);await x.owner('帮我核对代码','no-tool');x.begin('no-tool')
+ await x.ev('root','assistant/message',{content:'这就去办。'});await x.ev('root','turn/end')
+ assert.match(x.o.footer('no-tool'),/本轮未创建新任务/)
+}finally{x.stop()}})
