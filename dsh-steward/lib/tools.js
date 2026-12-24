@@ -130,7 +130,7 @@ export function createTools(deps) {
   if(deps.orchestration)register({
     name:'steward_orchestrate',
     description:'在总管家原会话内统筹任务：status 查系统事实；delegate 将明确执行要求持久入队，可指定登记助手 ID；revise/cancel 调整尚未投递的任务。不负责直接执行。',
-    parameters:{action:{type:'string',required:true},goal:{type:'string'},helper:{type:'string'},task:{type:'string'}},
+    parameters:{action:{type:'string',required:true},goal:{type:'string',description:'给执行助手的独立任务正文。保留所有者的实质目标、限制和交付格式；不要把派给谁、调用何种派单工具、回执要求等统筹指令放进正文。'},helper:{type:'string',description:'可选。所有者已唯一指定助手时省略；否则可用已登记的会话 ID。'},task:{type:'string'}},
     output:{...ok({message:{type:'string',required:true}}),render:(_args,v)=>textBlocks(v.message)},
     timeoutMs:READ_TIMEOUT,isConcurrencySafe:()=>false,
     async execute(args,exec){if(!exec?.agent||exec.agent.id!==getStewardId())return {message:'未创建任务：工具不属于当前总管家。'};return deps.orchestration.on()?deps.orchestration.propose(args):{message:'未创建任务：统筹模式未开启。'}}

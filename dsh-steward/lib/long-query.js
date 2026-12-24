@@ -277,8 +277,8 @@ export async function dispatchLongQuery({ctx,ledger,owner,text,requestId,generic
     }
     const s=ledger.snapshot()
     if(!canRead(owner)||s.settings.stewardId!==owner||!canRead(job.helper)||!allowedHelper(s.watch?.[job.helper])||targets.some(t=>!s.watch?.[t]||!canRead(t)))throw Error('scope changed')
-    // Scoped investigations contain numeric evidence only; general work uses the exact owner's request.
-    const msg=generic?'来自所有者的单项委托（只在本助手的工作区和既有权限内处理，不扩大权限，不自行派生或转派；需要批准的操作仍须向用户确认）。仅以当前任务为范围，不夹带其他会话记录。完成后汇报结果、验证与未完成项。\n'+text:'只读调查：仅分析下列结构化会话证据。不使用工具或执行命令，不接管决策。按目标编号对照端口、进程和时间，指出可证实的事实及未确认项。回合结束不是进程关停；缺少数据请直说，不推断因果。\n'+JSON.stringify(samples)
+    // Scoped investigations use numeric evidence only. For orchestration, scopeText remains internal to routing, while text is the execution brief.
+    const msg=generic?'来自所有者的单项委托（只在本助手的工作区和既有权限内处理，不扩大权限，不自行派生或转派；需要批准的操作仍须向用户确认）。仅执行下面的任务，不调用总管家派单工具。按任务指定的格式返回结果；未指定时，再汇报结果、验证与未完成项。\n任务正文：\n'+text:'只读调查：仅分析下列结构化会话证据。不使用工具或执行命令，不接管决策。按目标编号对照端口、进程和时间，指出可证实的事实及未确认项。回合结束不是进程关停；缺少数据请直说，不推断因果。\n'+JSON.stringify(samples)
     if(policy(job.helper))throw Error('scope changed')
     if(generic && transfer)transfer(job.helper,id)
     sent=true

@@ -115,3 +115,42 @@ test('task promise without any official tool keeps the no-task warning even when
  await x.ev('root','assistant/message',{content:'这就去办。'});await x.ev('root','turn/end')
  assert.match(x.o.footer('no-tool'),/本轮未创建新任务/)
 }finally{x.stop()}})
+
+test('worker sees only execution brief, routing words stay in owner turn, exact result reaches original recipient',async()=>{
+ const x=f();try{
+  await x.o.configure(true)
+  const brief='不要读写文件。最终只回复 QA-DISPATCH-BRIEF-OK'
+  const input='派给 a 执行，不要自己做。请调用 steward_orchestrate，并查看派发记录。任务：'+brief
+  await x.owner(input,'brief',{privateOwner:source,routingId:'brief-fs'});x.begin('brief')
+  assert.match((await x.o.propose({action:'delegate',goal:brief,helper:' 调研助手A '})).message,/已入队/)
+  await x.o.tick();const p=x.calls.at(-1);assert.equal(p.sessionId,'a')
+  const wire=p.content[0].text
+  assert.ok(wire.endsWith(brief));assert.ok(!wire.includes(input));assert.doesNotMatch(wire,/steward_orchestrate|查看派发记录|派给 a/)
+  await x.ev('a','user/message',{source:{kind:'user',rpcId:p.requestId}})
+  await x.ev('a','assistant/message',{message:{content:'QA-DISPATCH-BRIEF-OK'}})
+  await x.ev('a','turn/end',{reason:{kind:'completed'},turn:9})
+  assert.equal(x.ledger.state.orchestrationJobs[0].result,'QA-DISPATCH-BRIEF-OK')
+  assert.ok(x.notifications.some(n=>n.to.chatId==='p'&&n.text.endsWith('助手回报：QA-DISPATCH-BRIEF-OK')))
+ }finally{x.stop()}
+})
+test('unknown or ambiguous alias cannot route and exact IDs are not prefix matches; blank optional helper uses owner lock',async()=>{
+ const x=f();try{
+  await x.o.configure(true)
+  x.ledger.state.watch.c={sessionId:'c',tag:'管家助手',alias:'同名助手'}
+  x.ledger.state.watch.d={sessionId:'d',tag:'管家助手',alias:'同名助手'}
+  await x.owner('派给 a 核对代码','choices');x.begin('choices')
+  assert.match((await x.o.propose({action:'delegate',goal:'核对代码',helper:'同名助手'})).message,/不是唯一/)
+  assert.match((await x.o.propose({action:'delegate',goal:'核对代码',helper:'  '})).message,/已入队/)
+  assert.equal(x.ledger.state.orchestrationJobs[0].only,'a')
+  assert.deepEqual(targetOf('派给 session-abcd-extra 核对代码',{a:{sessionId:'session-abcd',tag:'管家助手'}}),{explicit:true,only:null})
+ }finally{x.stop()}
+})
+test('original owner worktree still constrains dispatch when missing from brief',async()=>{
+ const x=f();try{
+  await x.o.configure(true)
+  await x.owner('派给 a 在 /different-qa-workspace 核对代码','scope');x.begin('scope')
+  assert.match((await x.o.propose({action:'delegate',goal:'核对代码'})).message,/已入队/)
+  await x.o.tick();assert.equal(x.calls.filter(call=>call.sessionId!=='root').length,0)
+  assert.equal(x.o.view().jobs[0].status,'waiting')
+ }finally{x.stop()}
+})

@@ -21,7 +21,8 @@ const norm=s=>String(s||'').normalize('NFKC').toLowerCase().trim()
 export function targetOf(text,watch){
  const m=norm(text).match(/(?:交给|派给|转给|指派给|派发给|委托给|让)\s*[「“"']?([^\s，。；！？：、」”"'|]{1,80})/);if(!m)return {explicit:false}
  const candidates=Object.values(watch||{}).filter(e=>e.tag==='管家助手')
- let hits=candidates.filter(e=>[e.alias,e.sessionId].some(n=>n&&m[1].startsWith(norm(n))))
+ const exact=candidates.filter(e=>[e.alias,e.sessionId].some(n=>n&&m[1]===norm(n)))
+ let hits=exact.length?exact:candidates.filter(e=>e.alias&&m[1].startsWith(norm(e.alias)))
  if(!hits.length&&/^[a-z](?:$|去|来|查|做|处理)/.test(m[1]))hits=candidates.filter(e=>norm(e.alias).endsWith(m[1][0]))
  return {explicit:!!hits.length||!m[0].startsWith('让')||/助手/.test(m[1])||/^[a-z](?:$|去|来|做|查|处理)/.test(m[1]),only:hits.length===1?hits[0].sessionId:null}
 }
@@ -81,11 +82,20 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now}){
     if(args.action==='revise'&&(!args.goal||typeof args.goal!=='string'||args.goal.length>2000))return malformed(t,'需有效的调整说明。')
     const before={...j};held.add(j.id);try{await ledger.mutate(x=>{if(!['pending','waiting'].includes(j.status))throw Error('投递状态已变');if(args.action==='cancel')j.status='cancelled';else {j.status='pending';j.goal=plain(args.goal);j.instruction=(j.instruction+'\n所有者修订：'+plain(t.text)).slice(-4000);j.nextAt=0}j.version++;j.at=now();j.reason='';receipt(x,j.owner,format(j))})}catch(err){Object.assign(j,before);receipt(s(),j.owner,'未确认任务调整，保留上次状态。');throw err}finally{held.delete(j.id)}t.job=j.id;return {message:format(j)}
    }
-   if(typeof args.goal!=='string'||!args.goal.trim()||args.goal.length>2000||args.helper!=null&&s().watch?.[args.helper]?.tag!=='管家助手')return malformed(t,'目标或登记助手无效。')
-   if(t.explicit&&(!t.only||args.helper&&t.only!==args.helper))return malformed(t,'请澄清指定助手，不能擅自换人。')
+   if(typeof args.goal!=='string'||!args.goal.trim()||args.goal.length>2000)return malformed(t,'任务正文须为 1 至 2000 字符。')
+   if(t.explicit&&!t.only)return malformed(t,'请澄清指定助手，不能擅自换人。')
+   if(t.only&&s().watch?.[t.only]?.tag!=='管家助手')return malformed(t,'原指定助手已不在登记名单，不会换人。')
+   if(args.helper!=null&&typeof args.helper!=='string')return malformed(t,'helper 须填已登记助手 ID，或省略。')
+   const selector=norm(args.helper)
+   const candidates=selector?Object.values(s().watch||{}).filter(e=>e.tag==='管家助手'):[]
+   const exact=candidates.filter(e=>norm(e.sessionId)===selector)
+   const hits=exact.length?exact:candidates.filter(e=>norm(e.alias)===selector)
+   if(selector&&hits.length!==1)return malformed(t,'helper 不是唯一登记助手。请使用会话 ID；原消息已唯一指定助手时，可以省略 helper。')
+   const chosen=hits[0]?.sessionId||null
+   if(t.explicit&&chosen&&chosen!==t.only)return malformed(t,'请澄清指定助手，不能擅自换人。')
    if(t.text.length>4000||[t.text,args.goal].some(v=>plain(v)!==v.replace(/[\x00-\x1f]/g,' ').trim()))return malformed(t,'委托过长、含敏感数据或隐藏内容，不能跨会话转发。')
    const id='T-'+t.source.slice(0,16);if((s().orchestrationRetired||[]).includes(id))return {message:'该来源任务已处理并归档，不会重新投递。'};if(held.has(id))return {message:'正在确认这次任务的持久化记录，尚未确认入队。'};let j=rows(s()).find(j=>j.owner===owner()&&j.id===id);if(j){t.job=id;return {message:format(j)}}
-   j={id,owner:t.owner,to:t.to,goal:plain(args.goal),instruction:plain(t.text),only:t.only||args.helper||null,status:'pending',version:1,at:now(),attempt:0,nextAt:0}
+   j={id,owner:t.owner,to:t.to,goal:plain(args.goal),instruction:plain(t.text),only:t.only||chosen,status:'pending',version:1,at:now(),attempt:0,nextAt:0}
    held.add(id);try{await ledger.mutate(x=>{if(!trusted()||turn!==t)throw Error('所有者输入已改变');x.orchestrationJobs||=[];if(rows(x).some(i=>i.id===id))return
      if(rows(x).length>=250){const a=rows(x).findIndex(final);x.orchestrationRetired||=[];if(a<0||x.orchestrationRetired.length>=10000)throw Error('任务台账已满，未创建新任务');x.orchestrationRetired.push(rows(x)[a].id);rows(x).splice(a,1)} rows(x).push(j);receipt(x,j.owner,format(j))})}catch(err){const idx=rows(s()).indexOf(j);if(idx>=0)rows(s()).splice(idx,1);receipt(s(),t.owner,'未确认持久化，本轮未派发。');throw err}finally{held.delete(id)}
    t.job=id;if(t.rpc)reports?.bindTask?.(t.rpc,id);kick();return {message:format(j)}
@@ -157,7 +167,7 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now}){
        j.status='sending';j.at=now()
      })
      const can=()=>!closed&&on()&&verified()&&j.owner===owner()&&same(s().settings,j.to)
-     await dispatchLongQuery({ctx:getCtx(),ledger,owner:j.owner,text:j.instruction+'\n总管家任务摘要（限上述所有者范围）：'+j.goal,requestId:key,generic:true,onlyHelper:j.only,canDispatch:can,strictReceipt:true,retryWaiting:retry||j.attempt>1,scopeText:j.instruction,
+     await dispatchLongQuery({ctx:getCtx(),ledger,owner:j.owner,text:j.goal,requestId:key,generic:true,onlyHelper:j.only,canDispatch:can,strictReceipt:true,retryWaiting:retry||j.attempt>1,scopeText:j.instruction,
       transfer:(target,id)=>reports?.handoffTask?.(j.id,target,id)})
      await reconcile(j)
    }catch{await update(j,'unknown','无法核实接单，未重试。')}
