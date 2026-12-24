@@ -351,7 +351,7 @@ export function compactCard(card) {
     header: { title: { tag: 'plain_text', content } }, elements: children,
   })
   // 0.7.1：提问卡片首屏必须能看到完整选项，不折叠正文。
-  const keepOpen = card?._kind === 'question'
+  const keepOpen = card?._kind === 'question' || card?._kind === 'completion-report'
   const isPanel = card?._kind === 'panel'
   const visibleRows = isPanel ? 3 : 2
   const actions = card.elements.filter(e => e.tag === 'action')
@@ -2136,6 +2136,7 @@ export function createFeishuGateway(deps) {
 
   async function sendPage(client,chatId,cards,options,id,index) {
     const card=cards[index]
+    if(options?.guard&&!options.guard())return {count:0,scope:true}
     const actions=(card._optionRows?card:cards.at(-1)).elements.filter(e=>e.tag==='action')
     const payload=compactCard({...card,elements:[...card.elements.filter(e=>e.tag!=='action'),...actions]})
     delete payload._truncated
@@ -2160,7 +2161,11 @@ export function createFeishuGateway(deps) {
         return {count:1,fallback:false}
       }catch(err){if(!feishuCardRejected(err))throw err;cause='飞书明确拒绝卡片格式'}
     }
-    const text=(card._optionRows?'无法显示完整的可点选项，以下改用文字回答。\n':'')+cardsPlainText(cards.slice(index))
+    if(options?.guard&&!options.guard())return {count:0,scope:true}
+    const fallback=cardsPlainText(cards.slice(index))
+    const text=card._kind==='completion-report'
+      ? fallback.replace(/^\s{0,3}#{1,6}\s+/gm,'').replace(/\*\*([^*\n]+)\*\*/g,'$1').replace(/`([^`\n]+)`/g,'$1')
+      : (card._optionRows?'无法显示完整的可点选项，以下改用文字回答。\n':'')+fallback
     const receipt=await sendPlainPage(client,chatId,text,options,0)
     if(!receipt)throw Error('飞书未确认文字是否发送；未重复发送')
     return {count:1,fallback:true,error:cause}
@@ -3194,6 +3199,27 @@ export function createFeishuGateway(deps) {
       if(!samePrivateBinding(to))return {state:'scope'}
       const view=buildFeishuSummaryReport(report,{id,owner})
       return sendSummaryPage(view,0,to,owner,view.scope,null,stillValid)
+    },
+    async notifyCompletionReport(text,to){
+      const guard=()=>samePrivateBinding(to)
+      if(!guard())return {state:'scope'}
+      const client=await withClient()
+      if(!guard())return {state:'scope'}
+      if(!client)return {state:'not-sent'}
+      // Completion-report writes a title and model line before the generated body.
+      // Keep them outside the rich Markdown, and preserve the body's list/bold boundaries.
+      const [title,model,...lines]=cleanVisibleText(text).replace(/\r\n?/g,'\n').trim().split('\n')
+      const body=formatReplyText(lines.join('\n'))
+        .replace(/^ {0,3}#{1,6}[ \t]+([^\n]+)$/gm, (_, heading) =>
+          '**'+heading.replace(/[ \t]+#+[ \t]*$/,'').replace(/\*\*/g,'').trim()+'**')
+        .replace(/^`{3,}[^\n]*$/gm,'')
+        .replace(/`{1,2}([^`\n]+)`{1,2}/g, (_, code) => '「'+code.replace(/\*/g,'＊')+'」')
+      if(!body)return {state:'not-sent'}
+      const cards=buildCards({title,template:'green',maxChars:3500,parts:[model,body]}).map(c=>({...c,_kind:'completion-report'}))
+      try {
+        const result=await sendCards(client,to.openId,cards,{receiveIdType:'open_id',guard})
+        return result.scope?{state:'scope'}:{state:'sent',fallback:result.fallback}
+      }catch{return {state:'unknown'}}
     },
     async notifyModel(text,to){
       const valid=()=>{const c=settingsOf();return !!(to&&c.enabled&&to.openId===c.boundOpenId&&to.chatId===c.boundChatId&&to.appId===c.appId&&to.boundAt===c.boundAt)}

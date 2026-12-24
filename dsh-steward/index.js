@@ -200,7 +200,7 @@ export function apply(ctx, config) {
   // 后台生成无工具报告、更新台账，不向总管家投递模拟的用户消息。
   // 去重 / 合并 / 冷却 / 防循环都在 lib/notify.js 里；回调只做 try/catch，不影响宿主。
   ctx.effect(() => {
-    const notify = createAutoNotify({ getCtx, ledger, logger, scoped:orchestration.scoped, pushCompletions: feishu.pushCompletions, pushPatrol: feishu.pushPatrol, pushReport: feishu.notifyModel })
+    const notify = createAutoNotify({ getCtx, ledger, logger, scoped:orchestration.scoped, pushCompletions: feishu.pushCompletions, pushPatrol: feishu.pushPatrol, pushReport: feishu.notifyCompletionReport })
     const offSession = ctx.on('session/event', (session, event) => {
       try {
         notify.onSessionEvent(session, event)
