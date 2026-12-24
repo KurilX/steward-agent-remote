@@ -74,6 +74,34 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
  const enabled=()=>s().settings.orchestration?.enabled===true&&s().settings.orchestration.owner===owner()
  let off=null,timer=null,turn=null,busy=false,closed=false,probeExec=null,ingressEpoch=0
  const tickets=new Map(),children=new Map(),held=new Set(),footers=new Map(),definitions=new Map(),mixedChildren=new Set(),returnedTurns=new Set()
+ const noticeLanes=new Map(),originRpcs=new WeakMap()
+ // A slow Feishu receipt must not hold a shared delivery lock or block owner chat.
+ function ordered(key,sendOne){
+   const last=noticeLanes.get(key)||Promise.resolve()
+   const next=last.then(sendOne,sendOne)
+   noticeLanes.set(key,next)
+   const clean=()=>{if(noticeLanes.get(key)===next)noticeLanes.delete(key)}
+   next.then(clean,clean)
+   return next
+ }
+ function current(j){return !closed&&j.owner===owner()&&same(s().settings,j.to)&&rows(s()).includes(j)}
+ function sent(j){return j.notified===j.status+'|'+(j.reason||'')&&j.noticeState==='sent'&&
+   (j.status!=='waiting'||j.waitNoticeVersion===j.version)}
+ function statusLine(j){return '【系统任务回执】'+(j.result?format({...j,result:''})+'；可在「派发记录」查看助手回报。':format(j))}
+ function footer(rpc){
+   const f=footers.get(rpc)
+   return typeof f==='string'?f:f&&current(f)&&!sent(f)?statusLine(f):''
+ }
+ // Only the RPC which actually acted on a bound task uses the canonical reply.
+ // A normal follow-up, /tasks or unrelated conversation keeps its own prose.
+ function deliverTaskReply(rpc,emit){
+   const j=footers.get(rpc);if(!j||typeof j!=='object')return null
+   const at=j.at,status=j.status,reason=j.reason,version=j.version
+   return ordered(j.id,async()=>{
+     const valid=()=>current(j)&&j.at===at&&j.status===status&&j.reason===reason&&j.version===version&&!sent(j)
+     if(valid())await emit(statusLine(j),valid)
+   })
+ }
  const svc=n=>{try{return getCtx().get(n)}catch{return null}}
  const available=()=>!!(!closed&&off&&svc('sessionController')?.prompt&&svc('sessionController')?.list&&svc('sessionController')?.state&&svc('agents')?.get)
  const liveOwner=id=>{try{const a=svc('agents')?.get?.(id);return a?.id===id?a:null}catch{return null}}
@@ -170,10 +198,12 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
    j={id,owner:t.owner,to:t.to,goal:plain(args.goal),instruction:plain(t.text),only:t.only||chosen,status:'pending',version:1,at:now(),attempt:0,nextAt:0}
    held.add(id);try{await ledger.mutate(x=>{if(!trusted()||turn!==t)throw Error('所有者输入已改变');x.orchestrationJobs||=[];if(rows(x).some(i=>i.id===id))return
      if(rows(x).length>=250){const a=rows(x).findIndex(final);x.orchestrationRetired||=[];if(a<0||x.orchestrationRetired.length>=10000)throw Error('任务台账已满，未创建新任务');x.orchestrationRetired.push(rows(x)[a].id);rows(x).splice(a,1)} rows(x).push(j);receipt(x,j.owner,format(j))})}catch(err){const idx=rows(s()).indexOf(j);if(idx>=0)rows(s()).splice(idx,1);receipt(s(),t.owner,'未确认持久化，本轮未派发。');throw err}finally{held.delete(id)}
-   t.job=id;if(t.rpc)reports?.bindTask?.(t.rpc,id);kick();return {message:format(j)}
+   t.job=id;if(t.rpc){originRpcs.set(j,t.rpc);reports?.bindTask?.(t.rpc,id)}kick();return {message:format(j)}
  }
  const kick=()=>{const h=setTimeout(()=>void tick().catch(()=>{}),0);h.unref?.()}
  async function update(j,next,reason='',extra={}){
+  // Late controller failures or repeated child events cannot reopen a terminal job.
+  if(final(j))return
   const previous=visible(j)
   const unchanged=previous.status===next&&(previous.reason||'')===reason&&Object.keys(extra).every(k=>extra[k]===j[k])
   if(unchanged&&!j.retryWait)return
@@ -184,25 +214,34 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
   const waitKind=Object.keys(reasons).find(k=>reasons[k]===reason)||'other'
   const waitKey=['cold','timeout','host','unknown'].includes(waitKind)?'check-session':waitKind
   const alreadyNoticed=next==='waiting'&&j.waitNoticeVersion===j.version&&j.waitNotices?.includes(waitKey)
-  await ledger.mutate(x=>{
+  const persisted=ledger.mutate(x=>{
     const at=unchanged?previous.at:now()
     delete j.retryWait
     if(next!=='waiting'){delete j.waitNotices;delete j.waitNoticeVersion}
     Object.assign(j,extra,{status:next,reason,at})
     if(!unchanged)receipt(x,j.owner,format(j))
   })
-  if(unchanged||alreadyNoticed)return
-  if(j.to&&j.owner===owner()&&same(s().settings,j.to)&&(j.notified!==signature||(next==='waiting'&&j.waitNoticeVersion!=null&&j.waitNoticeVersion!==j.version))&&['waiting','accepted','unknown','returned','ended','refused'].includes(next)){
-    // Reserve this notice before I/O. An uncertain send never repeats the work or sends to a newer binding.
+  if(unchanged||alreadyNoticed||!j.to||!['waiting','accepted','unknown','returned','ended','refused'].includes(next))return persisted
+  const version=j.version
+  // Register before the first await: an owner turn ending while this write is
+  // pending must see the definitive notice outcome, not a stale progress snapshot.
+  const flush=ordered(j.id,async()=>{
+    await persisted
+    const valid=()=>current(j)&&j.version===version&&j.status===next&&j.reason===reason
+    if(!valid()||(j.notified===signature&&!(next==='waiting'&&j.waitNoticeVersion!=null&&j.waitNoticeVersion!==version)))return
+    // Persist the reservation before crossing the network boundary.
     await ledger.mutate(()=>{
       if(next==='waiting'){
         if(j.waitNoticeVersion!==j.version){j.waitNotices=[];j.waitNoticeVersion=j.version}
         j.waitNotices=[...new Set([...(j.waitNotices||[]),waitKey])]
       }
       j.notified=signature;j.noticeState='unknown'
-    });let outcome;try{outcome=await send?.('【系统任务回执】'+format({...j,noticeState:null}),j.to,{id:j.id,status:next,statusText:labels[next],goal:excerpt(plain(j.goal),100),label:j.label||'',reason:j.reason||'',result:j.result||''})}catch{}
-    await ledger.mutate(()=>{if(j.notified===signature)j.noticeState=['sent','not-sent','scope'].includes(outcome?.state)?outcome.state:'unknown'})
-  }
+    });if(!valid())return
+    let outcome;try{outcome=await send?.('【系统任务回执】'+format({...j,noticeState:null}),j.to,{id:j.id,status:next,statusText:labels[next],goal:excerpt(plain(j.goal),100),label:j.label||'',reason:j.reason||'',result:j.result||''},valid,originRpcs.get(j))}catch{}
+    await ledger.mutate(()=>{if(valid()&&j.notified===signature)j.noticeState=['sent','not-sent','scope'].includes(outcome?.state)?outcome.state:'unknown'})
+  })
+  // Attach a rejection handler even if an earlier network send holds the lane.
+  await Promise.all([persisted,flush])
  }
  async function reconcile(j){
    const r=(s().longQueries||[]).find(k=>k.id===j.rpc&&k.owner===j.owner)
@@ -275,17 +314,11 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
     // when the model omits the tool entirely or phrases a promise unusually.
     const pureChat=/^(?:你好|您好|嗨|哈喽|谢谢(?:你)?|收到|辛苦了|hi|hello|thanks)[！!。,.，\s]*$/i.test(t.text)
     if(!j&&!t.errors&&!t.claimed&&(t.checkedStatus||pureChat))return
-    // Independent Feishu notices own the full result. Never copy it into the
-    // steward reply as well (the notice can still be in flight at turn/end).
-    const currentNotice=j?.to&&j.notified===j.status+'|'+(j.reason||'')
-    if(currentNotice&&j.noticeState==='sent'&&(j.status!=='waiting'||j.waitNoticeVersion===j.version)){
-      if(footers.size>=250)footers.delete(footers.keys().next().value);footers.set(t.rpc,null);return
-    }
-    // Preserve authoritative status for uncertain delivery without sending
-    // duplicate result text. The complete scrubbed excerpt stays in the panel.
-    const detail=j?.to&&j.result?format({...j,result:''})+'；可在「派发记录」查看助手回报。':j?format(j):'本轮未创建新任务。'
-    const text='【系统任务回执】'+detail
-    if(footers.size>=250)footers.delete(footers.keys().next().value);footers.set(t.rpc,text)
+    // Preserve an identity, not a point-in-time status. Transport decides at
+    // delivery time whether a confirmed independent receipt already covers it.
+    const text=j?.to?statusLine(j):'【系统任务回执】'+(j?format(j):'本轮未创建新任务。')
+    if(footers.size>=250)footers.delete(footers.keys().next().value)
+    footers.set(t.rpc,j?.to?j:text)
     return ledger.mutate(x=>receipt(x,t.owner,j?format(j):text))}}
    return
   }
@@ -302,5 +335,5 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
   if(e.type==='assistant/message'){const k=children.get(id);if(k?.j){const c=e.data?.message?.content??e.data?.content;k.result=excerpt(receiptText(typeof c==='string'?c:Array.isArray(c)?c.filter(x=>x?.type==='text').map(x=>x.text).join('\n'):''))}}
   if(e.type==='turn/end'){const k=children.get(id);children.delete(id);if(k?.j){returnedTurns.add(id);const r=e.data?.reason?.kind||e.data?.reason;void finishLongQuery(ledger,id,k.j.rpc,e.data?.turn??null,r,!!k.result).catch(()=>{});return update(k.j,k.result&&['completed','success','stop'].includes(r)?'returned':'ended','',{result:k.result||''})}}
  }
- return {summaryRecipient:()=>trusted()&&turn.to?{...turn.to}:null,registerDefinition:def=>definitions.set(def.name,def),scoped:(id,rpc)=>returnedTurns.has(id)||mixedChildren.has(id)||rows(s()).some(j=>(rpc?j.rpc===rpc:!final(j))&&(j.helper===id||s().longQueries?.some(r=>r.id===j.rpc&&r.helper===id))),start,on,view,configure,prepareIngress,footer:rpc=>footers.get(rpc)||'',alreadyNotified:rpc=>footers.get(rpc)===null,remember,forget:id=>tickets.delete(id),context,propose,tick,event,history,historyItems,check}
+ return {summaryRecipient:()=>trusted()&&turn.to?{...turn.to}:null,registerDefinition:def=>definitions.set(def.name,def),scoped:(id,rpc)=>returnedTurns.has(id)||mixedChildren.has(id)||rows(s()).some(j=>(rpc?j.rpc===rpc:!final(j))&&(j.helper===id||s().longQueries?.some(r=>r.id===j.rpc&&r.helper===id))),start,on,view,configure,prepareIngress,footer,deliverTaskReply,alreadyNotified:rpc=>{const j=footers.get(rpc);return !!(j&&typeof j==='object'&&current(j)&&sent(j))},remember,forget:id=>tickets.delete(id),context,propose,tick,event,history,historyItems,check}
 }

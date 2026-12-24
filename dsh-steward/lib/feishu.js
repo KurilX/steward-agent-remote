@@ -1164,6 +1164,7 @@ export function createFeishuGateway(deps) {
     await ledger.audit({action:'feishu-report',target:entry.sessionId,after:{requestId:entry.id}})
   }
 
+  const ingressAcks = new Map() // only textual queue acknowledgements already in flight
   const replyRelays = new Map() // requestId -> { chatId, at, active, assistant }
   let relayStewardId = null // 最近一次转发时快照里的总管家会话 id
   const RELAY_TTL_MS = 10 * 60 * 1000
@@ -2061,6 +2062,17 @@ export function createFeishuGateway(deps) {
       ? event.data.reason
       : (typeof event.data?.reason?.kind === 'string' ? event.data.reason.kind : '')
     const prose = text !== '' ? text : (reason !== '' && reason !== 'completed' ? `（总管家这一轮结束了，原因：${reason}）` : '')
+    // A linked dispatch turn is a status reply, not an independent free-text
+    // announcement. Bind to its authoritative task and share the notice lane.
+    const linked=deps.orchestration?.deliverTaskReply?.(requestId,async(line,current)=>{
+      const to=entry.ownerBinding||entry.privateImageTo
+      const valid=()=>!!(to&&samePrivateBinding(to)&&current())
+      if(!valid())return
+      if(ingressAcks.has(requestId))await ingressAcks.get(requestId).catch(()=>{})
+      const client=await withClient();if(!client||!valid())return
+      await sendRaw(client,to.openId,'text',JSON.stringify({text:line}),{receiveIdType:'open_id'})
+    })
+    if(linked){void linked.catch(err=>logger?.warn?.('飞书任务状态回传失败：'+cleanError(err)));return}
     const footer=deps.orchestration?.footer?.(requestId)||''
     const body=[prose,footer].filter(Boolean).join('\n\n')
     if(!body&&deps.orchestration?.alreadyNotified?.(requestId))return
@@ -2724,7 +2736,8 @@ export function createFeishuGateway(deps) {
       const request=reportRequest(stewardId,value),delivery=request?.then?await request:request
       const requestId = delivery.requestId || (ctx.messageId ? 'steward-feishu-'+ctx.messageId : `steward-feishu-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`)
       pruneRelays(Date.now())
-      replyRelays.set(requestId, { chatId, ownerBinding:currentOwner, at: Date.now(), active: false, assistant: '' })
+      const relayEntry={chatId,ownerBinding:currentOwner,at:Date.now(),active:false,assistant:''}
+      replyRelays.set(requestId,relayEntry)
       try {
         const result=await callOp('ask', { sessionId: stewardId, text: delivery.text, mode, requestId },{privateOwner:currentOwner,routingId:ctx.messageId?'feishu:'+ctx.messageId:requestId,explicitReport:!!(delivery.expected||delivery.query)})
         if(result?.delegation||result?.statusReply){
@@ -2757,9 +2770,15 @@ export function createFeishuGateway(deps) {
           reacted = result?.code === 0 || Boolean(result?.data?.reaction_id)
         }
       } catch { /* 文字兜底 */ }
-      if (!reacted && !(mode === 'queue' && busy)) await reply('👌 总管家已接收，正在处理。')
-      if (mode === 'queue' && busy) {
-        await reply('总管家正在忙，消息已排队；要插队请发送：插队 <内容>')
+      // A slow busy probe or reaction acknowledgement can outlive this turn.
+      // Never publish a queued/processing claim once the RPC is active or settled.
+      const queued=()=>replyRelays.get(requestId)===relayEntry&&!relayEntry.active&&(!currentOwner||samePrivateBinding(currentOwner))
+      const ack=mode==='queue'&&busy?'总管家正在忙，消息已排队；要插队请发送：插队 <内容>':!reacted?'👌 总管家已接收，正在处理。':''
+      if(ack&&queued()){
+        const flight=(async()=>{const client=await withClient();if(client&&queued())await sendPlainPage(client,chatId,ack,undefined,0)})()
+        ingressAcks.set(requestId,flight)
+        try{await flight}catch(err){logger?.warn?.('飞书入站确认失败：'+cleanError(err))}
+        finally{if(ingressAcks.get(requestId)===flight)ingressAcks.delete(requestId)}
       }
     }
     try {
@@ -3359,8 +3378,11 @@ export function createFeishuGateway(deps) {
         return {state:v?.code===0&&validReceiptId(v.data?.message_id)?'sent':'unknown'}
       }catch{return {state:'unknown'}}
     },
-    async notifyOrchestration(text,to,receipt){
-      const valid=()=>samePrivateBinding(to)
+    async notifyOrchestration(text,to,receipt,stillCurrent=()=>true,originRpc){
+      // An initial queue acknowledgement may already be on the wire before
+      // the model creates a task. Do not overtake that request with its final card.
+      if(ingressAcks.has(originRpc))await ingressAcks.get(originRpc).catch(()=>{})
+      const valid=()=>samePrivateBinding(to)&&stillCurrent()
       if(!valid())return {state:'scope'}
       const client=await withClient();if(!client||!valid())return {state:valid()?'not-sent':'scope'}
       if(receipt){
