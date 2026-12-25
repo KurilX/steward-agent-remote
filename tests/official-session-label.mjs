@@ -24,8 +24,9 @@ async function native(ctx,{LlmAdapter,createLedger,fs,path}){
   async listModels(){return [{id:'offline',name:'Offline label test'}]}
   async *stream(req){
    const input=JSON.stringify(req.messages)
-   if(!seed&&input.includes('LABEL-QA-MODEL')&&calls++===0){
-    const block={type:'tool-call',id:'qa-tag-1',name:'steward_session_tag',arguments:JSON.stringify({session:'标签验收助手',label:'自进化'})}
+   if(!seed&&input.includes('LABEL-QA-MODEL')&&calls<2){
+    const open=calls++===0
+    const block={type:'tool-call',id:open?'qa-index-open':'qa-tag-1',name:open?'steward_panel_index':'steward_session_tag',arguments:JSON.stringify(open?{group:'sessions',operation:'tags'}:{session:'标签验收助手',label:'自进化'})}
     yield {type:'block-start',index:0,blockType:'tool-call'};yield {type:'tool-call-delta',index:0,id:block.id,name:block.name,argumentsDelta:block.arguments}
     yield {type:'block-end',index:0,block};yield {type:'finish',reason:{kind:'tool-calls'}};return
    }
@@ -92,7 +93,7 @@ try{
  const asked=await op('owner.ask',{sessionId:owner,text:'LABEL-QA-MODEL：把标签验收助手的普通标签改为自进化。'})
  assert.ok(asked.ok,JSON.stringify(asked))
  let clicked=false
- for(let n=0;n<100&&!host.output().includes('LABEL_QA_TOOL ');n++){
+ for(let n=0;n<100&&!host.output().split(/\r?\n/).some(l=>l.includes('LABEL_QA_TOOL ')&&l.includes('qa-tag-1'));n++){
   const ok=await ev(`(()=>{const msg=document.body.innerText;if(!/自进化|steward_session_tag/.test(msg))return false;const btn=[...document.querySelectorAll('button')].find(b=>/^(Allow once|Allow this time|Allow|允许一次|本次允许|允许|仅此一次|同意一次)$/i.test(b.innerText.trim()));if(!btn)return false;btn.click();return true})()`)
   clicked||=ok;await pause(120)
  }

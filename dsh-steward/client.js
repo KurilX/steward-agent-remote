@@ -1248,6 +1248,7 @@ window.__ModuleLoader__.load({
       '.stw-avatar-md{width:36px;height:36px;font-size:18px}',
       '.stw-avatar-lg{width:56px;height:56px;font-size:28px}',
       '.stw-avatar img{width:100%;height:100%;object-fit:cover;display:block}',
+      '.stw-avatar-text{display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.02;letter-spacing:0;white-space:pre;text-align:center}',
       '.stw-mode-toggle{display:inline-flex;flex-wrap:wrap;gap:0;padding:2px;border-radius:10px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-2);align-self:flex-start}',
       '.stw-mode-btn{appearance:none;-webkit-appearance:none;margin:0;min-height:32px;padding:4px 12px;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:1.4;cursor:pointer}',
       '.stw-mode-btn-active{background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font-weight:600}',
@@ -1820,7 +1821,8 @@ window.__ModuleLoader__.load({
       // 旧记录批量归档只使用宿主 owner-only HTTP，不走 viewer 可见的 Typert Remote。
       const ownerMemoArchive=op==='memo' && ['archive.preview','archive','archive.restore'].includes(body?.action);
       const ownerCompletionModel = op === 'settings.generation' && body?.kind === 'completion';
-      if (rpc && !ownerMemoArchive && !ownerCompletionModel && !op.startsWith('worklog.') && op!=='settings.patrol' && op!=='diagnostics' && op!=='owner.ask' && op!=='session.confirm' && !op.startsWith('supervisor.')) {
+      const ownerPlan = op === 'plan';
+      if (rpc && !ownerMemoArchive && !ownerCompletionModel && !ownerPlan && !op.startsWith('worklog.') && op!=='settings.patrol' && op!=='diagnostics' && op!=='owner.ask' && op!=='session.confirm' && op!=='share.qr' && !op.startsWith('supervisor.')) {
         let result;
         try {
           result = await rpc.call('/api', 'steward/call', { args: { request } }, signal);
@@ -3870,13 +3872,20 @@ window.__ModuleLoader__.load({
 
           // ── 分享 ──
 
-          const loadQr = async (link) => {
-            if (!link) return;
+          const [shareQrPending,setShareQrPending]=React.useState(false);
+          React.useEffect(()=>{
+            if(tab!=='more'||access.mode!=='owner'||!snapshot?.stewardId)return;
+            let current=true;const refresh=()=>call('share.qr',{action:'notice'}).then(value=>{if(current)setShareQrPending(value?.pending===true)}).catch(()=>{if(current)setShareQrPending(false)});
+            refresh();const timer=setInterval(refresh,3500);return()=>{current=false;clearInterval(timer)};
+          },[tab,access.mode,snapshot?.stewardId]);
+          const loadQr = async (shareId,link) => {
+            if (!shareId || !link || accessRef.current?.mode!=='owner') return;
             try {
-              const value = await call('share.qr', { link });
+              const value = await call('share.qr', { shareId });
               if (!aliveRef.current) return;
               if (value && isSafeQrSvg(value.qr)) {
                 setQr({ link, svg: value.qr.trim() });
+                setShareQrPending(false);
               } else {
                 setNotice({ tone: 'error', text: t('qrMissing') });
               }
@@ -4661,7 +4670,17 @@ window.__ModuleLoader__.load({
                 h('img', { src: String(value).trim(), alt: label, loading: 'lazy' }));
             }
             const text = kind === 'text' ? String(value).trim() : '';
-            return h('span', { className: cls, role: 'img', 'aria-label': label }, text !== '' ? text : t('avatarDefault'));
+            if (text === '') return h('span', { className: cls, role: 'img', 'aria-label': label }, t('avatarDefault'));
+            const chars = typeof Intl.Segmenter === 'function'
+              ? Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text), x => x.segment)
+              : Array.from(text);
+            const columns = chars.length > 4 ? Math.ceil(chars.length / 2) : chars.length;
+            const lines = [chars.slice(0, columns).join(''), chars.slice(columns).join('')].filter(Boolean);
+            const diameter = size === 'md' ? 36 : size === 'lg' ? 44 : 28;
+            const fontSize = Math.min(diameter * 0.48, diameter * 0.74 / Math.max(1, columns));
+            return h('span', { className: cls, role: 'img', 'aria-label': label + '：' + text, title: text },
+              h('span', { className: 'stw-avatar-text', style: { fontSize: fontSize + 'px' }, 'aria-hidden': true },
+                lines.map((line, index) => h('span', { key: index }, line))));
           };
 
           // 0.3.11：总管家提纲——四节（目标 / 已完成 / 正在做 / 阻碍）各用彩色标签开头，字号与间距加大；
@@ -5295,6 +5314,7 @@ window.__ModuleLoader__.load({
 
           const renderShares = () => h('div', { className: 'stw-section' },
             h('div', { className: 'stw-strong' }, t('shareList')),
+            access.mode==='owner' && shareQrPending ? h('div',{role:'status',className:'stw-hint'},'总管家请求展示分享二维码。请选择有效的分享并点击「显示二维码」。') : null,
             shares.length === 0 ? h('div', { className: 'stw-hint' }, t('shareNone')) : shares.map((share) => {
               if (!share || typeof share !== 'object') return null;
               const mode = share.sessionMode === 'write' ? t('shareModeShortWrite') : t('shareModeShortView');
@@ -5304,7 +5324,7 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'stw-code' }, String(share.shareId || ''))),
                 share.link ? h('a', { className: 'stw-link', href: share.link, target: '_blank', rel: 'noreferrer' }, share.link) : null,
                 h('div', { className: 'stw-row' },
-                  share.link ? h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { void loadQr(share.link); } }, t('shareShowQr')) : null,
+                  share.link && share.shareId && access.mode==='owner' ? h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { void loadQr(share.shareId,share.link); } }, t('shareShowQr')) : null,
                   h('button', {
                     type: 'button', className: 'stw-btn stw-btn-danger', disabled: busy,
                     onClick: () => setPendingAction({ kind: 'shareStop', shareId: share.shareId, link: share.link || '' }),
@@ -5364,8 +5384,8 @@ window.__ModuleLoader__.load({
                 h('ul', { className: 'stw-share-warn' }, warnings.map((item, i) => h('li', { key: 'w-' + i }, String(item))))) : null,
               shareQrSvg
                 ? h('div', { className: 'stw-qr', role: 'img', 'aria-label': t('scanTitle'), dangerouslySetInnerHTML: { __html: shareQrSvg } })
-                : (!badLink ? h('div', { className: 'stw-row' },
-                  h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { void loadQr(shareLink); } }, t('shareShowQr')),
+                : (!badLink && result.shareId && access.mode==='owner' ? h('div', { className: 'stw-row' },
+                  h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { void loadQr(result.shareId,shareLink); } }, t('shareShowQr')),
                   h('span', { className: 'stw-hint' }, t('qrMissing'))) : null),
               !badLink && result.shareId && access.mode === 'owner' ? h('button', {
                 type:'button', className:'stw-btn', disabled:busy || capsFailed,
@@ -6125,7 +6145,7 @@ window.__ModuleLoader__.load({
           const [historyMode, setHistoryMode] = React.useState(false);
           const composer = React.useRef(null);
           const sendPlan = async (input) => {
-            if (access.readOnly || !stewardId) return;
+            if (!localOrchestrationOwner(accessRef.current) || !stewardId) return;
             const result = await run(() => call('plan', input),
               input.action === 'cancel' ? '已取消排班' : input.at ? '已加入排班' : '已提交给总管家', '日程操作失败 · ');
             if (!result.ok) return;
@@ -6317,11 +6337,12 @@ window.__ModuleLoader__.load({
             const planned = jobs.filter(j => j.status === 'planned');
             const history = jobs.filter(j => j.status !== 'planned').sort((a,b) => (b.end || b.sent || b.at) - (a.end || a.sent || a.at));
             const list = historyMode ? history : planned;
-            const disabled = busy || access.readOnly || !stewardId;
+            const canManagePlan=localOrchestrationOwner(access);
+            const disabled = busy || !canManagePlan || !stewardId;
             const stamp = ms => new Date(ms).toLocaleString('zh-CN', { year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false });
-            const button = (label, click, primary, off) => h('button', {
+            const button = (label, click, primary, off) => canManagePlan ? h('button', {
               type:'button', className:'stw-btn' + (primary ? ' stw-btn-primary' : ''), disabled:disabled || Boolean(off), onClick:click,
-            }, label);
+            }, label) : null;
             return h('div', {className:'stw-plan-inner'},
               h('div', {className:'stw-plan-compose'},
                 h('div',{className:'stw-row'},
@@ -6335,7 +6356,7 @@ window.__ModuleLoader__.load({
                   h('input',{type:'datetime-local',className:'stw-input',disabled,value:whenJob,'aria-label':'执行时间',onChange:e=>setWhenJob(e.target.value)}),
                   whenJob ? button('清除时间',()=>setWhenJob('')) : null,
                   button(whenJob ? '加入排班' : '立即执行',()=>sendPlan({action:'add',text:draftJob,at:whenJob ? Date.parse(whenJob) : null}),true,!draftJob.trim() || (whenJob && !(Date.parse(whenJob)>Date.now())))),
-                h('div',{className:'stw-hint'},access.readOnly ? t('readOnlyAction') : whenJob && !(Date.parse(whenJob)>Date.now()) ? '请选择未来时间' :
+                h('div',{className:'stw-hint'},!canManagePlan ? '排班只可由本机所有者管理。' : whenJob && !(Date.parse(whenJob)>Date.now()) ? '请选择未来时间' :
                   '按设备当地时间预约 · 宿主离线时将在恢复后补发。' + (autoFor('timeline') ? '每轮结束后自动整理时间线。' : '时间线仅保留回复摘录。'))),
               renderMemos(),
               jobs.some(j=>j.patrolStatus && j.patrolStatus!=='recovered') ? h('section',{className:'stw-settings-section'},

@@ -1,3 +1,6 @@
+import { panelFeishuApprovalNotice } from './panel-feishu-actions.js'
+import {overviewPng} from './panel-overview-png.js'
+import {activeOverviewTickets,claimOwnerOverview,isOwnerOverviewPhrase,ownerOverviewTicket,textRequestsOwnerOverview} from './feishu-owner-overview.js'
 import {privateImageHandler,sendPrivateImage} from './feishu-images.js'
 import {imageBinding} from './image-relay.js'
 import {isWorklogView,requestsVerbatim,worklogArguments,WORKLOG_HELP} from './worklog.js'
@@ -575,7 +578,8 @@ const FEISHU_HELP = [
   '· 看 <序号、名称、完整 ID、关键词或描述> — 查看最近五条 AI 正文；多条匹配时可点选，不自动打开。',
   '· 汇总 — 最近一次汇总；「生成汇总」重新生成；「强制汇总」检查实时进度和卡点',
   '· 提纲 — 总管家提纲',
-  '· 总览图 — 生成并发送总览图',
+  '· 把总览图发我 — 只发四项会话数字的统计图给当前已绑定私聊；不包含会话名或正文。',
+  '· 总览图 — 原有面板总览图命令',
   '· 问 <会话> <内容> — 给该会话发消息',
   '· 待答 — 查看队列中的提问，可填写自定义回答；自检提问 — 测试回路',
   '· 答 <会话> <callId> <答案> — 回答问题（多个问题用 | 分隔）',
@@ -1551,15 +1555,19 @@ export function createFeishuGateway(deps) {
     }
   }
 
-  async function connectInternal({ autoStart = false } = {}) {
+  async function connectInternal({ autoStart = false, stillValid = () => true } = {}) {
+    const stale=()=>({ok:false,code:"steward/scope"})
+    if(!stillValid())return stale()
     if (disposed) return { ok: false, code: 'steward/feishu-disposed', message: '插件已卸载' }
     await stopInternal()
+    if(!stillValid())return stale()
     const cfg = settingsOf()
     if (cfg.appId === '') return { ok: false, code: 'steward/feishu-not-configured', message: '还没保存飞书应用的 App ID' }
     if (!APP_ID_RE.test(cfg.appId)) {
       return { ok: false, code: 'steward/feishu-bad-app-id', message: 'App ID 格式看起来不对：飞书应用的 App ID 形如 cli_ 加 16 位十六进制字符（可在开发者后台「凭证与基础信息」里复制）' }
     }
     const appSecret = await secrets.load()
+    if(!stillValid())return stale()
     hasSecret = appSecret !== ''
     if (!hasSecret) return { ok: false, code: 'steward/feishu-no-secret', message: '还没有填写 App Secret' }
     let sdk = null
@@ -1599,16 +1607,18 @@ export function createFeishuGateway(deps) {
     }
     // 用户手动发起连接后即视为「希望保持连接」：之后启动失败/掉线由自动重试接管；
     // 只有 disconnect / reset 或清空 App ID 才会把 enabled 置回 false。
+    if(!stillValid())return stale()
     if (!autoStart && settingsOf().enabled !== true) {
       try { await writeSettings({ enabled: true }) } catch { /* 状态落库失败不阻断本次连接 */ }
     }
 
+    if(!stillValid())return stale()
     let ws
     let dispatcher
     try {
       dispatcher = new sdk.EventDispatcher({}).register({
         'im.message.receive_v1': (data) => {
-          void handleInbound(data, gen).catch((err) => {
+          void handleInbound(data, gen, wsIngress).catch((err) => {
             logger?.warn?.(`[dsh-steward] 处理飞书消息失败：${cleanError(err)}`)
           })
           return undefined
@@ -1651,7 +1661,7 @@ export function createFeishuGateway(deps) {
       return { ok: false, code: 'steward/feishu-ws-failed', message }
     }
 
-    const rt = { ws, client, bot, generation: gen, ready: false, connecting: true, startedAt: Date.now(), readyAt: null, appId: cfg.appId, handshakeTimer: null }
+    const rt = { ws, client, bot, generation: gen, ready: false, connecting: true, startedAt: Date.now(), readyAt: null, appId: cfg.appId, domain:cfg.domain, handshakeTimer: null }
     runtime = rt
     try {
       await ws.start({ eventDispatcher: dispatcher })
@@ -1660,6 +1670,7 @@ export function createFeishuGateway(deps) {
       lastError = `启动飞书长连接失败：${cleanError(err)}`
       return { ok: false, code: 'steward/feishu-ws-failed', message: lastError }
     }
+    if(!stillValid()){if(runtime===rt) await stopInternal();return stale()}
     // 连接发起后若 SDK 已经报出终止性错误（onError 会清空 runtime），这里按失败返回，
     // 由调用方决定是否重试；不要在这之前把 enabled 记成 true。
     if (runtime !== rt) {
@@ -1986,6 +1997,15 @@ export function createFeishuGateway(deps) {
    * 宿主 session/event：总管家会话的事件里，认领由飞书转进去的那条消息，
    * 把对应这一轮最后一段助手文字发回原来的飞书聊天。
    */
+  function notePanelApprovalStatus(sessionId,callId,action,state) {
+    const notice=panelFeishuApprovalNotice(action,state)
+    if(!notice||sessionId!==ledger.snapshot().settings?.stewardId||typeof callId!=='string'||callId==='')return
+    const entry=[...replyRelays.values()].find(v=>v.active===true)
+    if(!entry?.ownerBinding||!samePrivateBinding(entry.ownerBinding)||entry.panelCalls?.get(callId)!==action)return
+    // Host-only metadata, tied to one existing authorized reply. No additional message or retry.
+    ;(entry.panelApprovalFailures??=new Map()).set(action,notice)
+  }
+
   function onSessionEvent(session, event) {
     if (disposed || !event || typeof event !== 'object') return
     const sessionId = session?.id
@@ -2051,6 +2071,13 @@ export function createFeishuGateway(deps) {
     const active = [...replyRelays.entries()].find(([, value]) => value.active === true)
     if (!active) return
     const [requestId, entry] = active
+    if(event.type==='tool/call'&&entry.ownerBinding&&samePrivateBinding(entry.ownerBinding)){
+      const {name,callId}=event.data??{}
+      if((name==='steward_feishu_overview'||name==='steward_feishu_connect')&&typeof callId==='string'&&callId&&callId.length<=256){
+        const calls=entry.panelCalls??=new Map()
+        if(calls.size<16)calls.set(callId,name==='steward_feishu_overview'?'overview':'connect')
+      }
+    }
     if (event.type === 'assistant/message') {
       const text = messageTextOf(event.data?.message?.content ?? event.data?.content)
       if (text.trim() !== '') entry.assistant = text
@@ -2076,7 +2103,11 @@ export function createFeishuGateway(deps) {
     },text)
     if(linked){void linked.catch(err=>logger?.warn?.('飞书任务状态回传失败：'+cleanError(err)));return}
     const footer=deps.orchestration?.footer?.(requestId)||''
-    const body=[prose,footer].filter(Boolean).join('\n\n')
+    // The tool can report an authentic pre-send denial even when the LLM
+    // mistakenly says "sent". Only a matching host call on this bound DM can override it.
+    const failure=entry.panelApprovalFailures?.size&&samePrivateBinding(entry.ownerBinding)
+      ?[...entry.panelApprovalFailures.values()].join('\n\n'):''
+    const body=[failure||prose,footer].filter(Boolean).join('\n\n')
     if(!body&&deps.orchestration?.alreadyNotified?.(requestId))return
     if(entry.ownerBinding){const to=entry.ownerBinding,c=settingsOf();if(!c.enabled||to.appId!==c.appId||to.openId!==c.boundOpenId||to.chatId!==c.boundChatId||to.boundAt!==c.boundAt)return}
     if(entry.privateImageTo){
@@ -2569,12 +2600,88 @@ export function createFeishuGateway(deps) {
     received.set(id,now+600000)
     return false
   }
-  async function handleInbound(data, gen) {
+  const wsIngress=Symbol('Feishu SDK long-connection ingress')
+  async function panelOverviewCounts(allowedIds){
+      const allowed=new Set(allowedIds), snap=await callOp('snapshot',{})
+      const rows=workRows(snap).filter(r=>allowed.has(r.sessionId))
+      return {total:rows.length,working:rows.filter(r=>r.status==='working').length,
+        attention:rows.filter(r=>r.status==='needs-you'||r.pendingInput?.length>0).length,idle:rows.filter(r=>r.status==='idle').length}
+  }
+  async function sendPanelOverview(to,png,check,uuid,delivery){
+      const valid=()=>samePrivateBinding(to)&&check()
+      if(!valid())return 'scope'
+      if(!Buffer.isBuffer(png)||png.length>MAX_IMAGE_BYTES||png.length<24||png.readUInt32BE(0)!==0x89504e47)return 'rejected'
+      const client=delivery?.client??await withClient();if(!valid())return 'scope';if(!client)return 'unavailable'
+      let upload
+      try{upload=await client.im.image.create({data:{image_type:'message',image:png}})}catch{return 'unavailable'}
+      const key=upload?.image_key??upload?.data?.image_key
+      if(upload?.code!==undefined&&upload.code!==0||typeof key!=='string'||!key||key.length>256)return 'rejected'
+      if(!valid())return 'scope'
+      try{
+        const res=await client.im.message.create({params:{receive_id_type:delivery?.receiveIdType??'open_id'},data:{receive_id:delivery?.receiveIdType==='chat_id'?to.chatId:to.openId,msg_type:'image',content:JSON.stringify({image_key:key}),uuid}})
+        return res?.code===0&&validReceiptId(res.data?.message_id)?'sent':typeof res?.code==='number'&&res.code!==0?'rejected':'unknown'
+      }catch{return 'unknown'} // Indeterminate on the wire; no card or text fallback.
+  }
+
+  // A real long-connection owner's fresh one-to-one request is the authorization here.
+  // This function is intentionally not an RPC, card action, model tool or exported gateway method.
+  async function sendRequestedOwnerOverview(data,gen,source){
+    const message=data.message
+    if(source!==wsIngress||!isCurrent(gen)||liveConnection()!=='connected'||
+       data.schema!=='2.0'||data.event_type!=='im.message.receive_v1'||data.app_id!==runtime.appId||
+       data.sender?.sender_type!=='user'||message.chat_type!=='p2p'||!textRequestsOwnerOverview(message))return
+    const to=currentPrivateBinding(),rt=runtime,owner=ledger.snapshot().settings.stewardId
+    if(!owner||!to.boundAt||!['feishu','lark'].includes(to.domain)||to.appId!==rt.appId||to.domain!==rt.domain||
+       to.openId!==data.sender.sender_id?.open_id||to.chatId!==message.chat_id)return
+    const ticket=ownerOverviewTicket(message,to.appId,to.domain)
+    if(!ticket)return
+    const isBound=()=>isCurrent(gen)&&runtime===rt&&liveConnection()==='connected'&&samePrivateBinding(to)&&
+      Date.now()<ticket.expires&&ledger.snapshot().settings.stewardId===owner
+    const allowedScope=()=>{
+      try{
+        const ctx=getCtx()
+        if(!ctx||!isBound())return null
+        const canRead=ctx.get?.('remoteAccess')
+        if(canRead&&canRead.allows({kind:'session',id:owner})!==true)return null
+        return Object.keys(ledger.snapshot().watch||{}).filter(id=>!canRead||canRead.allows({kind:'session',id})===true).sort()
+      }catch{return null}
+    }
+    const ids=allowedScope()
+    if(!ids)return
+    const scope=JSON.stringify(ids),stillValid=()=>{
+      const current=allowedScope()
+      return current!==null&&scope===JSON.stringify(current)
+    }
+    if(activeOverviewTickets(ledger.snapshot().ownerOverviewTickets).some(r=>r.key===ticket.key))return
+    // Claim durably before any outbound work, including status notifications. Never evict a fresh claim.
+    try{if(!await ledger.mutate(s=>stillValid()&&claimOwnerOverview(s,ticket)))return}catch{return}
+    let outcome='scope'
+    if(stillValid()){
+      try{
+        const counts=await panelOverviewCounts(ids)
+        if(stillValid())outcome=await sendPanelOverview(to,overviewPng(counts),stillValid,ticket.key.slice(0,32),
+          {client:rt.client,receiveIdType:'chat_id'})
+      }catch{outcome='unavailable'}
+    }
+    // Fixed non-sensitive failure copy; never an alternative report, image, target or automatic retry.
+    const notice=outcome==='unknown'?'无法确认总览图是否已送达。未自动补发，请先查看当前私聊。':
+      outcome==='rejected'?'飞书未接受统计总览图，没有补发。':
+      outcome==='unavailable'?'没能生成或上传统计总览图，没有发送图片。':''
+    if(notice&&stillValid()){
+      try{await sendRaw(rt.client,to.chatId,'text',JSON.stringify({text:notice}),{uuid:ticket.key.slice(32)})}catch{ /* no retry */ }
+    }
+    try{await ledger.audit({action:'feishu.owner-overview',target:'已绑定的飞书私聊',after:{state:outcome},confirmation:'verified-private-owner-message'})}catch{ /* delivery is not retried */ }
+  }
+
+  async function handleInbound(data, gen, source) {
     if (!isCurrent(gen)) return
     const openId = String(data?.sender?.sender_id?.open_id ?? '').trim()
     const message = data?.message
     if (openId === '' || !message) return
     if (String(data?.sender?.sender_type ?? '').toLowerCase() === 'app') return
+    // A match, even from an untrusted event shape or wrong chat, must not fall
+    // through to legacy DM migration, report handlers or the model.
+    if(isOwnerOverviewPhrase(extractMessageText(message)))return sendRequestedOwnerOverview(data,gen,source)
     const chatId = String(message.chat_id ?? '').trim()
     const chatType = String(message.chat_type ?? '').trim()
     const botOpenId = runtime?.bot?.openId ?? ''
@@ -2842,7 +2949,9 @@ export function createFeishuGateway(deps) {
               await reply('格式：排班 YYYY-MM-DD HH:mm 指令（宿主当地时间）')
               return
             }
-            await callOp('plan', { action: 'add', text: m[3], at: +at })
+            const to=privateRecipient()
+            if(!to||!samePrivateBinding(to)){await reply('请在已绑定的飞书私聊管理排班。');return}
+            await callOp('plan', { action: 'add', text: m[3], at: +at }, {privateOwner:to})
             await reply('已排班 · ' + formatTime(+at))
           }
           await deliverCards(chatId, await agendaCards(head === '时间线'))
@@ -3184,11 +3293,15 @@ export function createFeishuGateway(deps) {
           await deliverCards(chatId, await renderOutlineCards())
           return
         case 'run':
-        case 'cancel':
-          await callOp('plan', { action: value.a, id: value.id })
-          await sendText(chatId, value.a === 'run' ? '👌 已提交给总管家' : '已取消排班')
-          await deliverCards(chatId, await agendaCards(false))
+        case 'cancel': {
+          const to=ctx.privateContext&&privateView(ctx)
+          if(!to)return
+          await callOp('plan', { action: value.a, id: value.id }, {privateOwner:to})
+          if(!samePrivateBinding(to))return
+          await sendText(to.chatId, value.a === 'run' ? '👌 已提交给总管家' : '已取消排班')
+          await deliverCards(to.chatId, await agendaCards(false))
           return
+        }
         case 'agenda':
         case 'history':
           await deliverCards(chatId, await agendaCards(value.a === 'history', value.offset))
@@ -3441,6 +3554,23 @@ export function createFeishuGateway(deps) {
     pushCompletions,
     pushPatrol,
     pushOverview,
+    notePanelApprovalStatus,
+    panelOverviewCounts,
+    // Keep the model tool's original confirmation and recipient contract unchanged.
+    sendApprovedPanelOverview:(to,png,check,uuid)=>sendPanelOverview(to,png,check,uuid),
+    async connectApprovedBound(to,check){
+      const valid=()=>{const c=currentPrivateBinding();return !disposed&&check()&&!!to&&!!c.openId&&!!c.chatId&&!!c.boundAt&&
+        c.appId===to.appId&&c.openId===to.openId&&c.chatId===to.chatId&&c.boundAt===to.boundAt&&c.domain===to.domain}
+      return enqueue(async()=>{
+        if(!valid())return 'scope'
+        if(['connected','connecting'].includes(liveConnection()))return 'unchanged'
+        const r=await connectInternal({stillValid:valid})
+        if(!valid()||r.code==='steward/scope')return 'scope'
+        if(!r.ok)return 'rejected'
+        const live=liveConnection()
+        return live==='connected'?'connected':live==='connecting'?'connecting':'unknown'
+      })
+    },
     pushLink,
     refreshAvatar,
     issueBindCode,

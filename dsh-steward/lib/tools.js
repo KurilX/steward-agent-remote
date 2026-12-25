@@ -1,3 +1,10 @@
+import {indexDraft,indexRows} from './panel-index.js'
+import {createPanelSessionActions} from './panel-session-actions.js'
+import {createPanelAppearanceActions} from './panel-appearance-actions.js'
+import {createPanelPlanning} from './panel-planning-actions.js'
+import {createPanelFeishuActions} from './panel-feishu-actions.js'
+import {createPanelReadReveal} from './panel-read-reveal.js'
+import {makeScopedPanelSource} from './panel-tool-source.js'
 import {queueSummary} from './summary-work.js'
 // dsh-steward / lib/tools.js
 // 模型面的 12 个工具。全部注册在 ctx.tools 上，用 when 限定「只有总管家会话可见」。
@@ -65,6 +72,12 @@ export function createTools(deps) {
   const { getCtx, ledger, confirms, getStewardId, setStewardId, renderOverview, share, feishu, logger } = deps
 
   const disposers = []
+  const definitions = new Map()
+  const shown = name => deps.orchestration?.catalogAllows?.(name) !== false
+  const host = getCtx().tools
+  const scoped = typeof host.include === 'function' ? makeScopedPanelSource({definitions,owner:getStewardId,
+    configured:()=>deps.orchestration?.catalogActive?.()===true,epoch:()=>deps.orchestration?.catalogEpoch?.()??0,eligible:shown,indexed:new Set(indexRows().map(r=>r.tool).filter(Boolean)),
+    eager:new Set(['steward_create_session','steward_detail','steward_orchestrate','steward_overview','steward_summary','steward_session_tag'])}) : null
 
   function register(draft) {
     // Raw ctx.tools.register expects JSON Schema, unlike the host's defineTool authoring DSL.
@@ -72,13 +85,15 @@ export function createTools(deps) {
       ...draft,
       parameters: normalizeSchema({ type: 'object', properties: draft.parameters }),
     }
+    definitions.set(definition.name, definition)
     deps.orchestration?.registerDefinition?.(definition)
-    const dispose = getCtx().tools.register(definition, {
+    if (scoped) return // include once after all definitions are complete; never install global duplicates.
+    const dispose = host.register(definition, {
       when: (context) => {
         const stewardId = getStewardId()
         // 还没设总管家时放开，否则新装的插件永远没法被指定
-        if (!stewardId) return definition.name !== 'steward_session_tag'
-        return context?.agent?.id === stewardId
+        if (!stewardId) return definition.name === 'steward_adopt' && !!context?.agent?.id
+        return context?.agent?.id === stewardId && shown(definition.name)
       },
     })
     disposers.push(dispose)
@@ -901,12 +916,13 @@ export function createTools(deps) {
       if (action === 'list') {
         try {
           const value = await shares.list()
-          const items = value?.shares ?? []
-          if (items.length === 0) return { done: true, message: '当前没有活着的分享链接。', link: '' }
-          const lines = items.map((share) => `- ${share.shareId} · ${share.link ?? '(无链接)'} · 会话 ${share.sessionId ?? '?'}`)
-          return { done: true, message: ['现有分享：', ...lines].join('\n'), link: '' }
-        } catch (err) {
-          return { done: false, message: `读分享列表失败（阶段 list）：${errorText(err)}`, link: '' }
+          const owner=getStewardId()
+          const items = owner && Array.isArray(value?.shares) ? value.shares.filter(s=>s.sessionId===owner) : []
+          if (items.length === 0) return { done: true, message: '当前主管家没有可见分享。', link: '' }
+          const writable=items.filter(item=>item.sessionMode==='write').length
+          return {done:true,message:'当前主管家现有 '+items.length+' 个分享（可写 '+writable+' 个）。请在本机所有者面板的分享区查看链接或二维码。', link:''}
+        } catch {
+          return {done:false,message:'读取分享状态失败，请在本机所有者面板检查。',link:''}
         }
       }
 
@@ -1175,8 +1191,15 @@ export function createTools(deps) {
     presentCall: () => ({ card: 'generic', title: '生成总览图', kind: 'other' }),
   })
 
+  for(const factory of [createPanelReadReveal,createPanelSessionActions,createPanelAppearanceActions,createPanelPlanning,createPanelFeishuActions])
+    for(const draft of factory(deps))register(draft)
+
+  register(indexDraft({owner:getStewardId,definitionFor:name=>definitions.get(name),shown,orchestrationReady:()=>deps.orchestration?.on?.()===true,select:scoped?.select}))
+  if (scoped) disposers.push(host.include(scoped.source))
+
   return {
     dispose() {
+      definitions.clear()
       for (const dispose of disposers.splice(0)) {
         try {
           dispose?.()

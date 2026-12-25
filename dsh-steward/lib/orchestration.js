@@ -5,7 +5,7 @@ import {scrub} from './scrub.js'
 import {cleanVisibleText} from './observe.js'
 
 // Verified DSH guards run after approvals and before every tool body in a batch.
-const readOnly=new Set(['steward_detail','steward_overview','steward_summary','steward_orchestrate','steward_create_session','steward_session_tag'])
+const readOnly=new Set(['steward_panel_index','steward_follow_read','steward_share_qr_reveal','steward_summary_status','steward_plan_list','steward_detail','steward_overview','steward_summary','steward_orchestrate','steward_create_session','steward_session_tag'])
 const digest=x=>createHash('sha256').update(x).digest('hex')
 const plain=x=>String(scrub(cleanVisibleText(String(x||'')))).replace(/[\x00-\x1f]/g,' ').trim()
 // A receipt is owner-visible text, not a single-line search key. Keep hard breaks
@@ -384,5 +384,5 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
   if(e.type==='assistant/message'){const k=children.get(id);if(k?.j){const c=e.data?.message?.content??e.data?.content;k.result=excerpt(receiptText(typeof c==='string'?c:Array.isArray(c)?c.filter(x=>x?.type==='text').map(x=>x.text).join('\n'):''))}}
   if(e.type==='turn/end'){const k=children.get(id);children.delete(id);if(k?.j){returnedTurns.add(id);const r=e.data?.reason?.kind||e.data?.reason;void finishLongQuery(ledger,id,k.j.rpc,e.data?.turn??null,r,!!k.result).catch(()=>{});return update(k.j,k.result&&['completed','success','stop'].includes(r)?'returned':'ended','',{result:k.result||''})}}
  }
- return {summaryRecipient:()=>trusted()&&turn.to?{...turn.to}:null,registerDefinition:def=>definitions.set(def.name,def),scoped:(id,rpc)=>returnedTurns.has(id)||mixedChildren.has(id)||rows(s()).some(j=>(rpc?j.rpc===rpc:!final(j))&&(j.helper===id||s().longQueries?.some(r=>r.id===j.rpc&&r.helper===id))),start,on,view,refresh,configure,prepareIngress,footer,deliverTaskReply,alreadyNotified:rpc=>{const j=footers.get(rpc);return !!(j&&typeof j==='object'&&current(j)&&sent(j))},remember,forget:id=>tickets.delete(id),context,propose,tick,event,history,historyItems,check}
+ return {catalogEpoch:()=>ingressEpoch,catalogActive:enabled,catalogAllows:name=>!enabled()||readOnly.has(name),summaryRecipient:()=>trusted()&&turn.to?{...turn.to}:null,registerDefinition:def=>definitions.set(def.name,def),scoped:(id,rpc)=>returnedTurns.has(id)||mixedChildren.has(id)||rows(s()).some(j=>(rpc?j.rpc===rpc:!final(j))&&(j.helper===id||s().longQueries?.some(r=>r.id===j.rpc&&r.helper===id))),start,on,view,refresh,configure,prepareIngress,footer,deliverTaskReply,alreadyNotified:rpc=>{const j=footers.get(rpc);return !!(j&&typeof j==='object'&&current(j)&&sent(j))},remember,forget:id=>tickets.delete(id),context,propose,tick,event,history,historyItems,check}
 }

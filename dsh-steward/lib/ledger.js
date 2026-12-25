@@ -107,6 +107,8 @@ function normalize(raw) {
           : {}),
       },
     },
+    ownerOverviewTickets: Array.isArray(raw.ownerOverviewTickets) ? raw.ownerOverviewTickets.slice(-512) : [],
+    panelFeishuActions: Array.isArray(raw.panelFeishuActions) ? raw.panelFeishuActions.slice(-1024) : [],
     orchestrationRetired: Array.isArray(raw.orchestrationRetired)?raw.orchestrationRetired.slice(-10000):[],
     orchestrationJobs: Array.isArray(raw.orchestrationJobs)?raw.orchestrationJobs.slice(-250):[],
     orchestrationReceipts: raw.orchestrationReceipts&&typeof raw.orchestrationReceipts==="object"?raw.orchestrationReceipts:{},

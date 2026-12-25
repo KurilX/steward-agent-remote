@@ -18,7 +18,7 @@ test('日程变化进入增量快照，私发仅使用宿主有效链接', async
     feishu:{status:()=>({}),pushLink:async(...args)=>sent.push(args)}})
   const first = await ops.handle('snapshot',{})
   assert.ok(first.ok)
-  const result = await ops.handle('plan',{action:'add',text:'跟进',at:Date.now()+60000})
+  const result = await ops.handle('plan',{action:'add',text:'跟进',at:Date.now()+60000},{ownerHttp:true})
   assert.ok(result.ok)
   const next = await ops.handle('snapshot',{since:first.value.cursor})
   assert.equal(next.value.jobs[0].text,'跟进')
@@ -39,7 +39,7 @@ function fixture() {
   const planner = createPlanner({
     ledger: { snapshot: () => data, mutate: async fn => fn(data) },
     getCtx: () => ({ get: key => services[key] }),
-    handle: async (op, body) => { calls.push({op, body}); return { ok: true } },
+    submit: async (job,authorized) => { assert.ok(authorized());calls.push({body:{requestId:job.id,text:job.text}});return { ok: true } },
   })
   const emit = (type, data) => planner.onEvent({id:'chief'}, {type, data})
   return { data, calls, models, services, planner, emit }

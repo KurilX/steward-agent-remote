@@ -11,6 +11,7 @@ import { createLedger } from './lib/ledger.js'
 import { createWorklog } from './lib/worklog.js'
 import { createConfirmStore } from './lib/confirm.js'
 import { createTools } from './lib/tools.js'
+import {createPanelReveal} from './lib/panel-read-reveal.js'
 import { createRoute, createOps } from './lib/route.js'
 import { createRemote } from './lib/remote.js'
 import { renderOverview } from './lib/overview.js'
@@ -20,6 +21,7 @@ import { createSwitches } from './lib/switches.js'
 import { createAutoNotify } from './lib/notify.js'
 import { createAutoDigest } from './lib/autodigest.js'
 import { createPlanner } from './lib/planner.js'
+import { createPlannedDispatch } from './lib/planned-dispatch.js'
 import { createFeishuGateway } from './lib/feishu.js'
 
 export const name = 'steward'
@@ -84,11 +86,11 @@ export function apply(ctx, config) {
   const liveText = new Map()
   const requests=new Map()
   const opsRef = { handle: null }
-  const planner = createPlanner({ ledger, getCtx, logger, handle: (op, body) => opsRef.handle(op, body) })
   const reports=createReports({getCtx,ledger,notify:(...args)=>feishu.notifyReportSafety(...args),sendFile:(...args)=>feishu.sendReportFile(...args),publishImage:(args)=>images.stage(args),deliverImage:id=>images.deliver({id,target:'@feishu'})})
   const images=createImageRelay({getCtx,ledger,reports,sendImage:(...args)=>feishu.sendOwnerImage(...args)})
   const models=createSupervisorModels({getCtx,ledger,switches,notify:(...args)=>feishu.notifyModel(...args)})
   const orchestration=createOrchestration({getCtx,ledger,reports,send:(...args)=>feishu.notifyOrchestration(...args)})
+  const planner = createPlanner({ledger,getCtx,logger,submit:createPlannedDispatch({getCtx,ledger,getStewardId,orchestration})})
   const feishu = createFeishuGateway({
     orchestration,
     reports,models,images,getStewardId,perfStats,
@@ -148,6 +150,7 @@ export function apply(ctx, config) {
   void ledger.flush().catch(() => {})
 
   // ── 工具面 ──
+  const qrReveal=createPanelReveal()
   let tools = null
   ctx.effect(() => {
     tools = createTools({
@@ -158,7 +161,7 @@ export function apply(ctx, config) {
       setStewardId,
       logger,
       feishu,
-      switches,inbox,revisions,liveText,requests,reports,models,images,orchestration,
+      switches,inbox,revisions,liveText,requests,reports,models,images,orchestration,planner,qrReveal,
       renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
     })
     return () => {
@@ -169,7 +172,7 @@ export function apply(ctx, config) {
 
   // HTTP、飞书和 Typert 共用相同的只读快照与游标；所有者标记仍逐请求校验。
   const panelDeps = { perfStats,planner,getCtx,ledger,confirms,getStewardId,logger,feishu,opsRef,
-    switches,inbox,revisions,liveText,requests,reports,models,images,orchestration,worklog,
+    switches,inbox,revisions,liveText,requests,reports,models,images,orchestration,worklog,qrReveal,
     renderOverview:(rows,options)=>renderOverview(rows,{...options,ctx}) }
   const ops = createOps(panelDeps)
   ctx.effect(() => createRoute({...panelDeps,ops})(), 'steward: panel route')
