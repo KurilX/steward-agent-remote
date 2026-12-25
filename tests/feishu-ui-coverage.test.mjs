@@ -719,6 +719,32 @@ test('completion report only falls back on explicit card-format rejection; never
   assert.equal(unknown.sent.length,1)
 })
 
+test('/tasks: native cards wrap per record; continuation stays bound; bold/table never leak as syntax',async t=>{
+ const result='**检查完毕**\n| 项目 | 结果 |\n| --- | --- |\n| 合成检查 | 正常 |\n'+'字🙂'.repeat(200)
+ const items=Array.from({length:5},(_,i)=>({id:'T-'+i,statusText:'助手已回传',goal:'合成 '+i,label:'A',result}))
+ let steward=ROOT
+ const opts={gateway:{getStewardId:()=>steward},intercept:op=>op==='ask'?ok({statusReply:true,taskHistory:items,message:'旧版合成正文'}):null}
+ const h=await make(t,opts)
+ const page=(await h.msg('/tasks'))[0];assert.equal(page.tag,'interactive');assert.match(page.json.header.title.content,/1–3 项／共 5 项/)
+ const body=plain(page);assert.doesNotMatch(body,/\*\*|\| ---|旧版合成正文/);assert.match(body,/合成检查/);assert.match(body,/…/)
+ assert.equal(page.json.elements.filter(e=>e.tag==='hr').length,2)
+ const next=actions(page.json).find(a=>a.value?.page===1);assert.ok(next)
+ const second=(await h.click(next.value))[0];assert.match(second.json.header.title.content,/4–5 项/)
+ steward='other';assert.match(plain((await h.click(next.value))[0]),/已过期/)
+})
+test('/tasks and independent receipt: explicit card rejection permits clean fallback; ambiguous send never repeats content',async t=>{
+ const receipt={id:'T-1',label:'A',status:'returned',statusText:'助手已回传',result:'**数据**\n第二行'}
+ const h=await make(t,{rejectCard:true,intercept:op=>op==='ask'?ok({statusReply:true,taskHistory:[receipt]}):null})
+ const rows=await h.msg('/tasks',{},r=>r.length===2)
+ assert.equal(rows[0].tag,'interactive');assert.equal(rows[1].tag,'text');assert.match(rows[1].json.text,/数据\n第二行/);assert.doesNotMatch(rows[1].json.text,/\*\*/)
+ assert.deepEqual(await h.gateway.notifyOrchestration('旧文本',h.originalBinding(),receipt),{state:'sent'})
+ assert.deepEqual(h.sent.slice(-2).map(x=>x.tag),['interactive','text'])
+ assert.doesNotMatch(h.sent.at(-1).json.text,/旧文本|\*\*/);assert.match(h.sent.at(-1).json.text,/系统任务回执 · 助手已回传/)
+ const k=await make(t,{noReceipt:'interactive'});assert.deepEqual(await k.gateway.notifyOrchestration('旧文本',k.originalBinding(),receipt),{state:'unknown'})
+ assert.equal(k.sent.length,1);assert.equal(k.sent[0].tag,'interactive')
+ const b=k.originalBinding();b.boundAt='stale';assert.deepEqual(await k.gateway.notifyOrchestration('旧文本',b,receipt),{state:'scope'});assert.equal(k.sent.length,1)
+})
+
 test('long-row delivery downgrades only on explicit schema rejection; unknown outcome is never immediately sent twice',async t=>{
   for(const [name,mode,canFallback] of [
     ['card refused',{rejectCard:true},true],
