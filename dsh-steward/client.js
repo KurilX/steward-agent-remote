@@ -6340,9 +6340,9 @@ window.__ModuleLoader__.load({
             const canManagePlan=localOrchestrationOwner(access);
             const disabled = busy || !canManagePlan || !stewardId;
             const stamp = ms => new Date(ms).toLocaleString('zh-CN', { year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false });
-            const button = (label, click, primary, off) => h('button', {
+            const button = (label, click, primary, off) => canManagePlan ? h('button', {
               type:'button', className:'stw-btn' + (primary ? ' stw-btn-primary' : ''), disabled:disabled || Boolean(off), onClick:click,
-            }, label);
+            }, label) : null;
             return h('div', {className:'stw-plan-inner'},
               h('div', {className:'stw-plan-compose'},
                 h('div',{className:'stw-row'},
