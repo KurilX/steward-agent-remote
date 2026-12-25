@@ -1,5 +1,17 @@
 # 变更记录
 
+## 0.9.1 · 飞书回执与冷启动就绪
+
+自 [v0.9.0](https://github.com/KurilX/steward-agent-remote/releases/tag/v0.9.0) 以来的变更：
+
+- [#21](https://github.com/KurilX/steward-agent-remote/pull/21)：`/report` 和 `/reports` 支持自然语言选报。唯一匹配才发送，歧义先问，无匹配不发；保留原路径格式、原文件版本和授权校验。
+- [#22](https://github.com/KurilX/steward-agent-remote/pull/22)：补齐飞书长选项卡片测试，明确格式拒绝才退回全文，权限拒绝或缺回执不重复发消息。本项只改测试。
+- [#23](https://github.com/KurilX/steward-agent-remote/pull/23)：跨工作区指定助手时提示补工作区，不一直等待，也不擅自改派。按任务区分接单、进度和回传，避免完成后又收到过期进度或重复结果。
+- [#24](https://github.com/KurilX/steward-agent-remote/pull/24)：附件被飞书明确拒收时说明原因；超时或缺回执标为「投递未知」，均不自动重发。保留内部敏感拦截、脱敏复扫和绑定校验。
+- [#25](https://github.com/KurilX/steward-agent-remote/pull/25)：本机所有者可显式刷新并核验冷启动时尚未加载的已绑定总管家。不会打开派发、创建任务、主动发飞书消息或改变原有飞书激活授权。
+
+验收边界：语义选报曾在真实飞书网页的隔离助手会话核对附件；跨工作区拒派、接单至回传曾在较早候选版用隔离助手验证。本合版不计为完整飞书真机或手机验收。语义歧义卡显示内部背景，以及完成总结与附件回执不完全一致，是已知界面遗留。本版本不会自动更新或重载已安装的插件。
+
 ## 0.9.0 · 本周工作
 
 自 [v0.8.1](https://github.com/KurilX/steward-agent-remote/releases/tag/v0.8.1) 起，本版新增一项功能：
