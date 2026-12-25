@@ -1723,8 +1723,10 @@ window.__ModuleLoader__.load({
       const wrap={minWidth:0,overflowWrap:'anywhere'};
       const recent=view?.jobs[0];
       const receipt=recent?.detail && (!view.latestReceipt || recent.updatedAt>view.receiptUpdatedAt)?recent.detail:(view?.latestReceipt || recent?.detail || '');
+      const receiptBody=(value,key)=>h('div',{className:'stw-md',style:wrap},
+        ...renderMarkdown(String(value||'').replace('；助手回报：','\n\n**助手回报**\n\n'),key));
       if(compact) return receipt?h('details',{'data-stw-orchestration':'receipt',className:'stw-section',style:wrap},
-        h('summary',null,t('orchLatest')),h('p',null,receipt)):null;
+        h('summary',null,t('orchLatest')),receiptBody(receipt,'latest-receipt')):null;
       return h('section',{'data-stw-orchestration':'settings',style:wrap},
         h('strong',{className:'stw-section-title'},t('orchTitle')),
         h('p',{className:'stw-hint'},t('orchHelp')),
@@ -1737,7 +1739,7 @@ window.__ModuleLoader__.load({
         view && !view.supported?h('p',{className:'stw-hint'},t('orchUnsupported')):null,
         view && view.jobs.length?h('details',null,h('summary',null,t('orchHistory')+' · '+view.jobs.length),
           h('ul',{style:{paddingInlineStart:'1.25em'}},view.jobs.map(j=>h('li',{key:'job:'+j.id,style:wrap},
-            h('strong',null,j.label||j.id),h('small',{className:'stw-hint'},' · '+j.id),h('div',null,j.detail||t('orchNoDetail')))))):null);
+            h('strong',null,j.label||j.id),h('small',{className:'stw-hint'},' · '+j.id),receiptBody(j.detail||t('orchNoDetail'),'receipt-'+j.id))))):null);
     }
 
     function OwnerImages({sid,rows,canSendFeishu}) {
