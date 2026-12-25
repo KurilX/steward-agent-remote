@@ -1,4 +1,6 @@
 import { panelFeishuApprovalNotice } from './panel-feishu-actions.js'
+import {overviewPng} from './panel-overview-png.js'
+import {activeOverviewTickets,claimOwnerOverview,isOwnerOverviewPhrase,ownerOverviewTicket,textRequestsOwnerOverview} from './feishu-owner-overview.js'
 import {privateImageHandler,sendPrivateImage} from './feishu-images.js'
 import {imageBinding} from './image-relay.js'
 import {isWorklogView,requestsVerbatim,worklogArguments,WORKLOG_HELP} from './worklog.js'
@@ -576,7 +578,8 @@ const FEISHU_HELP = [
   '· 看 <序号、名称、完整 ID、关键词或描述> — 查看最近五条 AI 正文；多条匹配时可点选，不自动打开。',
   '· 汇总 — 最近一次汇总；「生成汇总」重新生成；「强制汇总」检查实时进度和卡点',
   '· 提纲 — 总管家提纲',
-  '· 总览图 — 生成并发送总览图',
+  '· 把总览图发我 — 只发四项会话数字的统计图给当前已绑定私聊；不包含会话名或正文。',
+  '· 总览图 — 原有面板总览图命令',
   '· 问 <会话> <内容> — 给该会话发消息',
   '· 待答 — 查看队列中的提问，可填写自定义回答；自检提问 — 测试回路',
   '· 答 <会话> <callId> <答案> — 回答问题（多个问题用 | 分隔）',
@@ -1615,7 +1618,7 @@ export function createFeishuGateway(deps) {
     try {
       dispatcher = new sdk.EventDispatcher({}).register({
         'im.message.receive_v1': (data) => {
-          void handleInbound(data, gen).catch((err) => {
+          void handleInbound(data, gen, wsIngress).catch((err) => {
             logger?.warn?.(`[dsh-steward] 处理飞书消息失败：${cleanError(err)}`)
           })
           return undefined
@@ -1658,7 +1661,7 @@ export function createFeishuGateway(deps) {
       return { ok: false, code: 'steward/feishu-ws-failed', message }
     }
 
-    const rt = { ws, client, bot, generation: gen, ready: false, connecting: true, startedAt: Date.now(), readyAt: null, appId: cfg.appId, handshakeTimer: null }
+    const rt = { ws, client, bot, generation: gen, ready: false, connecting: true, startedAt: Date.now(), readyAt: null, appId: cfg.appId, domain:cfg.domain, handshakeTimer: null }
     runtime = rt
     try {
       await ws.start({ eventDispatcher: dispatcher })
@@ -2597,12 +2600,88 @@ export function createFeishuGateway(deps) {
     received.set(id,now+600000)
     return false
   }
-  async function handleInbound(data, gen) {
+  const wsIngress=Symbol('Feishu SDK long-connection ingress')
+  // A real long-connection owner's fresh one-to-one request is the authorization here.
+  // This function is intentionally not an RPC, card action, model tool or exported gateway method.
+  async function panelOverviewCounts(allowedIds){
+      const allowed=new Set(allowedIds), snap=await callOp('snapshot',{})
+      const rows=workRows(snap).filter(r=>allowed.has(r.sessionId))
+      return {total:rows.length,working:rows.filter(r=>r.status==='working').length,
+        attention:rows.filter(r=>r.status==='needs-you'||r.pendingInput?.length>0).length,idle:rows.filter(r=>r.status==='idle').length}
+  }
+  async function sendPanelOverview(to,png,check,uuid,delivery){
+      const valid=()=>samePrivateBinding(to)&&check()
+      if(!valid())return 'scope'
+      if(!Buffer.isBuffer(png)||png.length>MAX_IMAGE_BYTES||png.length<24||png.readUInt32BE(0)!==0x89504e47)return 'rejected'
+      const client=delivery?.client??await withClient();if(!valid())return 'scope';if(!client)return 'unavailable'
+      let upload
+      try{upload=await client.im.image.create({data:{image_type:'message',image:png}})}catch{return 'unavailable'}
+      const key=upload?.image_key??upload?.data?.image_key
+      if(upload?.code!==undefined&&upload.code!==0||typeof key!=='string'||!key||key.length>256)return 'rejected'
+      if(!valid())return 'scope'
+      try{
+        const res=await client.im.message.create({params:{receive_id_type:delivery?.receiveIdType??'open_id'},data:{receive_id:delivery?.receiveIdType==='chat_id'?to.chatId:to.openId,msg_type:'image',content:JSON.stringify({image_key:key}),uuid}})
+        return res?.code===0&&validReceiptId(res.data?.message_id)?'sent':typeof res?.code==='number'&&res.code!==0?'rejected':'unknown'
+      }catch{return 'unknown'} // Indeterminate on the wire; no card or text fallback.
+  }
+
+  async function sendRequestedOwnerOverview(data,gen,source){
+    const message=data.message
+    if(source!==wsIngress||!isCurrent(gen)||liveConnection()!=='connected'||
+       data.schema!=='2.0'||data.event_type!=='im.message.receive_v1'||data.app_id!==runtime.appId||
+       data.sender?.sender_type!=='user'||message.chat_type!=='p2p'||!textRequestsOwnerOverview(message))return
+    const to=currentPrivateBinding(),rt=runtime,owner=ledger.snapshot().settings.stewardId
+    if(!owner||!to.boundAt||!['feishu','lark'].includes(to.domain)||to.appId!==rt.appId||to.domain!==rt.domain||
+       to.openId!==data.sender.sender_id?.open_id||to.chatId!==message.chat_id)return
+    const ticket=ownerOverviewTicket(message,to.appId,to.domain)
+    if(!ticket)return
+    const isBound=()=>isCurrent(gen)&&runtime===rt&&liveConnection()==='connected'&&samePrivateBinding(to)&&
+      Date.now()<ticket.expires&&ledger.snapshot().settings.stewardId===owner
+    const allowedScope=()=>{
+      try{
+        const ctx=getCtx()
+        if(!ctx||!isBound())return null
+        const canRead=ctx.get?.('remoteAccess')
+        if(canRead&&canRead.allows({kind:'session',id:owner})!==true)return null
+        return Object.keys(ledger.snapshot().watch||{}).filter(id=>!canRead||canRead.allows({kind:'session',id})===true).sort()
+      }catch{return null}
+    }
+    const ids=allowedScope()
+    if(!ids)return
+    const scope=JSON.stringify(ids),stillValid=()=>{
+      const current=allowedScope()
+      return current!==null&&scope===JSON.stringify(current)
+    }
+    if(activeOverviewTickets(ledger.snapshot().ownerOverviewTickets).some(r=>r.key===ticket.key))return
+    // Claim durably before any outbound work, including status notifications. Never evict a fresh claim.
+    try{if(!await ledger.mutate(s=>stillValid()&&claimOwnerOverview(s,ticket)))return}catch{return}
+    let outcome='scope'
+    if(stillValid()){
+      try{
+        const counts=await panelOverviewCounts(ids)
+        if(stillValid())outcome=await sendPanelOverview(to,overviewPng(counts),stillValid,ticket.key.slice(0,32),
+          {client:rt.client,receiveIdType:'chat_id'})
+      }catch{outcome='unavailable'}
+    }
+    // Fixed non-sensitive failure copy; never an alternative report, image, target or automatic retry.
+    const notice=outcome==='unknown'?'无法确认总览图是否已送达。未自动补发，请先查看当前私聊。':
+      outcome==='rejected'?'飞书未接受统计总览图，没有补发。':
+      outcome==='unavailable'?'没能生成或上传统计总览图，没有发送图片。':''
+    if(notice&&stillValid()){
+      try{await sendRaw(rt.client,to.chatId,'text',JSON.stringify({text:notice}),{uuid:ticket.key.slice(32)})}catch{ /* no retry */ }
+    }
+    try{await ledger.audit({action:'feishu.owner-overview',target:'已绑定的飞书私聊',after:{state:outcome},confirmation:'verified-private-owner-message'})}catch{ /* delivery is not retried */ }
+  }
+
+  async function handleInbound(data, gen, source) {
     if (!isCurrent(gen)) return
     const openId = String(data?.sender?.sender_id?.open_id ?? '').trim()
     const message = data?.message
     if (openId === '' || !message) return
     if (String(data?.sender?.sender_type ?? '').toLowerCase() === 'app') return
+    // A match, even from an untrusted event shape or wrong chat, must not fall
+    // through to legacy DM migration, report handlers or the model.
+    if(isOwnerOverviewPhrase(extractMessageText(message)))return sendRequestedOwnerOverview(data,gen,source)
     const chatId = String(message.chat_id ?? '').trim()
     const chatType = String(message.chat_type ?? '').trim()
     const botOpenId = runtime?.bot?.openId ?? ''
@@ -3476,27 +3555,9 @@ export function createFeishuGateway(deps) {
     pushPatrol,
     pushOverview,
     notePanelApprovalStatus,
-    async panelOverviewCounts(allowedIds){
-      const allowed=new Set(allowedIds), snap=await callOp('snapshot',{})
-      const rows=workRows(snap).filter(r=>allowed.has(r.sessionId))
-      return {total:rows.length,working:rows.filter(r=>r.status==='working').length,
-        attention:rows.filter(r=>r.status==='needs-you'||r.pendingInput?.length>0).length,idle:rows.filter(r=>r.status==='idle').length}
-    },
-    async sendApprovedPanelOverview(to,png,check,uuid){
-      const valid=()=>samePrivateBinding(to)&&check()
-      if(!valid())return 'scope'
-      if(!Buffer.isBuffer(png)||png.length>MAX_IMAGE_BYTES||png.length<24||png.readUInt32BE(0)!==0x89504e47)return 'rejected'
-      const client=await withClient();if(!valid())return 'scope';if(!client)return 'unavailable'
-      let upload
-      try{upload=await client.im.image.create({data:{image_type:'message',image:png}})}catch{return 'unavailable'}
-      const key=upload?.image_key??upload?.data?.image_key
-      if(upload?.code!==undefined&&upload.code!==0||typeof key!=='string'||!key||key.length>256)return 'rejected'
-      if(!valid())return 'scope'
-      try{
-        const res=await client.im.message.create({params:{receive_id_type:'open_id'},data:{receive_id:to.openId,msg_type:'image',content:JSON.stringify({image_key:key}),uuid}})
-        return res?.code===0&&validReceiptId(res.data?.message_id)?'sent':typeof res?.code==='number'&&res.code!==0?'rejected':'unknown'
-      }catch{return 'unknown'} // Indeterminate on the wire; no card or text fallback.
-    },
+    panelOverviewCounts,
+    // Keep the model tool's original confirmation and recipient contract unchanged.
+    sendApprovedPanelOverview:(to,png,check,uuid)=>sendPanelOverview(to,png,check,uuid),
     async connectApprovedBound(to,check){
       const valid=()=>{const c=currentPrivateBinding();return !disposed&&check()&&!!to&&!!c.openId&&!!c.chatId&&!!c.boundAt&&
         c.appId===to.appId&&c.openId===to.openId&&c.chatId===to.chatId&&c.boundAt===to.boundAt&&c.domain===to.domain}
