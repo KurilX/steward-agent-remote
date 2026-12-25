@@ -19,7 +19,10 @@ export async function changeGroups(ledger,input) {
       if (input.name==='管家助手') throw Error('管家助手是固定标签')
       if (!tags.delete(validTag(input.name))) throw Error('找不到标签')
       for (const item of s.memos||[]) if(item.tag===input.name) item.tag=''
-      for (const row of Object.values(s.watch)) if (row.tag===input.name) row.tag=''
+      for (const row of Object.values(s.watch)) {
+        if (row.tag===input.name) row.tag=''
+        if (row.customLabel===input.name) delete row.customLabel
+      }
     } else if (input.action==='assign') {
       const changes = input.changes.map(({sessionId,tag})=>{
         if (!Object.hasOwn(s.watch,sessionId) || sessionId===s.settings.stewardId) throw Error('请刷新常用会话')
@@ -27,6 +30,7 @@ export async function changeGroups(ledger,input) {
       })
       for (const [id,tag] of changes) {
         if (tag) tags.add(tag)
+        if(s.watch[id].tag!==tag)delete s.watch[id].customLabel
         s.watch[id].tag=tag
       }
     } else throw Error('未知分组操作')

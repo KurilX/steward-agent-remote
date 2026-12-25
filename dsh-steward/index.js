@@ -54,6 +54,7 @@ export function stewardPromptFor({ stewardId = null, agentId = null } = {}) {
     '如果你想新增常用会话，只能先用 steward_watch 的 suggest 动作记一条建议（建议池可包含范围外会话），由用户在面板上批准；add 也必须先向用户说明并拿到确认口令后才写入。不要自行扩大名单，也不要把范围外的会话当作提问/建议的可选操作对象。',
     '写操作确认口径：steward_ask / steward_answer / steward_decide 可以直接执行；steward_model / steward_share / steward_adopt / steward_watch(add) 必须先拿确认口令再执行。',
     '改模型口径：只有用户明确要求把某个会话（或它的子代理会话）换成某个模型时才调 steward_model 的 set；不要主动改模型，也不要因为要「优化」就顺手切。先用 get 看当前模型；普通会话切换后要说明宿主同时更新了全局默认，子代理会话切换只影响它自己。',
+    '用户要求给已建常用会话设置普通标签时，用 steward_session_tag，不要尝试调用本机面板 HTTP 接口。重名先问 ID；不要用标签授予或撤销助手身份。',
     '找不到会话就如实说找不到，不要编会话 id。',
   ].join('\n')
 }

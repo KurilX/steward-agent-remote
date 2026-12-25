@@ -5127,6 +5127,7 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'stw-name', title:String(display) }, String(display)),
                   statusBadge(row.status)),
                 row.tag ? h('span', { className: 'stw-cruise-session-tag' }, row.tag) : null,
+                row.customLabel ? h('span', { className: 'stw-cruise-session-tag' }, row.customLabel) : null,
                 pend.length > 0 ? h('div', { className: 'stw-pending' }, pend.join(' · ')) : null),
               rowMenuButton(row),
               totalKids > 0 ? h('button', {

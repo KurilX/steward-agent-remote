@@ -5,7 +5,7 @@ import {scrub} from './scrub.js'
 import {cleanVisibleText} from './observe.js'
 
 // Verified DSH guards run after approvals and before every tool body in a batch.
-const readOnly=new Set(['steward_detail','steward_overview','steward_summary','steward_orchestrate','steward_create_session'])
+const readOnly=new Set(['steward_detail','steward_overview','steward_summary','steward_orchestrate','steward_create_session','steward_session_tag'])
 const digest=x=>createHash('sha256').update(x).digest('hex')
 const plain=x=>String(scrub(cleanVisibleText(String(x||'')))).replace(/[\x00-\x1f]/g,' ').trim()
 // A receipt is owner-visible text, not a single-line search key. Keep hard breaks
@@ -133,6 +133,7 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
    if(exec?.name==='steward_orchestrate'&&exec?.agent?.id!==owner())return denial
    if(!enabled()||exec?.agent?.id!==owner())return
    if(!readOnly.has(exec.name)||!exec.definition||definitions.get(exec.name)!==exec.definition)return denial
+   if(exec.name==='steward_session_tag'&&!trusted())return '仅能在当前已核实的所有者回合申请改标签。'
    if(exec.name==='steward_summary'&&!trusted())return '只有经核实的所有者回合才能提交后台汇总。'
    if(exec.name==='steward_create_session'&&(!trusted()||typeof exec.arguments?.cwd!=='string'||!exactWorkspace(turn.text,exec.arguments.cwd)||!/(?:新建|创建|新增|开.{0,3}助手|create)/i.test(turn.text)||exec.arguments.assistant!==true))return '仅能根据当前所有者明确给出的工作区申请创建助手，须经确认。'
  }

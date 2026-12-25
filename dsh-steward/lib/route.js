@@ -19,6 +19,7 @@ import { collectBoard } from './board.js'
 import { agenda } from './planner.js'
 import { generateOutline } from './outline.js'
 import { liveRows,liveSummary,decisionTodos,pendingOutline,scheduleTargets } from './activity.js'
+import {labelPlan,persistLabel,parseLabelCommand} from './session-label.js'
 import { changeGroups, suggestGroups, diagnostics } from './groups.js'
 import { saveGeneration } from './generation.js'
 import { sessionUsage } from './usage.js'
@@ -278,7 +279,7 @@ export function createOps(deps) {
       if(!entry||!canSee(row.sessionId))rows.splice(i,1)
       else{
         present.add(row.sessionId)
-        row.tag=entry.tag||'';row.alias=entry.alias??null
+        row.tag=entry.tag||'';row.customLabel=entry.tag==='管家助手'?entry.customLabel||'':'';row.alias=entry.alias??null
         row.display=row.alias??row.title??row.sessionId
         row.pinned=entry.pinned===true
         row.children=(row.children||[]).filter(c=>canSee(c.sessionId))
@@ -290,7 +291,7 @@ export function createOps(deps) {
       const {sessionId,alias,tag,pinned,order}=entry
       if(present.has(sessionId)||!canSee(sessionId))continue
       health.add('snapshotState')
-      rows.push({sessionId,alias,display:alias??sessionId,tag:tag||'',pinned:!!pinned,order,
+      rows.push({sessionId,alias,display:alias??sessionId,tag:tag||'',customLabel:tag==='管家助手'?entry.customLabel||'':'',pinned:!!pinned,order,
         status:'unknown',statePending:true,childrenPending:true,children:[],agentAvailable:false})
     }
 
@@ -1010,6 +1011,15 @@ export function createOps(deps) {
             const current=deps.orchestration?.history(privateOwner),legacy=dispatchHistoryItems(ledger,sessionId)
             return pass({statusReply:true,accepted:true,message:[current,legacy.length?dispatchHistory(ledger,sessionId):''].filter(Boolean).join('\n')||'暂无派发记录。',
               taskHistory:[...(deps.orchestration?.historyItems?.(privateOwner)||[]),...legacy]})
+          }
+          const tagCommand=parseLabelCommand(text)
+          if(tagCommand){
+            if(tagCommand.error)return local(tagCommand.error)
+            try{
+              const plan=labelPlan({ctx,state:ledger.snapshot(),owner:sessionId,...tagCommand})
+              const changed=await persistLabel({ctx,ledger,plan,authorized:()=>isOwnerCall()&&getStewardId()===sessionId,channel:ownerHttp?'owner-panel-command':'bound-feishu-command'})
+              return local(changed.message)
+            }catch(e){return fail(e.message,'steward/session-label')}
           }
           if(command?.kind==='create'){
             if(!command.cwd)return local(createHelp)

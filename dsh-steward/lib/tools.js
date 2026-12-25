@@ -11,6 +11,7 @@ import {dispatchLongQuery,investigation} from './long-query.js'
 import {proposeHelper} from './dispatch-control.js'
 import { liveRows } from './activity.js'
 import { tagged } from './groups.js'
+import {runLabelTool} from './session-label.js'
 import { editMemo } from './memo.js'
 import { collectBoard } from './board.js'
 import { attachDescendants, clip, buildRows, buildDetail, detectAttention, readModelCatalog, setSessionModel, NO_ABORT_SIGNAL } from './observe.js'
@@ -76,7 +77,7 @@ export function createTools(deps) {
       when: (context) => {
         const stewardId = getStewardId()
         // 还没设总管家时放开，否则新装的插件永远没法被指定
-        if (!stewardId) return true
+        if (!stewardId) return definition.name !== 'steward_session_tag'
         return context?.agent?.id === stewardId
       },
     })
@@ -126,6 +127,15 @@ export function createTools(deps) {
     if (typeof sessionId !== 'string' || sessionId === '' || ids.has(sessionId)) return ''
     return `${toolName}：会话 ${sessionId} 不在常用会话范围内（总管家只能查看/操作常用名单及其子会话）。如认为值得盯，先用 steward_watch 的 suggest 动作记一条建议，等用户在面板批准。`
   }
+
+  register({
+    name:'steward_session_tag',
+    description:'用户明确要求给常用会话设置普通标签（如自进化）时使用。填写会话 ID 或唯一完整别名。需宿主所有者确认；不授予助手权限，不移动其他会话。宿主无法确认时提供 /tag 所有者指令。',
+    parameters:{session:{type:'string',required:true,description:'常用会话 ID 或唯一完整别名'},label:{type:'string',required:true,description:'1–32 字符的普通标签'}},
+    output:{...ok({done:{type:'boolean',required:true},changed:{type:'boolean',required:true},message:{type:'string',required:true}}),render:(_args,v)=>textBlocks(v.message)},
+    timeoutMs:180_000,isConcurrencySafe:()=>false,
+    execute:(args,exec)=>runLabelTool({ctx:getCtx(),ledger,getStewardId},args,exec),
+  })
 
   if(deps.orchestration)register({
     name:'steward_orchestrate',
