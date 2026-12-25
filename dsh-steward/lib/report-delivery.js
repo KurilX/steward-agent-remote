@@ -20,11 +20,15 @@ function relativeName(s) {
   return s
 }
 export function parseReport(text){
-  const query=naturalQuery(text);if(query!==null)return {query,text}
-  if(!/^\/report(?:\s|$)/i.test(text))return {text}
-  const m=text.match(/^\/report\s+([^|\r\n]+?)\s*\|\s*([\s\S]+)$/i), file=relativeName(m?.[1]?.trim())
-  if(!file||!m[2].trim())throw Error('用法：/report reports/result.md | 任务。请指定工作区内的 md/html/txt 或 png/jpeg/webp 相对路径。')
-  return {expected:file,text:m[2].trim()+'\n本次请将最终报告保存到 '+file+' 并用宿主 present 正式交付。请勿把文件正文抄到回复中。只能说明已交给宿主，不得声称飞书已收到附件。'}
+  // The pipe form is a deliberate legacy pre-authorization, not natural report discovery.
+  const m=text.match(/^\/report\s+([^|\r\n]+?)\s*\|\s*([\s\S]*)$/i)
+  if(m){
+    const file=relativeName(m[1].trim()),task=m[2].trim()
+    if(!file||!task)throw Error('用法：/report reports/result.md | 任务。请指定工作区内的 md/html/txt 或 png/jpeg/webp 相对路径；取回旧报告可以直接用 /report 后写描述。')
+    return {expected:file,text:task+'\n本次请将最终报告保存到 '+file+' 并用宿主 present 正式交付。只能说明已交给宿主；不得声称飞书已经送达，附件以飞书回执为准。'}
+  }
+  const query=naturalQuery(text)
+  return query===null?{text}:{query,text}
 }
 // Check each component and the open file identity before reading; no scanning, glob, or following links.
 async function bytes(root,rel,version,includeCopy=false) {
@@ -130,9 +134,9 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
       const prior=[...records.values()].filter(r=>valid(r)&&r.project===t.project&&r.owner===t.owner&&
         (!t.to?!r.to:r.to?.appId===t.to.appId&&r.to?.chatId===t.to.chatId&&r.to?.openId===t.to.openId&&r.to?.boundAt===t.to.boundAt)&&
         !['blocked','delivery-unknown'].includes(r.status)).reverse()
-      const list=await candidates(t.project,prior,q.query,relativeName)
+      const list=await candidates(t.project,prior,relativeName)
       if(!valid(t)||naturalRoot(target)!==t.project)throw Error('工作区或绑定已变化，未发送。')
-      if(!list.length)throw Error('没有找到匹配的已完成报告，未发送。可补充报告主题，或在产生报告的会话中重试。')
+      if(!list.length)throw Error('当前会话的工作区没有可供模型选择的已完成报告，未发送。可在生成报告的会话中重试，或先正式交付报告。')
       t.lookup={files:new Map(list.map(v=>[v.relative,v])),used:false,notice:false,delegated:false}
       return {...q,text:modelRequest(q.query,list),requestId}
     }catch(e){tickets.delete(requestId);throw e}
