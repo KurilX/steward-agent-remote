@@ -138,7 +138,7 @@ test('natural reports: direct private input and addressed helper → model instr
   const h=await make(t,{gateway:{reports:{prepare:(...args)=>svc.prepare(...args)}}})
   const sessions=new Map([ROOT,FOCUS].map(id=>[id,{id,header:{cwd:root}}]))
   svc=createReports({ledger:h.ledger,getCtx:()=>({get:k=>k==='agents'?{get:id=>({session:sessions.get(id)})}:{host:()=>undefined,get:()=>root}}),
-    sendFile:(...args)=>h.gateway.sendReportFile(...args),notify:(...args)=>h.gateway.notifyOrchestration(...args)})
+    sendFile:(...args)=>h.gateway.sendReportFile(...args),notify:(...args)=>h.gateway.notifyReportSafety(...args)})
   for(const [who,msg,id] of [[ROOT,'/report 给我最近那次上线前签字用的材料','nl1'],[FOCUS,'问 样稿A /reports+把绿舟验收报告发给我','nl2']]){
     await h.msg(msg,{id});const {body}=h.calls.filter(c=>c.op==='ask').at(-1)
     assert.equal(body.sessionId,who);assert.match(body.text,/present/);assert.match(body.text,/绿舟验收报告\.md/);assert.match(body.text,/熔炉部署报告/);assert.match(body.text,/不要求文件名或标题和用户用词相同/)
@@ -168,7 +168,7 @@ test('natural reports: no SDK message receipt → status unknown + honest DM, ne
   const h=await make(t,{noReceipt:'file',gateway:{reports:{prepare:(...a)=>svc.prepare(...a)}}})
   const session={id:ROOT,header:{cwd:root}}
   svc=createReports({ledger:h.ledger,getCtx:()=>({get:k=>k==='agents'?{get:()=>({session})}:{host:()=>undefined,get:()=>root}}),
-    sendFile:(...a)=>h.gateway.sendReportFile(...a),notify:(...a)=>h.gateway.notifyOrchestration(...a)})
+    sendFile:(...a)=>h.gateway.sendReportFile(...a),notify:(...a)=>h.gateway.notifyReportSafety(...a)})
   await h.msg('/reports 把最近完成的验收报告发给我');const req=h.calls.find(c=>c.op==='ask').body.requestId
   const e=(type,data)=>svc.event(session,{type,data})
   await e('turn/start',{turn:1});await e('user/message',{source:{kind:'user',rpcId:req}})
