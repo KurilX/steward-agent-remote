@@ -138,7 +138,7 @@ test('natural reports: direct private input and addressed helper → model instr
   const h=await make(t,{gateway:{reports:{prepare:(...args)=>svc.prepare(...args)}}})
   const sessions=new Map([ROOT,FOCUS].map(id=>[id,{id,header:{cwd:root}}]))
   svc=createReports({ledger:h.ledger,getCtx:()=>({get:k=>k==='agents'?{get:id=>({session:sessions.get(id)})}:{host:()=>undefined,get:()=>root}}),
-    sendFile:(...args)=>h.gateway.sendReportFile(...args),notify:(...args)=>h.gateway.notifyOrchestration(...args)})
+    sendFile:(...args)=>h.gateway.sendReportFile(...args),notify:(...args)=>h.gateway.notifyReportSafety(...args)})
   for(const [who,msg,id] of [[ROOT,'/report 给我最近那次上线前签字用的材料','nl1'],[FOCUS,'问 样稿A /reports+把绿舟验收报告发给我','nl2']]){
     await h.msg(msg,{id});const {body}=h.calls.filter(c=>c.op==='ask').at(-1)
     assert.equal(body.sessionId,who);assert.match(body.text,/present/);assert.match(body.text,/绿舟验收报告\.md/);assert.match(body.text,/熔炉部署报告/);assert.match(body.text,/不要求文件名或标题和用户用词相同/)
@@ -168,7 +168,7 @@ test('natural reports: no SDK message receipt → status unknown + honest DM, ne
   const h=await make(t,{noReceipt:'file',gateway:{reports:{prepare:(...a)=>svc.prepare(...a)}}})
   const session={id:ROOT,header:{cwd:root}}
   svc=createReports({ledger:h.ledger,getCtx:()=>({get:k=>k==='agents'?{get:()=>({session})}:{host:()=>undefined,get:()=>root}}),
-    sendFile:(...a)=>h.gateway.sendReportFile(...a),notify:(...a)=>h.gateway.notifyOrchestration(...a)})
+    sendFile:(...a)=>h.gateway.sendReportFile(...a),notify:(...a)=>h.gateway.notifyReportSafety(...a)})
   await h.msg('/reports 把最近完成的验收报告发给我');const req=h.calls.find(c=>c.op==='ask').body.requestId
   const e=(type,data)=>svc.event(session,{type,data})
   await e('turn/start',{turn:1});await e('user/message',{source:{kind:'user',rpcId:req}})
@@ -177,6 +177,43 @@ test('natural reports: no SDK message receipt → status unknown + honest DM, ne
   await svc.panel('approve',r.id);assert.equal(h.uploads.length,1)
 })
 
+test('file delivery distinguishes definite Feishu refusal from uncertain submissions without retry or raw error disclosure',async t=>{
+  const cases=[
+    ['upload content','upload',()=>({code:230022,msg:'raw-platform-detail',data:{file_key:'misleading-id'}}),'delivery-rejected','内容策略'],
+    ['message permission','message',()=>{throw Object.assign(Error('raw-platform-detail'),{response:{status:403,data:{code:99991663}}})},'delivery-rejected','访问权限'],
+    ['redacted message refused','derivative',()=>({code:'230028',msg:'raw-platform-detail',data:{message_id:'contradictory-id'}}),'delivery-rejected','内容策略'],
+    ['server failure','message',()=>{throw Object.assign(Error('raw-platform-detail'),{response:{status:503,data:{code:230028}}})},'delivery-unknown','状态未知'],
+    ['network timeout','upload',()=>{throw Object.assign(Error('raw-platform-detail'),{code:'ETIMEDOUT'})},'delivery-unknown','状态未知'],
+    ['unclassified code','message',()=>({code:888888,msg:'raw-platform-detail'}),'delivery-unknown','状态未知'],
+    ['absent message id','message',()=>({code:0,data:{}}),'delivery-unknown','状态未知']
+  ]
+  for(const [label,stage,result,expected,reason] of cases)await t.test(label,async st=>{
+    const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-file-outcome-'));st.after(()=>fs.rm(root,{recursive:true,force:true}))
+    await fs.mkdir(path.join(root,'reports'));const fp=path.join(root,'reports','qa.md')
+    await fs.writeFile(fp,stage==='derivative'?'QA contact qa-file@example.org':'QA example')
+    let svc
+    const h=await make(st,{gateway:{reports:{prepare:(...a)=>svc.prepare(...a)}},
+      onUpload:()=>stage==='upload'?result():undefined,onMessage:row=>row.tag==='file'&&stage!=='upload'?result():undefined})
+    const session={id:ROOT,header:{cwd:root}},e=(type,data)=>svc.event(session,{type,data})
+    svc=createReports({ledger:h.ledger,getCtx:()=>({get:k=>k==='agents'?{get:()=>({session})}:{host:()=>undefined,get:()=>root}}),
+      sendFile:(...a)=>h.gateway.sendReportFile(...a),notify:(...a)=>h.gateway.notifyReportSafety(...a)})
+    await h.msg('/reports 给我刚刚完成的报告')
+    const {requestId}=h.calls.find(c=>c.op==='ask').body
+    await e('turn/start',{turn:1});await e('user/message',{source:{kind:'user',rpcId:requestId}})
+    await e('deliverables/presented',{turn:1,callId:'p',files:[{path:fp}]})
+    await e('turn/end',{turn:1,reason:{kind:'completed'}})
+    const [r]=await svc.panel('list');assert.equal(r.status,expected);assert.equal(r.terminalNotice,'platform-accepted')
+    await svc.panel('approve',r.id);await e('turn/end',{turn:1,reason:{kind:'completed'}})
+    assert.equal(h.uploads.length,1);assert.equal(h.sent.filter(v=>v.tag==='file').length,stage==='upload'?0:1)
+    const notices=h.sent.filter(v=>v.tag==='text'&&v.json.text.includes(reason))
+    assert.equal(notices.length,1);assert.equal(notices[0].to,OWNER)
+    assert.doesNotMatch(content(h.sent),/raw-platform-detail|qa-file@example|contradictory-id|misleading-id/)
+    if(stage==='derivative'){
+      assert.equal(r.localGate,'derivative-only');assert.equal(r.notice,'platform-accepted')
+      assert.equal(h.uploads[0].data.file.toString(),'QA contact [REDACTED]')
+    }
+  })
+})
 test('internal report gate confirms notice, then sends only a separately rescanned textual derivative',async t=>{
   for(const [mode,command] of [['legacy','/report reports/验收.md | 交付这份报告'],['natural','/reports 把最近完成的验收报告发给我']]){
     await t.test(mode,async st=>{

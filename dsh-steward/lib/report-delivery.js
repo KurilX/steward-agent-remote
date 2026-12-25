@@ -7,6 +7,7 @@ import {AsyncLocalStorage} from 'node:async_hooks'
 import {naturalQuery,candidates,modelRequest,sameVersion,presentedVersion,fileVersion} from './natural-reports.js'
 import {scrub} from './export-review.js'
 import {inspectLocalText,validReceiptId} from './report-local-safety.js'
+import {ReportFileRejection} from './report-platform-receipt.js'
 import {createReadLanes} from './perf-read.js'
 import {IMAGE_LIMIT,rasterType} from './image-relay.js'
 const imgMime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}
@@ -133,7 +134,7 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
       }
       const prior=[...records.values()].filter(r=>valid(r)&&r.project===t.project&&r.owner===t.owner&&
         (!t.to?!r.to:r.to?.appId===t.to.appId&&r.to?.chatId===t.to.chatId&&r.to?.openId===t.to.openId&&r.to?.boundAt===t.to.boundAt)&&
-        !['blocked','delivery-unknown'].includes(r.status)).reverse()
+        !['blocked','delivery-unknown','delivery-rejected'].includes(r.status)).reverse()
       const list=await candidates(t.project,prior,relativeName)
       if(!valid(t)||naturalRoot(target)!==t.project)throw Error('工作区或绑定已变化，未发送。')
       if(!list.length)throw Error('当前会话的工作区没有可供模型选择的已完成报告，未发送。可在生成报告的会话中重试，或先正式交付报告。')
@@ -187,6 +188,23 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
     }catch{r[key]='unknown'}
     return r[key]==='platform-accepted'&&valid(r)
   }
+  async function submitFile(r,derived=false){
+    const label=derived?'脱敏副本':'附件'
+    let why
+    try{
+      const receipt=await sendFile(r.to,r.name,r.bytes,()=>valid(r))
+      r.status=validReceiptId(receipt)?(derived?'redacted-submitted':'sent'):'delivery-unknown'
+    }catch(e){
+      why=e instanceof ReportFileRejection?e.reason:null
+      r.status=why?'delivery-rejected':'delivery-unknown'
+    }
+    if(r.status==='delivery-rejected'){
+      const cause=why==='content'?'内容策略':'访问权限'
+      await notice(r,label+'被飞书明确拒绝（'+cause+'），不会自动重发。请核对平台策略或权限。','terminalNotice')
+    }else if(r.status==='delivery-unknown'){
+      await notice(r,label+'未获得飞书文件消息回执，投递状态未知。请先查看原私聊；不会自动重发。','terminalNotice')
+    }
+  }
   async function localBlock(r){
     r.status='blocked';r.bytes=null
     if(r.notice==='platform-accepted'&&r.localGate==='blocked-original')
@@ -222,11 +240,7 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
         if(derived.length>LIMIT||!valid(r)){await localBlock(r);return}
         r.name=name;r.bytes=derived;r.localGate='derivative-only'
         r.status='redaction-sending'
-        try{
-          const receipt=await sendFile(r.to,name,derived,()=>valid(r))
-          r.status=validReceiptId(receipt)?'redacted-submitted':'delivery-unknown'
-        }catch{r.status='delivery-unknown'}
-        if(r.status==='delivery-unknown')await notice(r,'脱敏副本未获得飞书文件消息回执。请先查看原私聊；不会自动重发。','terminalNotice')
+        await submitFile(r,true)
         return
       }
       const data=scanned.data
@@ -238,9 +252,7 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
         return
       }
       r.bytes=data;r.status='ready'
-      if(r.to){try{
-        const receipt=await sendFile(r.to,r.name,data,()=>valid(r));r.status=validReceiptId(receipt)?'sent':'delivery-unknown'
-      }catch{r.status='delivery-unknown'}}
+      if(r.to)await submitFile(r)
     }catch{await localBlock(r)}
   }
   async function event(session,e){
@@ -295,7 +307,7 @@ export function createReports({getCtx,ledger,sendFile,notify,publishImage,delive
       const id=randomUUID(),r={...t.request,...f,id,name:path.basename(f.relative),status:'pending',version:match.version,presentedVersion:match.version,at:match.date}
       records.set(id,r);await release(r)
       if(r.status==='blocked'&&!r.notice)await note('blocked')
-      if(r.status==='delivery-unknown')await note('unknown')
+      if(r.status==='delivery-unknown'&&!r.terminalNotice)await note('unknown')
       return
     }
     const jobs=[]
