@@ -2607,7 +2607,7 @@ window.__ModuleLoader__.load({
       const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
       if (!terms.length) return true;
       const summary = [row, ...(Array.isArray(row.children) ? row.children : [])].map(r =>
-        [r?.display, r?.alias, r?.title, r?.sessionId, r?.tag, r?.model?.label, r?.model?.provider, r?.model?.model].filter(Boolean).join(' ')
+        [r?.display, r?.alias, r?.title, r?.sessionId, r?.tag, r?.customLabel, r?.model?.label, r?.model?.provider, r?.model?.model].filter(Boolean).join(' ')
       ).join(' ').toLowerCase();
       return terms.every(term => summary.includes(term));
     }

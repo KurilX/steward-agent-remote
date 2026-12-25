@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
-import {labelPlan,parseLabelCommand,runLabelTool,persistLabel} from '../dsh-steward/lib/session-label.js'
+import {parseLabelCommand,runLabelTool} from '../dsh-steward/lib/session-label.js'
 import {createOps} from '../dsh-steward/lib/route.js'
 import {changeGroups} from '../dsh-steward/lib/groups.js'
 function rig() {

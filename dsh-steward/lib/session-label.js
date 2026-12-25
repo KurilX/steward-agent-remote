@@ -35,7 +35,7 @@ export async function persistLabel({ctx,ledger,plan,authorized,channel}) {
     const row=s.watch[p.id]
     if(p.helper)row.customLabel=p.next
     else row.tag=p.next
-    s.settings.tags=[...new Set([ROLE,...s.settings.tags||[],p.next])]
+    s.settings.tags=[...new Set([ROLE,...(s.settings.tags||[]),p.next])]
     s.audit.push({at:new Date().toISOString(),stewardId:p.owner,action:'session.label',target:p.id,
       before:{tag:p.before},after:{tag:p.next},confirmation:channel})
     if(s.audit.length>500)s.audit.splice(0,s.audit.length-500)
@@ -54,7 +54,7 @@ export async function runLabelTool({ctx,ledger,getStewardId},args,exec){
     getStewardId()===owner&&ctx.get('agents')?.get(owner)===exec.agent}catch{return false}}
   try{
     if(!allowed())throw Error('仅绑定的总管家可在自身会话调用。')
-    const p=labelPlan({ctx,state:ledger.snapshot(),owner,...{session:args.session,label:args.label}})
+    const p=labelPlan({ctx,state:ledger.snapshot(),owner,session:args.session,label:args.label})
     if(p.before===p.next)return labelResult(p,false)
     const approval=ctx.get('approval')
     if(!approval?.request)throw Error('宿主未提供所有者确认；也可在所有者面板或绑定飞书私聊发送 '+labelCommandHelp)
