@@ -69,7 +69,7 @@ coordination|orchestration.task|native|派单或调整尚未投递的任务|orch
 overview|outline.get|native|读取已有会话提纲|outline|get|仅可见会话。
 settings|model.current|native|查看会话当前模型|model|get|仅可见会话。
 sharing|feishu.status|native|查看飞书连接状态|feishu|status|沿用既有工具；索引本身不读取状态或绑定码。
-sharing|share.inspect|native|查看分享与连接自检|share|list,test|仅使用已注册工具，索引不查询分享或链接。`.split('\n').map(line => {
+sharing|share.inspect|native|查看分享与连接自检|share|list,test|只读安全摘要，不返回现有分享凭证，索引不查询分享或链接。`.split('\n').map(line => {
   const [group, id, coverage, summary, tool, actions, note] = line.split('|')
   return Object.freeze({group,id,coverage,summary,tool:tool ? 'steward_' + tool : null,actions:actions ? actions.split(',') : [],note})
 })

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {createPanelReveal,createPanelReadReveal} from '../dsh-steward/lib/panel-read-reveal.js'
+import {createTools} from '../dsh-steward/lib/tools.js'
 import {createOps} from '../dsh-steward/lib/route.js'
 import {createLedgerStub} from './helpers.mjs'
 
@@ -36,4 +37,12 @@ test('owner QR request is only a short panel notice; no token or QR past the own
  await t.execute({},{agent:x.agent});x.expire();assert.equal(x.qrReveal.pending('owner'),false)
  const stale=fixture();stale.setChangedAfterRender();const res=await createOps(stale.deps).handle('share.qr',{shareId:'valid-share'},{ownerHttp:true});
  assert.equal(res.ok,false);assert.ok(!('value'in res))
+})
+
+test('legacy share discovery is a count, not an alternate way to extract QR-equivalent credentials',async()=>{
+ const x=fixture(), defs=new Map(), ctx=x.deps.getCtx()
+ const tools=createTools({...x.deps,getCtx:()=>({...ctx,tools:{register(d){defs.set(d.name,d);return ()=>defs.delete(d.name)}}})})
+ const v=await defs.get('steward_share').execute({action:'list'})
+ assert.match(v.message,/1 个分享/);assert.doesNotMatch(v.message,/http|qa-secret|valid-share|another/)
+ assert.equal(v.link,''); tools.dispose()
 })

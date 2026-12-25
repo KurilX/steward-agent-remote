@@ -916,12 +916,13 @@ export function createTools(deps) {
       if (action === 'list') {
         try {
           const value = await shares.list()
-          const items = value?.shares ?? []
-          if (items.length === 0) return { done: true, message: '当前没有活着的分享链接。', link: '' }
-          const lines = items.map((share) => `- ${share.shareId} · ${share.link ?? '(无链接)'} · 会话 ${share.sessionId ?? '?'}`)
-          return { done: true, message: ['现有分享：', ...lines].join('\n'), link: '' }
-        } catch (err) {
-          return { done: false, message: `读分享列表失败（阶段 list）：${errorText(err)}`, link: '' }
+          const owner=getStewardId()
+          const items = owner && Array.isArray(value?.shares) ? value.shares.filter(s=>s.sessionId===owner) : []
+          if (items.length === 0) return { done: true, message: '当前主管家没有可见分享。', link: '' }
+          const writable=items.filter(item=>item.sessionMode==='write').length
+          return {done:true,message:'当前主管家现有 '+items.length+' 个分享（可写 '+writable+' 个）。请在本机所有者面板的分享区查看链接或二维码。', link:''}
+        } catch {
+          return {done:false,message:'读取分享状态失败，请在本机所有者面板检查。',link:''}
         }
       }
 
