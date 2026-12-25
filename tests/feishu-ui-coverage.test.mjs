@@ -744,3 +744,24 @@ test('/tasks and independent receipt: explicit card rejection permits clean fall
  assert.equal(k.sent.length,1);assert.equal(k.sent[0].tag,'interactive')
  const b=k.originalBinding();b.boundAt='stale';assert.deepEqual(await k.gateway.notifyOrchestration('旧文本',b,receipt),{state:'scope'});assert.equal(k.sent.length,1)
 })
+
+test('long-row delivery downgrades only on explicit schema rejection; unknown outcome is never immediately sent twice',async t=>{
+  for(const [name,mode,canFallback] of [
+    ['card refused',{rejectCard:true},true],
+    ['no delivery receipt',{noReceipt:'interactive'},false],
+    ['permission denied',{rejectCode:99991672},false],
+  ]) await t.test(name,async t=>{
+    const h=await make(t,mode), start=h.sent.length
+    const op=h.gateway.pushQuestion(h.d.snapshot.inbox[0])
+    if(canFallback)await op
+    else await assert.rejects(op)
+    const actual=h.sent.slice(start)
+    assert.deepEqual(actual.map(p=>[p.to,p.type,p.tag]),canFallback?
+      [[OWNER,'open_id','interactive'],[OWNER,'open_id','text']]:[[OWNER,'open_id','interactive']])
+    if(canFallback){
+      assert.match(actual[1].json.text,/无法显示完整的可点选项/)
+      assert.ok(actual[1].json.text.includes(longOption))
+      assert.ok(actual[1].json.text.includes('答 '+FOCUS+' qa-q'))
+    }
+  })
+})
