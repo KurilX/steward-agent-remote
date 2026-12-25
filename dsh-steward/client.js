@@ -1821,7 +1821,8 @@ window.__ModuleLoader__.load({
       // 旧记录批量归档只使用宿主 owner-only HTTP，不走 viewer 可见的 Typert Remote。
       const ownerMemoArchive=op==='memo' && ['archive.preview','archive','archive.restore'].includes(body?.action);
       const ownerCompletionModel = op === 'settings.generation' && body?.kind === 'completion';
-      if (rpc && !ownerMemoArchive && !ownerCompletionModel && !op.startsWith('worklog.') && op!=='settings.patrol' && op!=='diagnostics' && op!=='owner.ask' && op!=='session.confirm' && op!=='share.qr' && !op.startsWith('supervisor.')) {
+      const ownerPlan = op === 'plan';
+      if (rpc && !ownerMemoArchive && !ownerCompletionModel && !ownerPlan && !op.startsWith('worklog.') && op!=='settings.patrol' && op!=='diagnostics' && op!=='owner.ask' && op!=='session.confirm' && op!=='share.qr' && !op.startsWith('supervisor.')) {
         let result;
         try {
           result = await rpc.call('/api', 'steward/call', { args: { request } }, signal);
@@ -6144,7 +6145,7 @@ window.__ModuleLoader__.load({
           const [historyMode, setHistoryMode] = React.useState(false);
           const composer = React.useRef(null);
           const sendPlan = async (input) => {
-            if (access.readOnly || !stewardId) return;
+            if (!localOrchestrationOwner(accessRef.current) || !stewardId) return;
             const result = await run(() => call('plan', input),
               input.action === 'cancel' ? '已取消排班' : input.at ? '已加入排班' : '已提交给总管家', '日程操作失败 · ');
             if (!result.ok) return;
@@ -6336,7 +6337,8 @@ window.__ModuleLoader__.load({
             const planned = jobs.filter(j => j.status === 'planned');
             const history = jobs.filter(j => j.status !== 'planned').sort((a,b) => (b.end || b.sent || b.at) - (a.end || a.sent || a.at));
             const list = historyMode ? history : planned;
-            const disabled = busy || access.readOnly || !stewardId;
+            const canManagePlan=localOrchestrationOwner(access);
+            const disabled = busy || !canManagePlan || !stewardId;
             const stamp = ms => new Date(ms).toLocaleString('zh-CN', { year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false });
             const button = (label, click, primary, off) => h('button', {
               type:'button', className:'stw-btn' + (primary ? ' stw-btn-primary' : ''), disabled:disabled || Boolean(off), onClick:click,
@@ -6354,7 +6356,7 @@ window.__ModuleLoader__.load({
                   h('input',{type:'datetime-local',className:'stw-input',disabled,value:whenJob,'aria-label':'执行时间',onChange:e=>setWhenJob(e.target.value)}),
                   whenJob ? button('清除时间',()=>setWhenJob('')) : null,
                   button(whenJob ? '加入排班' : '立即执行',()=>sendPlan({action:'add',text:draftJob,at:whenJob ? Date.parse(whenJob) : null}),true,!draftJob.trim() || (whenJob && !(Date.parse(whenJob)>Date.now())))),
-                h('div',{className:'stw-hint'},access.readOnly ? t('readOnlyAction') : whenJob && !(Date.parse(whenJob)>Date.now()) ? '请选择未来时间' :
+                h('div',{className:'stw-hint'},!canManagePlan ? '排班只可由本机所有者管理。' : whenJob && !(Date.parse(whenJob)>Date.now()) ? '请选择未来时间' :
                   '按设备当地时间预约 · 宿主离线时将在恢复后补发。' + (autoFor('timeline') ? '每轮结束后自动整理时间线。' : '时间线仅保留回复摘录。'))),
               renderMemos(),
               jobs.some(j=>j.patrolStatus && j.patrolStatus!=='recovered') ? h('section',{className:'stw-settings-section'},
