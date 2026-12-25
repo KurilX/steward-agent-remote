@@ -2601,8 +2601,6 @@ export function createFeishuGateway(deps) {
     return false
   }
   const wsIngress=Symbol('Feishu SDK long-connection ingress')
-  // A real long-connection owner's fresh one-to-one request is the authorization here.
-  // This function is intentionally not an RPC, card action, model tool or exported gateway method.
   async function panelOverviewCounts(allowedIds){
       const allowed=new Set(allowedIds), snap=await callOp('snapshot',{})
       const rows=workRows(snap).filter(r=>allowed.has(r.sessionId))
@@ -2625,6 +2623,8 @@ export function createFeishuGateway(deps) {
       }catch{return 'unknown'} // Indeterminate on the wire; no card or text fallback.
   }
 
+  // A real long-connection owner's fresh one-to-one request is the authorization here.
+  // This function is intentionally not an RPC, card action, model tool or exported gateway method.
   async function sendRequestedOwnerOverview(data,gen,source){
     const message=data.message
     if(source!==wsIngress||!isCurrent(gen)||liveConnection()!=='connected'||

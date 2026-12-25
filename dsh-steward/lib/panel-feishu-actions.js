@@ -14,6 +14,7 @@ const approvalAdvice={
 export function panelFeishuApprovalNotice(action,state){
  const message=Object.hasOwn(approvalAdvice,state)?approvalAdvice[state]:null
  if(!message||!['overview','connect'].includes(action))return ''
+ if(action==='overview'&&state==='approval-blocked')return '未上传或发送飞书统计图。当前模型会话的审批为「从不询问」。若要固定统计图，请在已绑定的飞书私聊直接发送「把总览图发我」，不用更改 DSH；从这里发仍需原生审批。'
  return (action==='overview'?'未上传或发送飞书统计图。':'未发起飞书连接或重绑。')+' '+message
 }
 // Official DSH: current Session override, then configured default. If not introspectable,

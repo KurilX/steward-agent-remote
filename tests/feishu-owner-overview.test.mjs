@@ -59,7 +59,10 @@ async function fixture(t){
   await connect()
   t.after(async()=>{f.gateway.dispose();if(prior===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=prior
     // Cleanup only the unique test directory, never the running profile.
-    await fs.rm(tmp,{recursive:true,force:true})})
+    const resolved=await fs.realpath(tmp),parent=await fs.realpath(os.tmpdir())
+    assert.equal(path.dirname(resolved),parent)
+    assert.match(path.basename(resolved),/^steward-owner-overview-test-[\w-]+$/)
+    await fs.rm(resolved,{recursive:true,force:true})})
   return Object.assign(f,{upload,deliver,ops,approval,logs,emit:e=>runtime.at(-1)(e),
     disconnect:()=>f.gateway.disconnect(),
     reconnect:async()=>{await f.gateway.dispose();await connect()},

@@ -52,7 +52,7 @@ async function native(ctx,{LlmAdapter,createLedger,setApprovalPolicy,fs,path}){
    await fs.writeFile(file,JSON.stringify(ids));console.log('LABEL_QA_SEEDED')
  }else{
   const [id]=JSON.parse(await fs.readFile(file,'utf8'));const {agent}=await ctl.resolveAgent(id);agent.model.select(pick);await ctl.rename({sessionId:id,title:'Controls QA Owner'})
-  ctx.on('session/event',(s,e)=>{if(s.id===id&&e.type==='tool/result'){const str=JSON.stringify(e.data);if(!str.includes('steward_panel_index')){const m=str.match(/飞书已返回统计总览图的消息回执。|已核实长连接在线。|无法确认飞书是否已收到，未自动补发。请先查看已绑定的私聊。|未获得本次所有者确认，没有执行。/);if(m)latestResult=m[0];const text=e.data?.message?.content?.find(x=>x.type==='text')?.text;if(text?.includes('从不询问'))latestResult=text}console.log('LABEL_QA_TOOL '+str.slice(0,1800))};if(s.id===id&&e.type.startsWith('approval/'))console.log('LABEL_QA_APPROVAL '+e.type+' '+JSON.stringify(e.data).slice(0,320))})
+  ctx.on('session/event',(s,e)=>{if(s.id===id&&e.type==='user/message'&&JSON.stringify(e.data).includes('把总览图发我'))console.log('LABEL_QA_DIRECT_LEAK');if(s.id===id&&e.type==='tool/result'){const str=JSON.stringify(e.data);if(!str.includes('steward_panel_index')){const m=str.match(/飞书已返回统计总览图的消息回执。|已核实长连接在线。|无法确认飞书是否已收到，未自动补发。请先查看已绑定的私聊。|未获得本次所有者确认，没有执行。/);if(m)latestResult=m[0];const text=e.data?.message?.content?.find(x=>x.type==='text')?.text;if(text?.includes('从不询问'))latestResult=text}console.log('LABEL_QA_TOOL '+str.slice(0,1800))};if(s.id===id&&e.type.startsWith('approval/'))console.log('LABEL_QA_APPROVAL '+e.type+' '+JSON.stringify(e.data).slice(0,320))})
   console.log('LABEL_QA_READY')
  }
 }
@@ -73,9 +73,9 @@ const fake=path.join(home,'profiles','desktop','node_modules','@larksuiteoapi','
 await fs.mkdir(fake,{recursive:true});await out(path.join(fake,'package.json'),{name:'@larksuiteoapi/node-sdk',version:'0.0.0',main:'index.cjs'})
 await fs.writeFile(path.join(fake,'index.cjs'),[
  "const fs=require('node:fs'),p=require('node:path'),home=process.env.DSH_HOME",
- "class Client{constructor(){this.im={image:{create:async r=>{fs.writeFileSync(p.join(home,'stats.png'),r.data.image);return {data:{image_key:'img_qa'}}}},message:{create:async r=>{if(r.data.msg_type==='image'){if(r.data.receive_id!=='ou_testowner')throw Error('incorrect test target');fs.appendFileSync(p.join(home,'sends.txt'),'image\\n');return fs.existsSync(p.join(home,'unknown.flag'))?{code:0}:{code:0,data:{message_id:'om_synthetic'}}}return {code:0,data:{message_id:'om_synthetic_notice'}}}}}}async request(){return {bot:{open_id:'ou_fakebot',app_name:'离线验收机器人'}}}}",
- "class WSClient{constructor(p){this.p=p}async start(){this.p.onReady();fs.appendFileSync(p.join(home,'connects.txt'),'connect\\n')}close(){}}",
- "class EventDispatcher{register(){return this}}",
+ "class Client{constructor(){this.im={image:{create:async r=>{fs.writeFileSync(p.join(home,'stats.png'),r.data.image);return {data:{image_key:'img_qa'}}}},message:{create:async r=>{if(r.data.msg_type==='image'){const to=r.data.receive_id;const kind=r.params.receive_id_type;if(!(to==='ou_testowner'&&kind==='open_id'||to==='oc_testonly'&&kind==='chat_id'))throw Error('incorrect test target');fs.appendFileSync(p.join(home,'sends.txt'),kind+'\\n');return fs.existsSync(p.join(home,'unknown.flag'))?{code:0}:{code:0,data:{message_id:'om_synthetic'}}}return {code:0,data:{message_id:'om_synthetic_notice'}}}}}}async request(){return {bot:{open_id:'ou_fakebot',app_name:'离线验收机器人'}}}}",
+ "class WSClient{constructor(p){this.p=p}async start({eventDispatcher}){this.p.onReady();fs.appendFileSync(p.join(home,'connects.txt'),'connect\\n');this.timer=setInterval(()=>{const file=p.join(home,'mock-sdk-event.json');if(!fs.existsSync(file))return;const list=JSON.parse(fs.readFileSync(file,'utf8'));fs.unlinkSync(file);for(const msg of list)eventDispatcher.handlers['im.message.receive_v1'](msg);fs.appendFileSync(p.join(home,'mock-sdk-event-delivered.txt'),'event\\n')},80);this.timer.unref()}close(){clearInterval(this.timer)}}",
+ "class EventDispatcher{register(handlers){this.handlers=handlers;return this}}",
  "module.exports={Client,WSClient,EventDispatcher,LoggerLevel:{error:1}}"
 ].join('\n'))
 const begin=async seed=>{
@@ -129,6 +129,34 @@ try{
  assert.equal(await fs.readFile(path.join(home,'connects.txt'),'utf8'),'')
  assert.doesNotMatch(host.output(),/LABEL_QA_APPROVAL approval\/asked/)
  await snap('FSCONTROL-connect-never-no-send')
+ // A genuine owner message arrives through the locally stubbed SDK dispatcher while this
+ // official DSH session is in the full-access preset. It must not reach the model.
+ const presetButton="(?:访问模式，当前|Access mode, current)"
+ await until(()=>ev('(()=>{const b=[...document.querySelectorAll("button")].find(x=>new RegExp('+JSON.stringify(presetButton)+').test(x.getAttribute("aria-label")||"")&&x.checkVisibility());if(!b)return false;b.click();return true})()'),'open real preset selector')
+ const modes=String.raw`/^(完全权限|完全访问(?:权限)?|完全访问文件|完整权限|全部权限|Full (?:File )?Access)$/i`
+ await until(()=>ev("(()=>{const b=[...document.querySelectorAll('button,[role=option],[role=menuitem],span')].find(x=>x.checkVisibility()&&"+modes+".test(x.innerText?.trim()));if(!b)return false;b.click();return true})()"),'select native full-access preset').catch(async err=>{console.log('Preset options:',await ev("[...document.querySelectorAll('button,[role=option],[role=menuitem]')].filter(x=>x.checkVisibility()).map(x=>x.innerText?.trim()).filter(Boolean).slice(-25)"));throw err})
+ await until(()=>ev("(()=>{const dialog=document.querySelector('[role=dialog]');if(!dialog||!/确认启用完全权限|Enable Full Access/i.test(dialog.textContent))return false;const check=dialog.querySelector('input[type=checkbox],[role=checkbox]');if(!check||!check.checkVisibility())return false;if(!check.checked&&check.getAttribute('aria-checked')!=='true')check.click();return true})()"),'acknowledge the official risk warning for synthetic fixture only')
+ await until(()=>ev("(()=>{const button=[...document.querySelectorAll('button')].find(x=>!x.disabled&&x.checkVisibility()&&/^(启用完全权限|Enable Full Access)$/i.test(x.innerText.trim()));if(!button)return false;button.click();return true})()"),'confirm full access for isolated fixture session')
+ await snap('FSCONTROL-owner-full-preset-check')
+ console.log('Full preset selector result:',await ev("[...document.querySelectorAll('button')].map(b=>[b.getAttribute('aria-label'),b.innerText?.trim()]).filter(x=>x[0]?.match(/访问模式|Access mode/)||/权限|Full Access/.test(x[1]||'')).slice(-15)"))
+ await until(()=>ev("Array.from(document.querySelectorAll('button')).some(b=>/^(访问模式，当前：|Access mode, current: )(完全权限|完全访问(?:权限)?|完全访问文件|完整权限|全部权限|Full (?:File )?Access)$/i.test(b.getAttribute('aria-label')||''))"),'full-access verified in real UI',4000)
+ const beforeDirect=host.output()
+ assert.ok((await op('feishu.connect',{})).ok,'owner directly starts only the local fake SDK')
+ await until(async()=>((await op('feishu.status',{})).value?.state==='connected'),'mock SDK online')
+ const received={schema:'2.0',event_type:'im.message.receive_v1',app_id:'cli_0123456789abcdef',sender:{sender_type:'user',sender_id:{open_id:'ou_testowner'}},
+   message:{message_id:'om_synthetic_owner_explicit',create_time:String(Date.now()),chat_id:'oc_testonly',chat_type:'p2p',message_type:'text',content:JSON.stringify({text:'把总览图发我'})}}
+ const wrong={...received,message:{...received.message,message_id:'om_synthetic_wrong',chat_id:'oc_other'}}
+ await out(path.join(home,'mock-sdk-event.json'),[wrong,received,received])
+ await until(()=>fs.readFile(path.join(home,'sends.txt'),'utf8').then(x=>x.includes('chat_id'),()=>false),'one fixed image to exact private chat')
+ await pause(450)
+ assert.equal(await fs.readFile(path.join(home,'sends.txt'),'utf8'),'chat_id\n')
+ assert.doesNotMatch(host.output().slice(beforeDirect.length),/LABEL_QA_APPROVAL|LABEL_QA_DIRECT_LEAK/)
+ await snap('FSCONTROL-owner-DM-full-access-no-approval')
+ const ownerPng=await fs.readFile(path.join(home,'stats.png'))
+ assert.equal(ownerPng.readUint32BE(0),0x89504e47)
+ await fs.writeFile(path.join(home,'FSCONTROL-owner-DM-captured-PNG.png'),ownerPng)
+ await fs.writeFile(path.join(home,'sends.txt'),'');await fs.writeFile(path.join(home,'connects.txt'),'')
+ assert.ok((await op('feishu.disconnect',{})).ok)
  // Same official workspace-write selector the actual owner can operate. This is a synthetic Session.
  const picker="(?:访问模式，当前|Access mode, current)"
  await until(()=>ev('(()=>{const b=[...document.querySelectorAll("button")].find(x=>new RegExp('+JSON.stringify(picker)+').test(x.getAttribute("aria-label")||"")&&x.checkVisibility());if(!b)return false;b.click();return true})()'),'show real current session permission menu')
@@ -142,5 +170,5 @@ try{
  await run('overview',4,true,'不附带会话名称','无法确认飞书是否已收到')
  const count=path=>fs.readFile(path,'utf8').then(x=>x.match(/\S+/g)?.length??0)
  assert.equal(await count(path.join(home,'connects.txt')),1);assert.equal(await count(path.join(home,'sends.txt')),2)
- console.log(JSON.stringify({result:'5 native DSH Chrome workflows passed',verified:['never-blocks-before-any-effect','rejected','connected','sent-synthetic','unknown-no-retry'],externalFeishu:false,home}))
+ console.log(JSON.stringify({result:'6 native DSH Chrome workflows passed',verified:['owner-DM-full-access-fixed-PNG-without-model-or-approval','never-blocks-before-any-effect','rejected','connected','sent-synthetic','unknown-no-retry'],externalFeishu:false,home}))
 }catch(e){console.error('FAIL:',e.message,'HTML artifacts:',home,'host:',host?.output().split(/\r?\n/).filter(l=>l.includes('LABEL_QA_')).slice(-8).join(' ').slice(-2200));throw e}finally{ws?.close();await stop(browser?.child);await stop(host?.child)}
