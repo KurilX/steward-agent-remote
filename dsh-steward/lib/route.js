@@ -601,7 +601,7 @@ export function createOps(deps) {
       }
       case 'supervisor.orchestration':
         if(!ownerHttp||!deps.orchestration)return fail('仅本机所有者可以管理统筹','steward/owner-only')
-        try{return pass(input.action==='configure'?await deps.orchestration.configure(input.enabled):deps.orchestration.view())}catch(e){return fail(e.message,'steward/orchestration')}
+        try{return pass(input.action==='configure'?await deps.orchestration.configure(input.enabled):input.action==='refresh'?await deps.orchestration.refresh():deps.orchestration.view())}catch(e){return fail(e.message,'steward/orchestration')}
       case 'supervisor.images':
         if(!ownerHttp)return fail('仅本机所有者可以操作','steward/owner-only')
         try{return pass(await deps.images.panel(input))}catch(e){return fail(e.message)}

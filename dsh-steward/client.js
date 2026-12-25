@@ -1703,7 +1703,7 @@ window.__ModuleLoader__.load({
             new Promise((_,reject)=>{timer=setTimeout(()=>{ac.abort();reject(Error('timeout'));},action==='get'?4500:9000);})]);
           if(active.current && flight.current===ticket) {setView(orchestrationView(reply));setNote('');}
         } catch {
-          if(active.current && flight.current===ticket){setView(null);setNote(t(action==='get'?'orchReadError':'orchWriteError'));}
+          if(active.current && flight.current===ticket){setView(null);setNote(t(action==='configure'?'orchWriteError':'orchReadError'));}
         } finally {
           clearTimeout(timer);
           if(flight.current===ticket){flight.current=null;controller.current=null;if(active.current)setWorking(false);}
@@ -1733,7 +1733,7 @@ window.__ModuleLoader__.load({
         h('p',{'aria-live':'polite'},note || (view?t(view.enabled?(view.supported?'orchOn':'orchSuspended'):'orchOff'):t('orchLoading'))),
         view?.reason?h('p',{className:'stw-hint'},view.reason):null,
         h('div',{className:'stw-row',style:{flexWrap:'wrap'}},
-          h('button',{type:'button',className:'stw-btn',disabled:working,onClick:()=>void request()},t('orchRefresh')),
+          h('button',{type:'button',className:'stw-btn',disabled:working,onClick:()=>void request('refresh')},t('orchRefresh')),
           view && (view.enabled || view.supported)?h('button',{type:'button',className:'stw-btn',disabled:working,'aria-pressed':view.enabled,
             onClick:()=>void request('configure',!view.enabled)},t(view.enabled?'orchDisable':'orchEnable')):null),
         view && !view.supported?h('p',{className:'stw-hint'},t('orchUnsupported')):null,
