@@ -171,8 +171,9 @@ try{
  assert.match(await action('AVATAR-5-LONG','设置八字头像「山川日月风花雪夜」。',true,'avatar-long'),/已核实总管家头像/)
  await cdp('Emulation.setDeviceMetricsOverride',{width:900,height:840,deviceScaleFactor:1,mobile:false})
  await openSettings()
+ await ev("(async()=>{const card=document.querySelector('#stw-tabpanel-settings [data-stw-tool=avatar]');card.scrollIntoView({block:'center',behavior:'instant'});await document.fonts.ready;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));})()")
  const long=await until(async()=>{const f=await fitText();return f?.width===900&&f.lines.length===2&&f.fits?f:null},'fitted 8-character avatar in narrow panel')
- assert.deepEqual(long.lines,['山川日月','风花雪夜']);await snap('avatar-long-narrow')
+ assert.deepEqual(long.lines,['山川日月','风花雪夜']);await until(()=>ev("(()=>{const a=document.querySelector('#stw-tabpanel-settings [data-stw-tool=avatar] .stw-avatar')?.getBoundingClientRect();return !!(a&&a.top>90&&a.bottom<innerHeight)})()"),'8-character avatar inside screenshot viewport');await snap('avatar-long-narrow')
 
  const auditFile=path.join(home,'state','dsh-steward','ledger.json')
  const rows=JSON.parse(await fs.readFile(auditFile,'utf8')).audit?.filter(x=>x.action==='steward.avatar')
