@@ -437,6 +437,7 @@ export async function buildRows(ctx, entries, directory = new Map(), signal, rea
     return {
       sessionId: entry.sessionId,
       tag: entry.tag || '',
+      customLabel: entry.tag === '管家助手' ? entry.customLabel || '' : '',
       alias: entry.alias ?? null,
       title: title ?? null,
       display: entry.alias ?? title ?? entry.sessionId,
