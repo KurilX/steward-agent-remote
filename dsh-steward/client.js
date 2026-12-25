@@ -1248,6 +1248,7 @@ window.__ModuleLoader__.load({
       '.stw-avatar-md{width:36px;height:36px;font-size:18px}',
       '.stw-avatar-lg{width:56px;height:56px;font-size:28px}',
       '.stw-avatar img{width:100%;height:100%;object-fit:cover;display:block}',
+      '.stw-avatar-text{display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.02;letter-spacing:0;white-space:pre;text-align:center}',
       '.stw-mode-toggle{display:inline-flex;flex-wrap:wrap;gap:0;padding:2px;border-radius:10px;border:1px solid var(--stw-border);background:var(--dsw-alias-bg-layer-2);align-self:flex-start}',
       '.stw-mode-btn{appearance:none;-webkit-appearance:none;margin:0;min-height:32px;padding:4px 12px;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:1.4;cursor:pointer}',
       '.stw-mode-btn-active{background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font-weight:600}',
@@ -4668,7 +4669,17 @@ window.__ModuleLoader__.load({
                 h('img', { src: String(value).trim(), alt: label, loading: 'lazy' }));
             }
             const text = kind === 'text' ? String(value).trim() : '';
-            return h('span', { className: cls, role: 'img', 'aria-label': label }, text !== '' ? text : t('avatarDefault'));
+            if (text === '') return h('span', { className: cls, role: 'img', 'aria-label': label }, t('avatarDefault'));
+            const chars = typeof Intl.Segmenter === 'function'
+              ? Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text), x => x.segment)
+              : Array.from(text);
+            const columns = chars.length > 4 ? Math.ceil(chars.length / 2) : chars.length;
+            const lines = [chars.slice(0, columns).join(''), chars.slice(columns).join('')].filter(Boolean);
+            const diameter = size === 'md' ? 36 : size === 'lg' ? 44 : 28;
+            const fontSize = Math.min(diameter * 0.48, diameter * 0.74 / Math.max(1, columns));
+            return h('span', { className: cls, role: 'img', 'aria-label': label + '：' + text, title: text },
+              h('span', { className: 'stw-avatar-text', style: { fontSize: fontSize + 'px' }, 'aria-hidden': true },
+                lines.map((line, index) => h('span', { key: index }, line))));
           };
 
           // 0.3.11：总管家提纲——四节（目标 / 已完成 / 正在做 / 阻碍）各用彩色标签开头，字号与间距加大；
