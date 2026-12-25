@@ -1,20 +1,20 @@
 // Public, static capability catalogue. No controller, ledger, file, RPC or fetch is injected.
 const groups = [["overview","总览、详情、提纲与后台汇总"],["sessions","管理常用会话、分组与主管家身份"],["coordination","对话、派发、提问与决策"],["planning","待办、待验收、排班与个人周记"],["settings","模型、自动化策略与头像"],["sharing","飞书面板、绑定与分享"],["artifacts","报告、图片、诊断导出与审查"]]
 const rows = `overview|snapshot|partial|会话状态与待处理事项|overview||只读总览近似；面板快照还含设置、分享等，不返回原始快照。
-overview|follow|gap|快照增量订阅|||桌面订阅协议不是模型工具；查即时状态可用总览，不在模型中开常驻流。
+overview|follow|native|按需查看常用会话的修订变化|follow_read||只取一个可见会话的修订标记；不扫描对话，不开启长期订阅。
 overview|detail|partial|会话最近消息与活动|detail||显示常用会话及其子会话，受范围校验；不是完整面板详情。
 overview|outline.draft|native|生成会话提纲|outline|generate|限定可见会话，会使用模型。
 overview|outline.save|native|保存会话提纲|outline|save|限定可见会话，会写入。
 overview|overview|partial|打开全局概览|overview||提供结构化会话概览而非界面 HTML。
 overview|summary.enqueue|native|发起常用会话汇总|summary||异步汇总；统筹模式仍须真实所有者回合。
-overview|summary.status|gap|查询后台汇总工作状态|||仅面板所有者可读；不能把发起汇总当成查询。
+overview|summary.status|native|查询后台汇总工作状态|summary_status||只读绑定主管家最近一次后台汇总；不返回内容，不启动重试。
 sessions|watch.add|native|加入常用会话|watch|add|需所有者授权及原有确认令牌。
 sessions|watch.remove|native|移出常用会话|watch|remove|沿用原名单及范围；按用户明确意图办理。
 sessions|watch.rename|native|修改常用会话别名|watch|rename|仅改名单中的别名，不是重命名原会话。
-sessions|session.rename|gap|重命名宿主会话|||不同于别名。后续须验证目标归属与重名。
-sessions|watch.pin|gap|置顶或取消已有常用会话|||已有工具仅加入时可设置置顶，不能单独翻转既有记录。
-sessions|tags|gap|设置会话分组、建议和整理标签|||需要受限白名单接口；普通分组不能授予助手权限。
-sessions|suggest.dismiss|gap|忽略常用会话建议|||提交建议不等于忽略；需绑定目标建议。
+sessions|session.rename|native|重命名宿主会话|rename_session||不同于别名。核对唯一会话和旧标题后，请所有者单次批准。
+sessions|watch.pin|native|置顶或取消已有常用会话|set_pin||明确设置为置顶或取消，不做翻转；变更须所有者单次批准。
+sessions|tags|partial|设置常用会话普通标签|session_tag||已有真实所有者批准与读回；不改变助手身份。创建或删除整个标签组仍请从面板。
+sessions|suggest.dismiss|native|忽略常用会话建议|dismiss_suggestion||仅处理唯一已有的非活跃建议；单次批准后核对。
 sessions|adopt|native|指定或取消主管家|adopt||有副作用，保留原有二次确认。
 coordination|ask|native|向可见会话排队发话或插话|ask||限常用及其子会话；不是所有者私有命令入口。
 coordination|owner.ask|partial|由所有者身份发起对话及私有命令|ask||仅普通发话有对应工具。/reports、/models、周记与授权票据依旧走已认证入口。
@@ -23,7 +23,8 @@ coordination|decide|native|处理子会话已有行动卡|decide||限可见范�
 coordination|supervisor.orchestration|partial|查看派发状态、配置派发开关|orchestrate|status|仅统筹开启时查任务状态等。启用、关闭或变更执行守卫仍由本机所有者操作。
 coordination|session.confirm|reserved|确认或拒绝会话创建申请|||模型只能通过专门工具提案，不得确认自己的申请。
 planning|memo|partial|备忘、待办、验收与归档|memo||模型只可列出和新增；人工勾选验收、归档、恢复不能假冒所有者。
-planning|plan|gap|排班、立即运行、取消排班|||排班不是异步派单；后续应先做只读任务计划，再做可确认的定时变更。
+planning|plan|native|申请新增、即刻执行或取消排班|plan_propose||所有者单次批准，创建需明确时区；不会反复投递。查看计划先选排班列表。
+planning|plan.list|native|查看排班简表|plan_list||只取当前主管家的日期、编号和状态，不运行任务。
 planning|worklog.get|reserved|阅读本周或历史工作记录|||私有；仅本机所有者或已绑定飞书私聊。
 planning|worklog.inspect|reserved|查看助手编辑提案|||私有；仅已认证所有者渠道。
 planning|worklog.edit|reserved|手工编辑周记|||面板直接编辑与模型代拟是两种行为。
@@ -40,16 +41,16 @@ settings|settings.decision|reserved|自动拍板、等待时间和偏好|||不�
 settings|settings.patrol|reserved|巡查通知模式|||本机所有者配置通知规则。
 settings|supervisor.models|partial|固定命令切换或激活主管家|model||普通会话模型查询或切换不等于 /models 的离线恢复语义。
 settings|supervisor.fallback|reserved|配置主管家兜底模型|||改变自动费用与路由策略，保留所有者入口。
-settings|avatar.set|gap|设置或清除管家头像|||后续可做限定格式、尺寸的预览及所有者确认。
-settings|avatar.follow|gap|跟随机器人头像|||后续应做单一、可逆的显式操作。
+settings|avatar.set|partial|预览、设置或清除文字头像|avatar|inspect,preview,apply|明确预览并单次批准；本机文件、输入外部网址仍只在所有者面板。
+settings|avatar.follow|native|跟随已缓存的机器人头像|avatar|inspect,preview,apply|只使用原飞书绑定已缓存头像，来源 bot；手动来源可恢复用户原头像。
 sharing|share.create|native|创建分享|share|create|保留访问范围、只读默认和二次确认。
 sharing|share.stop|native|关闭分享|share|stop|使用现有会话分享逻辑。
-sharing|share.qr|gap|显示分享二维码|||避免在索引生成、缓存或回显任何分享凭证；二维码由界面展示。
+sharing|share.qr|partial|请所有者在本机面板展示二维码|share_qr_reveal||只给本机面板短暂提醒，所有者亲自选择分享并点显示；模型和共享访客不会拿到凭证。
 sharing|feishu.push|native|向已绑定飞书推送面板|feishu|push,push_session|仅已绑定目标，不能自填外部接收方。
-sharing|feishu.overview|gap|发送总览图到飞书|||卡片推送和本地生成图片不等于发送总览图。
+sharing|feishu.overview|native|向已绑定私聊发送状态统计总览图|feishu_overview||本地内存生成 PNG；只包含统计不发送会话标题、正文、文件。需单次批准与明确发送回执。
 sharing|feishu.link|reserved|向绑定飞书私聊发分享链接|||外发访问凭证，需核实接收者和权限。
 sharing|feishu.configure|reserved|配置飞书应用凭据|||不将密钥带入模型对话。
-sharing|feishu.connect|gap|连接已配置机器人|||新工具应校验所有者与连接状态，不能同配置凭据混在一起。
+sharing|feishu.connect|native|重连已配置和已绑定的飞书|feishu_connect||需所有者单次批准，不录入凭据、不连接新接收方。
 sharing|feishu.disconnect|native|断开飞书连接|feishu|disconnect|已有能力；会影响收发，仅按明确授权办理。
 sharing|feishu.bindCode|native|发起飞书绑定|feishu|bind|已有能力；绑定码是凭证，索引不生成也不返回。
 sharing|feishu.qr.start|reserved|开始扫码绑定|||限交互式所有者流程。

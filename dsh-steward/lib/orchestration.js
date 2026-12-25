@@ -5,7 +5,7 @@ import {scrub} from './scrub.js'
 import {cleanVisibleText} from './observe.js'
 
 // Verified DSH guards run after approvals and before every tool body in a batch.
-const readOnly=new Set(['steward_panel_index','steward_detail','steward_overview','steward_summary','steward_orchestrate','steward_create_session','steward_session_tag'])
+const readOnly=new Set(['steward_panel_index','steward_follow_read','steward_share_qr_reveal','steward_summary_status','steward_plan_list','steward_detail','steward_overview','steward_summary','steward_orchestrate','steward_create_session','steward_session_tag'])
 const digest=x=>createHash('sha256').update(x).digest('hex')
 const plain=x=>String(scrub(cleanVisibleText(String(x||'')))).replace(/[\x00-\x1f]/g,' ').trim()
 // A receipt is owner-visible text, not a single-line search key. Keep hard breaks

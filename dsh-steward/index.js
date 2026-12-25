@@ -11,6 +11,7 @@ import { createLedger } from './lib/ledger.js'
 import { createWorklog } from './lib/worklog.js'
 import { createConfirmStore } from './lib/confirm.js'
 import { createTools } from './lib/tools.js'
+import {createPanelReveal} from './lib/panel-read-reveal.js'
 import { createRoute, createOps } from './lib/route.js'
 import { createRemote } from './lib/remote.js'
 import { renderOverview } from './lib/overview.js'
@@ -148,6 +149,7 @@ export function apply(ctx, config) {
   void ledger.flush().catch(() => {})
 
   // ── 工具面 ──
+  const qrReveal=createPanelReveal()
   let tools = null
   ctx.effect(() => {
     tools = createTools({
@@ -158,7 +160,7 @@ export function apply(ctx, config) {
       setStewardId,
       logger,
       feishu,
-      switches,inbox,revisions,liveText,requests,reports,models,images,orchestration,
+      switches,inbox,revisions,liveText,requests,reports,models,images,orchestration,planner,qrReveal,
       renderOverview: (rows, options) => renderOverview(rows, { ...options, ctx }),
     })
     return () => {
@@ -169,7 +171,7 @@ export function apply(ctx, config) {
 
   // HTTP、飞书和 Typert 共用相同的只读快照与游标；所有者标记仍逐请求校验。
   const panelDeps = { perfStats,planner,getCtx,ledger,confirms,getStewardId,logger,feishu,opsRef,
-    switches,inbox,revisions,liveText,requests,reports,models,images,orchestration,worklog,
+    switches,inbox,revisions,liveText,requests,reports,models,images,orchestration,worklog,qrReveal,
     renderOverview:(rows,options)=>renderOverview(rows,{...options,ctx}) }
   const ops = createOps(panelDeps)
   ctx.effect(() => createRoute({...panelDeps,ops})(), 'steward: panel route')

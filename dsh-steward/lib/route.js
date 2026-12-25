@@ -1291,8 +1291,7 @@ export function createOps(deps) {
             confirmation: 'twice',
           })
           const link = created?.link ?? ''
-          const qr = link === '' ? null : await qrSvg(link, {}, deps.logger)
-          return pass({ link, shareId: created?.shareId ?? '', qr, capabilities, warnings, snapshot: await snapshot() })
+          return pass({ link, shareId: created?.shareId ?? '', capabilities, warnings, snapshot: await snapshot() })
         } catch (err) {
           const failed = shareFailure('steward/liveshare-failed', `创建失败：${errorText(err)}`, 'create')
           await ledger.audit({
@@ -1306,11 +1305,22 @@ export function createOps(deps) {
       }
 
       case 'share.qr': {
-        const link = String(body.link ?? '').trim()
-        if (link === '') return fail('需要 link')
-        const qr = await qrSvg(link, {}, deps.logger)
+        if (!ownerHttp) return fail('请在本机所有者面板手动显示分享二维码','steward/owner-only')
+        const owner=getStewardId()
+        if (!owner||!canSeeSession(ctx,owner))return fail('当前主管家未绑定或不可访问','steward/owner-only')
+        if (input.action==='notice')return pass({pending:deps.qrReveal?.pending(owner)===true})
+        const id=typeof input.shareId==='string' ? input.shareId.trim() : ''
+        if (!id||id.length>160)return fail('请选择已有的有效分享')
+        const service=ctx.get('liveshareShares')
+        const lookup=async()=>{const current=await service?.list?.();return current?.shares?.find(item=>item.shareId===id&&item.sessionId===owner&&typeof item.link==='string'&&/^https:\/\//i.test(item.link)&&(!item.expiresAt||(typeof item.expiresAt==='number'?item.expiresAt:Date.parse(item.expiresAt))>Date.now()))}
+        const share=await lookup()
+        if (!share)return fail('未找到当前主管家的有效分享')
+        const link=share.link,qr=await (deps.renderShareQr??qrSvg)(link, {}, deps.logger)
+        const check=await lookup()
+        if (owner!==getStewardId()||!canSeeSession(ctx,owner)||check?.link!==link)return fail('分享已变更或关闭，请刷新')
         if (qr === null) return fail('这台机器上没有可用的 qrcode 库，只能直接打开链接', 'steward/no-qrcode')
-        return pass({ link, qr })
+        deps.qrReveal?.clear(owner)
+        return pass({ qr })
       }
 
       case 'share.stop': {

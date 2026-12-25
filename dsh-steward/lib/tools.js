@@ -1,4 +1,9 @@
 import {indexDraft,indexRows} from './panel-index.js'
+import {createPanelSessionActions} from './panel-session-actions.js'
+import {createPanelAppearanceActions} from './panel-appearance-actions.js'
+import {createPanelPlanning} from './panel-planning-actions.js'
+import {createPanelFeishuActions} from './panel-feishu-actions.js'
+import {createPanelReadReveal} from './panel-read-reveal.js'
 import {makeScopedPanelSource} from './panel-tool-source.js'
 import {queueSummary} from './summary-work.js'
 // dsh-steward / lib/tools.js
@@ -71,7 +76,8 @@ export function createTools(deps) {
   const shown = name => deps.orchestration?.catalogAllows?.(name) !== false
   const host = getCtx().tools
   const scoped = typeof host.include === 'function' ? makeScopedPanelSource({definitions,owner:getStewardId,
-    configured:()=>deps.orchestration?.catalogActive?.()===true,epoch:()=>deps.orchestration?.catalogEpoch?.()??0,eligible:shown,indexed:new Set(indexRows().map(r=>r.tool).filter(Boolean))}) : null
+    configured:()=>deps.orchestration?.catalogActive?.()===true,epoch:()=>deps.orchestration?.catalogEpoch?.()??0,eligible:shown,indexed:new Set(indexRows().map(r=>r.tool).filter(Boolean)),
+    eager:new Set(['steward_create_session','steward_detail','steward_orchestrate','steward_overview','steward_summary','steward_session_tag'])}) : null
 
   function register(draft) {
     // Raw ctx.tools.register expects JSON Schema, unlike the host's defineTool authoring DSL.
@@ -1183,6 +1189,9 @@ export function createTools(deps) {
     },
     presentCall: () => ({ card: 'generic', title: '生成总览图', kind: 'other' }),
   })
+
+  for(const factory of [createPanelReadReveal,createPanelSessionActions,createPanelAppearanceActions,createPanelPlanning,createPanelFeishuActions])
+    for(const draft of factory(deps))register(draft)
 
   register(indexDraft({owner:getStewardId,definitionFor:name=>definitions.get(name),shown,orchestrationReady:()=>deps.orchestration?.on?.()===true,select:scoped?.select}))
   if (scoped) disposers.push(host.include(scoped.source))

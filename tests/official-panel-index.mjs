@@ -75,7 +75,7 @@ try{
   assert.deepEqual(r.first,['steward_panel_index']);assert.deepEqual(r.outsider,[]);assert.equal(r.groupCount,7);assert.ok(r.size>0)
   assert.deepEqual(r.afterOff,r.first);assert.deepEqual(r.noGrantYet,r.first);assert.deepEqual(r.selected,['steward_overview','steward_panel_index']);assert.equal(r.selectedTool,'steward_overview')
   assert.ok(r.readSucceeded&&r.foreignDenied&&r.on&&r.blocked);assert.equal(r.reserved,false);assert.equal(r.hidden,false)
-  assert.deepEqual(r.onNames,['steward_create_session','steward_detail','steward_orchestrate','steward_overview','steward_panel_index','steward_summary'])
+  assert.deepEqual(r.onNames,['steward_create_session','steward_detail','steward_orchestrate','steward_overview','steward_panel_index','steward_session_tag','steward_summary'])
 }finally{
   clearTimeout(timer)
   if(child.exitCode===null)child.kill()

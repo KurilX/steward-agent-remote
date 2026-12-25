@@ -34,7 +34,7 @@ test('coverage inventory includes projected UI operations, both dispatch branche
   assert.deepEqual(new Set(rows.map(r=>r.id)).size,rows.length)
   const counts={}
   for(const {id,coverage} of rows)if(ids.has(id))counts[coverage]=(counts[coverage]??0)+1
-  assert.deepEqual(counts,{partial:7,gap:12,native:19,reserved:23})
+  assert.deepEqual(counts,{partial:10,native:28,reserved:23})
   assert.match(panel,/const TAB_IDS = \['summary', 'list', 'chat', 'plan', 'more', 'settings'\]/)
 })
 test('actual registered entry point progressively discloses static metadata, never calls a handler',async()=>{
@@ -68,7 +68,7 @@ test('discovery cannot execute a write, promote an owner, open private material 
 test('discovery tracks real orchestration execution guard by definition and mode without widening approvals',async()=>{
   const x=fixture(), off=x.names()
   assert.equal((await x.run({group:'coordination',operation:'orchestration.task'})).callable,false,'registered but orchestration disabled');x.enable(true);const on=x.names()
-  assert.deepEqual(on.slice().sort(),['steward_panel_index','steward_create_session','steward_detail','steward_orchestrate','steward_overview','steward_summary'].sort())
+  assert.deepEqual(on.slice().sort(),['steward_panel_index','steward_create_session','steward_detail','steward_orchestrate','steward_overview','steward_summary','steward_session_tag','steward_follow_read','steward_share_qr_reveal','steward_summary_status','steward_plan_list'].sort())
   assert.equal(x.orchestration.check({...x.who,name:x.index.name,definition:x.index}),undefined)
   assert.ok(x.orchestration.check({...x.who,name:x.index.name,definition:{...x.index}}))
   for(const name of off.filter(n=>!on.includes(n)))assert.ok(x.orchestration.check({...x.who,name,definition:x.registry.get(name)}),name)

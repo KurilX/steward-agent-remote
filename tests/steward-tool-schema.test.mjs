@@ -51,7 +51,7 @@ function validateShape(schema) {
 for (const withOrchestration of [false, true]) {
   test('every registered Steward tool forwards a JSON Schema object (orchestration: ' + withOrchestration + ')', () => {
     const { definitions, tracked, options, dispose, unregistered } = registerTools(withOrchestration)
-    assert.equal(definitions.size, withOrchestration ? 18 : 17)
+    assert.equal(definitions.size, withOrchestration ? 29 : 28)
     for (const {function: {name, description, parameters}} of providerTools(definitions)) {
       assert.match(name, /^steward_/)
       assert.ok(description)

@@ -1820,7 +1820,7 @@ window.__ModuleLoader__.load({
       // 旧记录批量归档只使用宿主 owner-only HTTP，不走 viewer 可见的 Typert Remote。
       const ownerMemoArchive=op==='memo' && ['archive.preview','archive','archive.restore'].includes(body?.action);
       const ownerCompletionModel = op === 'settings.generation' && body?.kind === 'completion';
-      if (rpc && !ownerMemoArchive && !ownerCompletionModel && !op.startsWith('worklog.') && op!=='settings.patrol' && op!=='diagnostics' && op!=='owner.ask' && op!=='session.confirm' && !op.startsWith('supervisor.')) {
+      if (rpc && !ownerMemoArchive && !ownerCompletionModel && !op.startsWith('worklog.') && op!=='settings.patrol' && op!=='diagnostics' && op!=='owner.ask' && op!=='session.confirm' && op!=='share.qr' && !op.startsWith('supervisor.')) {
         let result;
         try {
           result = await rpc.call('/api', 'steward/call', { args: { request } }, signal);
@@ -3870,13 +3870,20 @@ window.__ModuleLoader__.load({
 
           // ── 分享 ──
 
-          const loadQr = async (link) => {
-            if (!link) return;
+          const [shareQrPending,setShareQrPending]=React.useState(false);
+          React.useEffect(()=>{
+            if(tab!=='more'||access.mode!=='owner'||!snapshot?.stewardId)return;
+            let current=true;const refresh=()=>call('share.qr',{action:'notice'}).then(value=>{if(current)setShareQrPending(value?.pending===true)}).catch(()=>{if(current)setShareQrPending(false)});
+            refresh();const timer=setInterval(refresh,3500);return()=>{current=false;clearInterval(timer)};
+          },[tab,access.mode,snapshot?.stewardId]);
+          const loadQr = async (shareId,link) => {
+            if (!shareId || !link || accessRef.current?.mode!=='owner') return;
             try {
-              const value = await call('share.qr', { link });
+              const value = await call('share.qr', { shareId });
               if (!aliveRef.current) return;
               if (value && isSafeQrSvg(value.qr)) {
                 setQr({ link, svg: value.qr.trim() });
+                setShareQrPending(false);
               } else {
                 setNotice({ tone: 'error', text: t('qrMissing') });
               }
@@ -5295,6 +5302,7 @@ window.__ModuleLoader__.load({
 
           const renderShares = () => h('div', { className: 'stw-section' },
             h('div', { className: 'stw-strong' }, t('shareList')),
+            access.mode==='owner' && shareQrPending ? h('div',{role:'status',className:'stw-hint'},'总管家请求展示分享二维码。请选择有效的分享并点击「显示二维码」。') : null,
             shares.length === 0 ? h('div', { className: 'stw-hint' }, t('shareNone')) : shares.map((share) => {
               if (!share || typeof share !== 'object') return null;
               const mode = share.sessionMode === 'write' ? t('shareModeShortWrite') : t('shareModeShortView');
@@ -5304,7 +5312,7 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'stw-code' }, String(share.shareId || ''))),
                 share.link ? h('a', { className: 'stw-link', href: share.link, target: '_blank', rel: 'noreferrer' }, share.link) : null,
                 h('div', { className: 'stw-row' },
-                  share.link ? h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { void loadQr(share.link); } }, t('shareShowQr')) : null,
+                  share.link && share.shareId && access.mode==='owner' ? h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { void loadQr(share.shareId,share.link); } }, t('shareShowQr')) : null,
                   h('button', {
                     type: 'button', className: 'stw-btn stw-btn-danger', disabled: busy,
                     onClick: () => setPendingAction({ kind: 'shareStop', shareId: share.shareId, link: share.link || '' }),
@@ -5364,8 +5372,8 @@ window.__ModuleLoader__.load({
                 h('ul', { className: 'stw-share-warn' }, warnings.map((item, i) => h('li', { key: 'w-' + i }, String(item))))) : null,
               shareQrSvg
                 ? h('div', { className: 'stw-qr', role: 'img', 'aria-label': t('scanTitle'), dangerouslySetInnerHTML: { __html: shareQrSvg } })
-                : (!badLink ? h('div', { className: 'stw-row' },
-                  h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { void loadQr(shareLink); } }, t('shareShowQr')),
+                : (!badLink && result.shareId && access.mode==='owner' ? h('div', { className: 'stw-row' },
+                  h('button', { type: 'button', className: 'stw-btn', disabled: busy, onClick: () => { void loadQr(result.shareId,shareLink); } }, t('shareShowQr')),
                   h('span', { className: 'stw-hint' }, t('qrMissing'))) : null),
               !badLink && result.shareId && access.mode === 'owner' ? h('button', {
                 type:'button', className:'stw-btn', disabled:busy || capsFailed,
