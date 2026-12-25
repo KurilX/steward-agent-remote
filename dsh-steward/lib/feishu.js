@@ -2849,7 +2849,9 @@ export function createFeishuGateway(deps) {
               await reply('格式：排班 YYYY-MM-DD HH:mm 指令（宿主当地时间）')
               return
             }
-            await callOp('plan', { action: 'add', text: m[3], at: +at })
+            const to=privateRecipient()
+            if(!to||!samePrivateBinding(to)){await reply('请在已绑定的飞书私聊管理排班。');return}
+            await callOp('plan', { action: 'add', text: m[3], at: +at }, {privateOwner:to})
             await reply('已排班 · ' + formatTime(+at))
           }
           await deliverCards(chatId, await agendaCards(head === '时间线'))
@@ -3191,11 +3193,15 @@ export function createFeishuGateway(deps) {
           await deliverCards(chatId, await renderOutlineCards())
           return
         case 'run':
-        case 'cancel':
-          await callOp('plan', { action: value.a, id: value.id })
-          await sendText(chatId, value.a === 'run' ? '👌 已提交给总管家' : '已取消排班')
-          await deliverCards(chatId, await agendaCards(false))
+        case 'cancel': {
+          const to=ctx.privateContext&&privateView(ctx)
+          if(!to)return
+          await callOp('plan', { action: value.a, id: value.id }, {privateOwner:to})
+          if(!samePrivateBinding(to))return
+          await sendText(to.chatId, value.a === 'run' ? '👌 已提交给总管家' : '已取消排班')
+          await deliverCards(to.chatId, await agendaCards(false))
           return
+        }
         case 'agenda':
         case 'history':
           await deliverCards(chatId, await agendaCards(value.a === 'history', value.offset))

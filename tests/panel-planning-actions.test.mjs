@@ -10,7 +10,7 @@ function fixture(){
  let approve=async()=>'allowed-once', visible=true, send=async()=>({ok:true});const approvals=[],calls=[]
  const ctx={get(k){return {agents:{get:id=>id===agent.id?agent:other},remoteAccess:{allows:()=>visible},approval:{request:r=>{approvals.push(r);return approve(r)}}}[k]}}
  const deps={ledger,getCtx:()=>ctx,getStewardId:()=>ledger.state.settings.stewardId}
- deps.planner=createPlanner({...deps,handle:(...a)=>{calls.push(a);return send(...a)}})
+ deps.planner=createPlanner({...deps,submit:(...a)=>{calls.push(a);return send(...a)}})
  const drafts=new Map(createPanelPlanning(deps).map(d=>[d.name,d]))
  const call=(which,args={},id='case-1',extra={})=>drafts.get('steward_'+which).execute(args,{agent,callId:id,signal:new AbortController().signal,...extra})
  return {deps,ledger,agent,other,approvals,calls,call,approve:x=>approve=x,visibility:x=>visible=x,send:x=>send=x}

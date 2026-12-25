@@ -41,14 +41,14 @@ async function report(ctx, job, response, steps, ledger) {
   return result.trim().slice(0, 1200)
 }
 
-export function createPlanner({ ledger, getCtx, handle, logger }) {
+export function createPlanner({ ledger, getCtx, submit, logger }) {
   let current, timer, stopped = false
   const state = () => ledger.snapshot()
   const owner = () => state().settings.stewardId
   const warn = err => logger?.warn?.('管家排班：' + err.message)
   // Internal callbacks are never read from request arguments. Native approvals recheck and audit at the actual mutation.
   const update = (job, patch, receipt) => ledger.mutate(s => {
-    receipt?.check(s,job); Object.assign(job,patch); receipt?.written(s,job); return job
+    receipt?.check?.(s,job); Object.assign(job,patch); receipt?.written?.(s,job); return job
   })
 
   async function add(text, at, status = 'planned', receipt) {
@@ -57,14 +57,14 @@ export function createPlanner({ ledger, getCtx, handle, logger }) {
     if (!text || text.length > 2000) throw new Error('指令须为 1–2000 字')
     const job = { id: randomUUID(), sessionId, text, at, status }
     await ledger.mutate(s => {
-      receipt?.check(s,null)
+      receipt?.check?.(s,null)
       s.jobs ||= []
       if (s.jobs.length >= 200) {
         const index = s.jobs.findIndex(j => ['done','failed','cancelled','unknown'].includes(j.status))
         if (index < 0) throw new Error('待执行任务过多')
         s.jobs.splice(index, 1)
       }
-      s.jobs.push(job); receipt?.written(s,job)
+      s.jobs.push(job); receipt?.written?.(s,job)
     })
     return job
   }
@@ -73,12 +73,13 @@ export function createPlanner({ ledger, getCtx, handle, logger }) {
     if (job.status !== 'planned' || job.sessionId !== owner()) throw new Error('排班已变更，请刷新')
     // 提交前持久化占位，重启时不自动重放结果未知的指令。
     await update(job, { status: 'queued', sent: Date.now() }, receipt)
-    if (stopped || owner() !== job.sessionId || (receipt && !receipt.authorized())) {
+    const authorized=()=>!stopped&&owner()===job.sessionId&&(!receipt?.authorized||receipt.authorized()===true)
+    if (!authorized()) {
       await update(job, { status: 'unknown', note: '管家已切换或停止，未派发' })
       throw new Error('管家已切换或停止，未派发')
     }
     try {
-      const res = await handle('ask', { sessionId: job.sessionId, text: job.text, requestId: job.id })
+      const res = await submit(job,authorized)
       if (!res?.ok) throw new Error(res?.error?.message || '提交失败')
     } catch (err) {
       if (job.status === 'queued') await update(job, { status: 'unknown', note: '提交异常，请先核对会话再重试' })
@@ -93,7 +94,7 @@ export function createPlanner({ ledger, getCtx, handle, logger }) {
       const at = input.at ?? Date.now()
       if (!Number.isSafeInteger(at) || at > 8640000000000000 || (input.at != null && at <= Date.now())) throw new Error('请选择未来时间')
       const job = await add(String(input.text || '').trim(), at, 'planned', receipt)
-      if (input.at == null && job.status === 'planned') await dispatch(job)
+      if (input.at == null && job.status === 'planned') await dispatch(job,receipt && {authorized:receipt.authorized})
       return { id: job.id }
     }
     const job = state().jobs?.find(j => j.id === id && j.sessionId === owner())

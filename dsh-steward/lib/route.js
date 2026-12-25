@@ -692,9 +692,12 @@ export function createOps(deps) {
         try { return pass(await editMemo(ledger,input)) }
         catch (err) { return fail(err.message,'steward/memo') }
 
-      case 'plan':
-        try { return pass(await deps.planner.command(input)) }
-        catch (err) { return fail(err.message, 'steward/plan') }
+      case 'plan': {
+        const id=getStewardId(),authorized=()=>!!id&&getStewardId()===id&&isOwnerCall()&&canSeeSession(ctx,id)
+        if(!ownerCall||!authorized())return fail('仅本机所有者或已绑定的飞书私聊可以管理排班','steward/owner-only')
+        try{return pass(await deps.planner.command(input,{authorized,check(){if(!authorized())throw Error('排班所有者授权已改变')}}))}
+        catch(err){return fail(err.message,'steward/plan')}
+      }
 
       case 'watch.add': {
         const sessionId = String(body.sessionId ?? '').trim()
