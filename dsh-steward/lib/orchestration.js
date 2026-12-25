@@ -33,7 +33,7 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
  let off=null,timer=null,turn=null,busy=false,closed=false,probeExec=null,ingressEpoch=0
  const tickets=new Map(),children=new Map(),held=new Set(),footers=new Map(),definitions=new Map(),mixedChildren=new Set(),returnedTurns=new Set()
  const svc=n=>{try{return getCtx().get(n)}catch{return null}}
- const available=()=>!!(!closed&&off&&svc('sessionController')?.prompt&&svc('sessionController')?.list&&svc('sessionController')?.state&&svc('agents')?.get)
+ const available=()=>{const c=svc('sessionController');return !closed&&!!off&&typeof getCtx().tools?.checkGuards==='function'&&['prompt','list','state'].every(k=>typeof c?.[k]==='function')&&typeof svc('agents')?.get==='function'}
  const liveOwner=id=>{try{const a=svc('agents')?.get?.(id);return a?.id===id?a:null}catch{return null}}
  const allowedOwner=id=>{try{const access=getCtx().get('remoteAccess');return !!id&&(!access?.allows||access.allows({kind:'session',id})===true)}catch{return false}}
  const supported=()=>{try{return verified()}catch{return false}}
@@ -57,10 +57,38 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
  function verified(){
   if(!available()||!allowedOwner(owner()))return false
   const agent=liveOwner(owner());if(!agent)return false
+  const sessions=svc('sessions')
+  try{if(typeof sessions?.get==='function'&&(agent.session?.id!==owner()||sessions.get(owner())!==agent.session))return false}catch{return false}
   probeExec={agent,name:'__steward_denied_probe__'}
   try{return agent?.id===owner()&&getCtx().tools.checkGuards(probeExec)?.reason===denial}catch{return false}finally{probeExec=null}
  }
- function view(){const r=s().orchestrationReceipts?.[owner()], ready=supported(), cold=available()&&allowedOwner(owner())&&!liveOwner(owner());return {enabled:enabled(),supported:ready,reason:ready?'由原会话理解意图，后台异步投递。':cold?'总管家尚未加载；已开启统筹时，下一条已核实的所有者消息会先尝试恢复并验证守卫。':'宿主缺少可验证的执行守卫或会话接口。',latestReceipt:r?.text||'',receiptUpdatedAt:r?.at||0,jobs:rows(s()).filter(j=>j.owner===owner()).slice(-60).reverse().map(visible).map(j=>({id:j.id,status:j.status,label:labels[j.status],detail:format(j),version:j.version,updatedAt:j.at}))}}
+ // Status reads never wake the owner. Explicit local refresh additionally needs
+ // the host's exact published session record; it grants no turn ticket.
+ function readiness(){
+   const id=owner()
+   if(!id)return ['unbound','请先指定一个总管家会话。']
+   if(!allowedOwner(id))return ['owner-forbidden','当前已绑定会话不在宿主授权范围内。']
+   if(!available())return ['host-unavailable','宿主缺少可验证的执行守卫或会话接口。']
+   if(!liveOwner(id)){
+     if(typeof svc('sessionController')?.resolveAgent!=='function'||typeof svc('sessions')?.get!=='function')
+       return ['owner-manual','请先在 DSH 打开已绑定的总管家会话，再刷新状态。']
+     return ['owner-cold',enabled()?'总管家尚未加载。点击「刷新状态」，或由下一条已核实的所有者消息恢复并验证守卫。':'已绑定的总管家会话尚未加载。点击「刷新状态」加载并核验；不会自动开启派发。']
+   }
+   return supported()?['ready','由原会话理解意图，后台异步投递。']:['guard-unverified','宿主执行守卫未通过核验，不开放新派发。']
+ }
+ async function refresh(){
+   const current=view()
+   if(current.reasonCode!=='owner-cold')return current
+   const id=owner(), controller=svc('sessionController'), epoch=ingressEpoch
+   const eligible=()=>!closed&&epoch===ingressEpoch&&owner()===id&&allowedOwner(id)&&available()&&svc('sessionController')===controller
+   const result=await restoreLane(controller).resolve(id,()=>eligible()&&!liveOwner(id),ownerRestoreMs)
+   const next=view()
+   if(!eligible())return {...next,supported:false,reasonCode:'owner-changed',reason:'会话或权限已改变，请重新刷新状态。'}
+   const published=liveOwner(id)
+   try{if(!result?.error&&result?.agent&&result.agent===published&&published.session?.id===id&&svc('sessions')?.get?.(id)===published.session)return next}catch{}
+   return {...next,supported:false,reasonCode:'owner-restore-unverified',reason:'未核实会话加载结果。请在 DSH 打开原会话，再刷新状态。'}
+ }
+ function view(){const r=s().orchestrationReceipts?.[owner()], [reasonCode,reason]=readiness();return {enabled:enabled(),supported:reasonCode==='ready',reasonCode,reason,latestReceipt:r?.text||'',receiptUpdatedAt:r?.at||0,jobs:rows(s()).filter(j=>j.owner===owner()).slice(-60).reverse().map(visible).map(j=>({id:j.id,status:j.status,label:labels[j.status],detail:format(j),version:j.version,updatedAt:j.at}))}}
  async function configure(value){
    if(typeof value!=='boolean'||!owner()||value&&!supported())throw Error('宿主不支持安全开启统筹，或总管家未指定。')
    const prev=s().settings.orchestration
@@ -77,7 +105,7 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
    tickets.set(id,ticket)
    return ()=>{ticket.revoked=true;if(tickets.get(id)===ticket)tickets.delete(id);if(turn?.ticket===ticket)turn.revoked=true}
  }
- // Only the verified shared owner-intake route may restore a cold steward.
+ // Only verified owner intake may issue a turn ticket after restoring a cold steward.
  // Reading the panel, background polling and arbitrary native turns cannot.
  async function prepareIngress(sessionId,id,{text,sourceId,to=null,authorized}){
    const epoch=ingressEpoch
@@ -245,5 +273,5 @@ export function createOrchestration({getCtx,ledger,reports,send,now=Date.now,own
   if(e.type==='assistant/message'){const k=children.get(id);if(k?.j){const c=e.data?.message?.content??e.data?.content;k.result=plain(typeof c==='string'?c:Array.isArray(c)?c.filter(x=>x?.type==='text').map(x=>x.text).join(' '):'').slice(0,360)}}
   if(e.type==='turn/end'){const k=children.get(id);children.delete(id);if(k?.j){returnedTurns.add(id);const r=e.data?.reason?.kind||e.data?.reason;void finishLongQuery(ledger,id,k.j.rpc,e.data?.turn??null,r,!!k.result).catch(()=>{});return update(k.j,k.result&&['completed','success','stop'].includes(r)?'returned':'ended','',{result:k.result||''})}}
  }
- return {summaryRecipient:()=>trusted()&&turn.to?{...turn.to}:null,registerDefinition:def=>definitions.set(def.name,def),scoped:(id,rpc)=>returnedTurns.has(id)||mixedChildren.has(id)||rows(s()).some(j=>(rpc?j.rpc===rpc:!final(j))&&(j.helper===id||s().longQueries?.some(r=>r.id===j.rpc&&r.helper===id))),start,on,view,configure,prepareIngress,footer:rpc=>footers.get(rpc)||'',remember,forget:id=>tickets.delete(id),context,propose,tick,event,history,check}
+ return {summaryRecipient:()=>trusted()&&turn.to?{...turn.to}:null,registerDefinition:def=>definitions.set(def.name,def),scoped:(id,rpc)=>returnedTurns.has(id)||mixedChildren.has(id)||rows(s()).some(j=>(rpc?j.rpc===rpc:!final(j))&&(j.helper===id||s().longQueries?.some(r=>r.id===j.rpc&&r.helper===id))),start,on,view,refresh,configure,prepareIngress,footer:rpc=>footers.get(rpc)||'',remember,forget:id=>tickets.delete(id),context,propose,tick,event,history,check}
 }
