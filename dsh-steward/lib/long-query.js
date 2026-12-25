@@ -47,8 +47,11 @@ export function bounded(p,ms,fallback) {
   let timer
   return Promise.race([Promise.resolve(p),new Promise(r=>{timer=setTimeout(()=>r(fallback),ms)})]).finally(()=>clearTimeout(timer))
 }
+function statusMessage(j) {
+  return ({waiting:'未派发：'+j.reason+'。'+(j.needsHelper?createHelp:'请核对目标后重新发起。'),reserved:'已登记，等待宿主接单；不会重复派发。',unknown:'宿主未确认接单；请检查助手会话，不会自动重试。',queued:'宿主已接受，等待助手回传。',returned:'助手已回传，可在助手会话查看本轮结果。',ended:'助手已结束但没有可核实的正常回传，请查看助手会话。'})[j.status]
+}
 function receipt(j) {
-  const msg=({waiting:'未派发：'+j.reason+'。'+(j.needsHelper?createHelp:'请核对目标后重新发起。'),reserved:'已登记，等待宿主接单；不会重复派发。',unknown:'宿主未确认接单；请检查助手会话，不会自动重试。',queued:'宿主已接受，等待助手回传。',returned:'助手已回传，可在助手会话查看本轮结果。',ended:'助手已结束但没有可核实的正常回传，请查看助手会话。'})[j.status]
+  const msg=statusMessage(j)
   return {delegation:true,accepted:['queued','returned'].includes(j.status),status:j.status,id:j.id,helper:j.helper||null,needsHelper:!!j.needsHelper,reasonCode:j.reasonCode||null,message:(j.generic?'任务 ':'只读调查 ')+j.id.slice(-8)+(j.label?' · '+j.label:'')+'：'+msg+(j.targetNames?.length?' 目标：'+j.targetNames.map((n,i)=>(i+1)+'. '+n).join('、'):'')}
 }
 const assistant=e=>e?.tag==='管家助手' || /^长查助手[ABＡＢ](?:$|[ ·（(])/i.test(String(e?.alias||''))
@@ -72,8 +75,14 @@ export async function statusReply({ctx,ledger,owner,text}) {
   }
   return {statusReply:true,accepted:true,message:lines.join('\n')+'\n仅查询当前状态，未批准任何操作。'}
 }
+const historyRows=(ledger,owner)=>records(ledger.snapshot()).filter(j=>j.owner===owner&&!j.strictReceipt).slice(-12).reverse()
+export function dispatchHistoryItems(ledger,owner){
+  return historyRows(ledger,owner).map(j=>({id:j.id.slice(-8),goal:j.generic?'任务':'只读调查',label:j.label,
+    statusText:({waiting:'未派发',reserved:'待接单',unknown:'接单结果未确认',queued:'宿主已接受',returned:'助手已回传',ended:'助手已结束'})[j.status]||'状态待核实',
+    reason:statusMessage(j)+(j.targetNames?.length?' 目标：'+j.targetNames.join('、'):'')}))
+}
 export function dispatchHistory(ledger,owner){
-  return (records(ledger.snapshot()).filter(j=>j.owner===owner&&!j.strictReceipt).slice(-12).reverse().map(j=>receipt(j).message).join('\n')||'暂无派发记录。')
+  return historyRows(ledger,owner).map(j=>receipt(j).message).join('\n')||'暂无派发记录。'
 }
 // Per known host controller, only share concurrent read work; never use an
 // earlier snapshot or stored title as evidence that a helper can accept work.
@@ -197,6 +206,8 @@ export async function dispatchLongQuery({ctx,ledger,owner,text,requestId,generic
   }
   const leased=(s,helper)=>records(s).some(j=>j.helper===helper&&active(j)&&(j.strictReceipt||Date.now()-j.at<=86400000))
   const assess=async key=>{
+    // Report a known mismatch even when a pinned helper has an active lease.
+    if(strictReceipt&&onlyHelper&&policy(key)==='workspace')return 'workspace'
     if(leased(ledger.snapshot(),key))return 'lease'
     if(listed.get(key)?.running===true&&liveLocal(ctx,key)?.state!=='local')return 'busy'
     const first=await idle(key,readBudget,315)
@@ -247,7 +258,7 @@ export async function dispatchLongQuery({ctx,ledger,owner,text,requestId,generic
     // Retain the old request ID: even when the lease expires it is never replayed.
     for(const j of s.longQueries)if(!j.strictReceipt&&active(j)&&Date.now()-j.at>86400000){j.status='ended';j.reason='回传超时，请人工核对'}
     const helper=assessments.find(({e,code})=>!code&&canRead(e.sessionId)&&allowedHelper(s.watch?.[e.sessionId])&&!leased(s,e.sessionId))?.e
-    const counts=new Set(assessments.map(({e,code})=>leased(s,e.sessionId)?'lease':!allowedHelper(s.watch?.[e.sessionId])?'scope':code||'unknown'))
+    const counts=new Set(assessments.map(({e,code})=>!canRead(e.sessionId)||!allowedHelper(s.watch?.[e.sessionId])?'scope':strictReceipt&&onlyHelper&&code==='workspace'?'workspace':leased(s,e.sessionId)?'lease':code||'unknown'))
     const code=!canRead(owner)?'denied':!generic&&!targets.length?
       (catalog.state==='timeout'?'timeout':catalog.state==='error'?'host':'target'):
       targets.length>4?'broad':helper?null:!candidates.length?'none':

@@ -381,6 +381,7 @@ function makeFakeSdk(options = {}) {
         create: async (payload) => {
           const { receive_id, msg_type, content } = payload.data
           created.sent.push({ client, receive_id, msg_type, content, at: Date.now() })
+          if(options.intercept){const override=await options.intercept(payload);if(override)return override}
           if (options.rejectCards && msg_type === 'interactive') return { code: 230099, msg: 'card rejected' }
           return options.missingReceipt?{code:0}:{ code: 0, data: { message_id: 'm-' + created.sent.length } }
         },
@@ -1685,4 +1686,144 @@ test('bound Feishu summary command releases inbound handler; next real chat repl
  const emit=(type,data)=>gateway.onSessionEvent({id:'s-1'},{type,data})
  emit('user/message',{source:{kind:'user',rpcId:ask.body.requestId},content:'按原方案继续聊'});emit('assistant/message',{content:'收到你的新问题'});emit('turn/end',{reason:'completed'})
  await wait(65);assert.ok(fake.created.sent.some(m=>m.content.includes('收到你的新问题')))
+})
+
+// Production ingress -> route -> scheduler -> owner/helper events -> Feishu transport.
+// Only the host and Feishu SDK are fakes. Barriers control ordering, never sleep for a race.
+const deferredNotice=()=>{let resolve;const promise=new Promise(r=>{resolve=r});return {promise,resolve}}
+async function receiptOrderFixture(t,{intercept,refuse=false}={}){
+  const {createOps}=await import('../dsh-steward/lib/route.js')
+  const {createOrchestration}=await import('../dsh-steward/lib/orchestration.js')
+  const {tmpdir}=await import('node:os')
+  const {createConfirmsStub}=await import('./helpers.mjs')
+  const ledger=createLedgerStub({settings:{stewardId:'root'},watch:{a:{sessionId:'a',tag:'管家助手',alias:'助手A'},b:{sessionId:'b',tag:'管家助手',alias:'助手B'}}})
+  const calls=[],credentials=makeCredentialService(),fake=makeFakeSdk({intercept})
+  const ctl={list:async()=>({items:['a','b','root'].map(sessionId=>({sessionId,cwd:tmpdir()}))}),state:async()=>({active:true,running:false,queue:[],pendingInput:[]}),prompt:async r=>{calls.push(r);return {accepted:!(refuse&&r.sessionId==='a')}}}
+  let guard,gateway
+  const services={agents:{get:id=>({id})},credentials,sessionController:ctl}
+  const ctx={get:k=>services[k],tools:{guard:g=>{guard=g;return()=>{guard=null}},checkGuards:arg=>{const reason=guard?.(arg);return reason?{reason}:null}}}
+  const o=createOrchestration({getCtx:()=>ctx,ledger,send:(...a)=>gateway.notifyOrchestration(...a)})
+  const ops=createOps({ledger,requests:new Map(),getCtx:()=>ctx,getStewardId:()=>'root',orchestration:o,confirms:createConfirmsStub()})
+  gateway=createFeishuGateway({ledger,getCtx:()=>ctx,getStewardId:()=>'root',orchestration:o,loadSdk:()=>fake.sdk,
+    handle:(...args)=>ops.handle(...args)})
+  const stop=o.start();t.after(()=>{stop();gateway.dispose()})
+  await gateway.configure({appId:CRED,appSecret:'synthetic'});await seedBinding(gateway,ledger);await o.configure(true)
+  const ev=(id,type,data={})=>{const e={type,data};const p=o.event({id},e);gateway.onSessionEvent({id},e);return p}
+  const enter=(id,rpc)=>ev(id,'user/message',{source:{kind:'user',rpcId:rpc},content:'收到消息'})
+  const begin=async(key='dispatch',autoTick=true)=>{
+    await run(fake,gateway,'交给 助手A 核对代码')
+    const req=calls.filter(r=>r.sessionId==='root').at(-1);assert.ok(req);await enter('root',req.requestId)
+    const result=await o.propose({action:'delegate',goal:'核对代码'});assert.match(result.message,/已入队/)
+    if(autoTick)await o.tick()
+    const work=calls.filter(r=>r.sessionId==='a').at(-1)
+    return {owner:req.requestId,helper:work?.requestId,job:o.view().jobs[0].id}
+  }
+  const finishOwner=()=>{ev('root','assistant/message',{content:'LATE-STALE-PROSE：助手刚开始执行'});return ev('root','turn/end',{reason:'completed'})}
+  const finishHelper=(reason='completed')=>{ev('a','assistant/message',{content:'FINAL-RESULT-QA'});return ev('a','turn/end',{reason,turn:2})}
+  // Enqueue a fresh read-only barrier for that same RPC, after previously queued sends.
+  const drain=rpc=>o.deliverTaskReply(rpc,()=>{})
+  return {o,begin,enter,finishOwner,finishHelper,ev,drain,ledger,gateway,fake,sent:fake.created.sent,calls}
+}
+test('FS-ORDER owner prose is never delivered after returned/ended/refused/cancelled; ordinary chat is not muted',async t=>{
+ for(const end of ['returned','ended','refused','cancelled']){
+  await t.test(end,async t=>{
+   const f=await receiptOrderFixture(t,{refuse:end==='refused'}),r=await f.begin('x',end!=='cancelled')
+   if(end==='cancelled'){await f.o.propose({action:'cancel',task:r.job})}
+   if(['returned','ended'].includes(end)){await f.enter('a',r.helper);await f.finishHelper(end==='returned'?'completed':'failed')}
+   assert.equal(f.o.view().jobs[0].status,end)
+   const before=f.sent.length
+   await f.finishOwner();await f.drain(r.owner)
+   assert.ok(!f.sent.some(x=>x.content.includes('LATE-STALE-PROSE')))
+   assert.equal(f.sent.length-before,end==='cancelled'?1:0,'only a missing canonical cancellation reply is sent')
+   if(end==='cancelled')assert.match(f.sent.at(-1).content,/已取消/)
+   await run(f.fake,f.gateway,'你好')
+   const rpc=f.calls.filter(c=>c.sessionId==='root').at(-1).requestId;await f.enter('root',rpc)
+   await f.ev('root','assistant/message',{content:'普通对话仍可用'});await f.ev('root','turn/end',{reason:'completed'})
+   await wait(5);assert.ok(f.sent.some(m=>m.content.includes('普通对话仍可用')))
+  })
+ }
+})
+test('FS-ORDER in-flight progress finishes first; final card is not submitted until the per-task lane is free',async t=>{
+ const started=deferredNotice(),release=deferredNotice(),order=[]
+ const f=await receiptOrderFixture(t,{intercept:async p=>{
+   if(p.data.msg_type==='text'&&p.data.content.includes('助手已开始')){started.resolve();await release.promise;order.push('running')}
+   if(p.data.msg_type==='interactive'&&p.data.content.includes('系统任务回执 · 助手已回传'))order.push('returned')
+ }})
+ const r=await f.begin();await f.enter('a',r.helper);await f.finishOwner()
+ await started.promise
+ const end=f.finishHelper();assert.equal(f.o.view().jobs[0].status,'returned','state advances during send')
+ await Promise.resolve();assert.deepEqual(order,[])
+ release.resolve();await end;await f.drain(r.owner)
+ assert.deepEqual(order,['running','returned']);assert.ok(!f.sent.some(m=>m.content.includes('LATE-STALE-PROSE')))
+})
+test('FS-ORDER owner finishes during terminal I/O; confirmed card suppresses reply, unknown keeps one status fallback',async t=>{
+ for(const state of ['sent','unknown','rebound']){
+  await t.test(state,async t=>{
+   const entered=deferredNotice(),release=deferredNotice()
+   const f=await receiptOrderFixture(t,{intercept:async p=>{
+    if(p.data.msg_type==='interactive'&&p.data.content.includes('系统任务回执 · 助手已回传')){
+      entered.resolve();await release.promise;if(state!=='sent')return {code:0}
+    }
+   }})
+   const r=await f.begin();await f.enter('a',r.helper)
+   const done=f.finishHelper();await entered.promise
+   await f.finishOwner();const before=f.sent.length
+   if(state==='rebound')f.ledger.state.settings.feishu.boundAt='rebound'
+   release.resolve();await done;await f.drain(r.owner)
+   const late=f.sent.slice(before)
+   assert.deepEqual(late.map(m=>m.msg_type),state==='unknown'?['text']:[])
+   if(late.length){assert.match(late[0].content,/助手已回传/);assert.doesNotMatch(late[0].content,/FINAL-RESULT-QA|LATE-STALE-PROSE/)}
+   assert.equal(f.sent.filter(m=>m.content.includes('FINAL-RESULT-QA')).length,1)
+  })
+ }
+})
+
+test('FS-ORDER terminal card cannot overtake initial queue text already on the wire before task creation',async t=>{
+ const inFlight=deferredNotice(),release=deferredNotice(),order=[]
+ const f=await receiptOrderFixture(t,{intercept:async p=>{
+   if(p.data.msg_type==='text'&&p.data.content.includes('总管家已接收')){inFlight.resolve();await release.promise;order.push('ingress')}
+   if(p.data.msg_type==='interactive'&&p.data.content.includes('系统任务回执 · 助手已回传'))order.push('terminal')
+ }})
+ const incoming=run(f.fake,f.gateway,'交给 助手A 核对代码')
+ await inFlight.promise
+ const rpc=f.calls[0].requestId;await f.enter('root',rpc)
+ await f.o.propose({action:'delegate',goal:'核对代码'})
+ const attempt=f.o.tick()
+ let helper
+ for(let n=0;n<100&&!helper;n++){helper=f.calls.find(x=>x.sessionId==='a');if(!helper)await wait(1)}
+ assert.ok(helper);await f.enter('a',helper.requestId)
+ const done=f.finishHelper();await f.finishOwner()
+ assert.equal(f.o.view().jobs[0].status,'returned')
+ await wait(6);assert.deepEqual(order,[]);assert.ok(!f.sent.some(m=>m.content.includes('系统任务回执 · 助手已回传')))
+ release.resolve();await Promise.all([incoming,attempt,done,f.drain(rpc)])
+ assert.deepEqual(order,['ingress','terminal'])
+})
+
+test('FS-ORDER a mixed dispatch turn keeps useful facts/clarifications without stale model progress or copied result',async t=>{
+ const f=await receiptOrderFixture(t),r=await f.begin()
+ await f.enter('a',r.helper);await f.finishHelper()
+ await f.ev('root','assistant/message',{content:'助手刚开始执行。入口在设置页。需要保留导出按钮吗？\nFINAL-RESULT-QA'})
+ await f.ev('root','turn/end',{reason:'completed'});await f.drain(r.owner)
+ const tail=f.sent.filter(m=>m.content.includes('入口在设置页'))
+ assert.equal(tail.length,1);assert.match(tail[0].content,/需要保留导出按钮吗/)
+ assert.doesNotMatch(tail[0].content,/助手刚开始执行|FINAL-RESULT-QA/)
+ assert.equal(f.sent.filter(m=>m.content.includes('FINAL-RESULT-QA')).length,1)
+})
+test('FS-ORDER one task stuck at Feishu does not block scheduling an unrelated helper', {timeout:2500},async t=>{
+ const entered=deferredNotice(),release=deferredNotice()
+ const f=await receiptOrderFixture(t,{intercept:async p=>{
+   if(p.data.msg_type==='interactive'&&p.data.content.includes('系统任务回执 · 宿主已接受')&&p.data.content.includes('助手A')){
+     entered.resolve();await release.promise
+   }
+ }})
+ try{
+  const r1=await f.begin();await entered.promise
+  await f.finishOwner()
+  await run(f.fake,f.gateway,'交给 助手B 核对另一项工作')
+  const rpc=f.calls.filter(c=>c.sessionId==='root').at(-1).requestId
+  await f.enter('root',rpc);await f.o.propose({action:'delegate',goal:'独立的验证任务',helper:'b'});await f.o.tick()
+  assert.ok(f.calls.some(c=>c.sessionId==='b'),'another job reached the host while first Feishu send is unresolved')
+  await f.finishOwner()
+  release.resolve();await Promise.all([f.drain(r1.owner),f.drain(rpc)])
+ }finally{release.resolve()}
 })

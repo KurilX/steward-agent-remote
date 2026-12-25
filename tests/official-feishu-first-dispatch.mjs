@@ -19,8 +19,8 @@ async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createT
  const sleep=ms=>new Promise(r=>setTimeout(r,ms))
  const until=async fn=>{for(let i=0;i<300;i++){const x=fn();if(x)return x;await sleep(35)}throw Error('Fixture condition timed out')}
  const dm='oc_first_dispatch_fixture',openId='ou_first_dispatch_fixture',appId='cli_0123456789abcdef'
- const sentinel='QA-FEISHU-FIRST-DISPATCH-OK', instruction='交给 离线助手 核对唯一验收任务，然后由助手只回 '+sentinel
- const brief='不读写文件，只回复 '+sentinel, fromOwner='测试已从原会话送交处理'
+ const sentinel='QA-FEISHU-FIRST-DISPATCH-OK', helperName='管家助手 · Receipt-QA', instruction='交给 '+helperName+' 核对唯一验收任务，然后由助手只回 '+sentinel
+ const brief='不读写文件，只回复 '+sentinel, fromOwner='本轮只做文字验证，不读取文件。', stale='助手已经开始执行任务。'
  let called=false,delegations=0,helperMessages=0,ownerMessages=0,coldBefore=false
  const outputs=[],workerInputs=[],toolResults=[];let hooks={}
  const asText=x=>JSON.stringify(x??null)
@@ -37,7 +37,7 @@ async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createT
      }
      const worker=!seed&&input.includes('任务正文：')&&input.includes(brief)
      if(worker)workerInputs.push(input)
-     const text=seed?'Seed':worker?sentinel:fromOwner
+     const text=seed?'Seed':worker?sentinel:stale+fromOwner
      yield {type:'block-start',index:0,blockType:'text'}
      yield {type:'text-delta',index:0,text}
      yield {type:'block-end',index:0,block:{type:'text',text}}
@@ -57,7 +57,7 @@ async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createT
        assert.equal(await done,'completed');ids.push(sessionId)
      }
      const [owner,helper]=ids
-     await ledger.mutate(s=>{s.settings.stewardId=owner;s.settings.feishu={enabled:true,appId,boundOpenId:openId,boundChatId:dm,boundAt:15};s.watch[helper]={sessionId:helper,alias:'离线助手',tag:'管家助手'}})
+     await ledger.mutate(s=>{s.settings.stewardId=owner;s.settings.feishu={enabled:true,appId,boundOpenId:openId,boundChatId:dm,boundAt:15};s.watch[helper]={sessionId:helper,alias:helperName,tag:'管家助手'}})
      const orch=createOrchestration({getCtx:()=>ctx,ledger}),stop=orch.start()
      try{const config=await orch.configure(true);assert.equal(config.enabled,true)}finally{stop()}
      await fs.writeFile(file,JSON.stringify(ids));await sleep(300);return {seeded:2}
@@ -75,7 +75,7 @@ async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createT
    const worklog=createWorklog?.({getCtx:()=>wrapped,ledger,getStewardId:()=>owner,model:async()=>{
      weeklyModelCalls++;throw Error('Verbatim worklog must not call the model')
    }})
-   const orch=createOrchestration({getCtx:()=>wrapped,ledger,send:(text,to)=>gateway.notifyOrchestration(text,to)}),stop=orch.start()
+   const orch=createOrchestration({getCtx:()=>wrapped,ledger,send:(...args)=>gateway.notifyOrchestration(...args)}),stop=orch.start()
    createTools({getCtx,ledger,getStewardId:()=>owner,orchestration:orch})
    class Client {
      async request(){return {bot:{open_id:'ou_synthetic_robot'}}}
@@ -153,18 +153,20 @@ async function exercise(ctx,{LlmAdapter,createLedger,createOrchestration,createT
      }
      await inbound('fixture-first') // owner sends the first genuine conversation request just once
      await until(()=>outputs.find(p=>asText(p.data).includes(fromOwner)))
+     const receiptBody=p=>{const out=JSON.parse(p.data.content||'{}');return out.header?.title?.content==='系统任务回执 · 助手已回传'&&out.elements?.some(e=>e.text?.content==='助手回报：\n'+sentinel)}
      const blocked=toolResults.some(t=>t.includes('无法核实本轮所有者或工具守卫'))
      if(!blocked){
+       if(typeof orch.deliverTaskReply==='function')assert.ok(outputs.every(p=>!asText(p.data).includes(stale)))
        await until(()=>orch.view().jobs.some(j=>j.status==='returned'))
-       await until(()=>outputs.find(p=>JSON.parse(p.data.content||'{}')?.text?.includes('助手回报：'+sentinel)))
+       await until(()=>outputs.find(receiptBody))
      }
      // SDK duplicate callback is not a second user utterance and must not create a new turn/job.
      await inbound('fixture-first');await sleep(150)
      const [j]=ledger.snapshot().orchestrationJobs||[],logical=ledger.snapshot().longQueries||[]
-     const echo=outputs.filter(p=>JSON.parse(p.data.content||'{}')?.text?.includes('助手回报：'+sentinel))
+     const echo=outputs.filter(receiptBody)
      const ownerEcho=outputs.filter(p=>asText(p.data).includes(fromOwner))
      assert.equal(delegations,1);assert.equal(ownerMessages,1)
-     assert.ok(ownerEcho.every(p=>p.data.receive_id===dm&&!asText(p.data).includes(sentinel)))
+     assert.ok(ownerEcho.every(p=>(p.data.receive_id===dm||p.data.receive_id===openId)&&!asText(p.data).includes(sentinel)))
      assert.ok(echo.every(p=>p.data.receive_id===openId||p.data.receive_id===dm))
      if(workerInputs.length)assert.ok(workerInputs.every(p=>p.includes(brief)&&!p.includes(instruction)))
      return {coldOwnerAndHelper:coldBefore,dispatchEnabled:config.enabled,status:j?.status||'no-task',blocked,helperMessages,ownerMessages,records:logical.length,echoes:echo.length,storedLiteral:j?.result===sentinel,...(weekly?{weekly}:{})}

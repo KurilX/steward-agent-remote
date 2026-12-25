@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {tmpdir} from 'node:os'
+import path from 'node:path'
 import {createLedgerStub,createCtxStub,createConfirmsStub} from './helpers.mjs'
 import {createOrchestration,targetOf} from '../dsh-steward/lib/orchestration.js'
 import {createOps} from '../dsh-steward/lib/route.js'
@@ -37,14 +38,14 @@ test('W09 enabled guarded dispatch remains separate from weekly-work commands (r
   assert.equal((await call('worklog.apply',{id:w.value.proposal})).value.state,'applied')
   assert.equal((await call('worklog.get',{key:'2030-01-07'})).value.revision,1)
 })
-function f({workers=true,ack={accepted:true},supported=true,busy=false,tempDir,worklogFactory}={}){
+function f({workers=true,ack={accepted:true},supported=true,busy=false,tempDir,worklogFactory,noticeState}={}){
  let guard,clock=Date.now(),stop,del=0,notifications=[]
  const ledger=createLedgerStub({settings:{stewardId:'root',feishu:{enabled:true,boundOpenId:'o',boundChatId:'p',appId:'app',boundAt:7}},watch:workers?{a:{sessionId:'a',tag:'管家助手',alias:'调研助手A'},b:{sessionId:'b',tag:'管家助手',alias:'执行助手B'}}:{}})
  if(tempDir)ledger.dir=tempDir
  const calls=[],controller={list:async()=>({items:['a','b','root'].map(sessionId=>({sessionId,cwd:tmpdir()}))}),state:async()=>({active:true,running:busy,queue:[],pendingInput:[]}),prompt:async req=>{calls.push(req);return req.sessionId==='root'?{accepted:true}:ack}}
  const ctx=createCtxStub({sessionController:controller,agents:{get:id=>({id})}})
  ctx.tools=supported?{guard:g=>{guard=g;return ()=>{guard=null}},checkGuards:e=>{const reason=guard?.(e);return reason?{reason}:undefined}}:{}
- const o=createOrchestration({ledger,getCtx:()=>ctx,reports:{},send:async(text,to)=>notifications.push({text,to}),now:()=>clock})
+ const o=createOrchestration({ledger,getCtx:()=>ctx,reports:{},send:async(text,to,receipt)=>{notifications.push({text,to,receipt});return noticeState?{state:noticeState}:undefined},now:()=>clock})
  stop=o.start()
  const deps={ledger,getCtx:()=>ctx,confirms:createConfirmsStub(),getStewardId:()=>ledger.state.settings.stewardId,requests:new Map(),orchestration:o}
  const worklog=worklogFactory?.(deps),ops=createOps({...deps,worklog})
@@ -185,7 +186,7 @@ test('original owner worktree still constrains dispatch when missing from brief'
   await x.owner('派给 a 在 /different-qa-workspace 核对代码','scope');x.begin('scope')
   assert.match((await x.o.propose({action:'delegate',goal:'核对代码'})).message,/已入队/)
   await x.o.tick();assert.equal(x.calls.filter(call=>call.sessionId!=='root').length,0)
-  assert.equal(x.o.view().jobs[0].status,'waiting')
+  assert.equal(x.o.view().jobs[0].status,'refused')
  }finally{x.stop()}
 })
 
@@ -261,4 +262,144 @@ test('an explicit host refusal or a different published session identity revokes
    assert.equal(x.ledger.state.orchestrationJobs,undefined)
   }finally{x.stop()}
  }
+})
+
+test('forwarded Receipt: preserve body structure once; unknown send retains truthful status, no duplicated report',async()=>{
+ for(const state of ['sent','unknown','not-sent']){
+  const x=f({noticeState:state});try{
+    await x.o.configure(true)
+    const who={privateOwner:source,routingId:'feishu:x'}
+    await x.make('交给 调研助手A 核对代码','r',who);await x.o.tick()
+    const req=x.calls.at(-1);assert.equal(req.sessionId,'a')
+    await x.ev('a','user/message',{source:{kind:'user',rpcId:req.requestId}})
+    const lines=['**测试结果**','第二段']
+    await x.ev('a','assistant/message',{message:{content:lines.map(text=>({type:'text',text}))}})
+    await x.ev('a','turn/end',{reason:{kind:'completed'},turn:1})
+    await x.ev('root','turn/end',{reason:{kind:'completed'}})
+    assert.equal(x.notifications.filter(n=>n.receipt?.status==='returned').length,1)
+    assert.equal(x.notifications.at(-1).receipt.result,lines.join('\n'))
+    assert.equal(x.o.alreadyNotified('r'),state==='sent')
+    if(state==='sent')assert.equal(x.o.footer('r'),'')
+    else {assert.match(x.o.footer('r'),/助手已回传/);assert.doesNotMatch(x.o.footer('r'),/第二段/)}
+    const history=(await x.owner('/tasks','s',who)).value
+    assert.equal(history.taskHistory.length,1);assert.equal(history.taskHistory[0].result,lines.join('\n'))
+    assert.doesNotMatch(history.message,/暂无派发记录/);assert.match(x.ledger.state.orchestrationReceipts.root.text,/测试结果\*\*\n第二段/)
+  }finally{x.stop()}
+ }
+})
+test('history keeps mixed legacy and formal records distinct, excludes wrong owner, old binding and duplicate strict lease',async()=>{
+ const x=f();try{
+  await x.ledger.mutate(s=>{
+    const j={id:'T-ok',owner:'root',status:'returned',goal:'现在的任务',result:'done',to:source}
+    s.orchestrationJobs=[j,{...j,id:'T-old',to:{...source,boundAt:4}},{...j,id:'T-wrong',owner:'different'}]
+    const l={id:'old-12345678',owner:'root',status:'queued',label:'旧助手'}
+    s.longQueries=[l,{...l,id:'neverEcho',strictReceipt:true}]
+  })
+  const r=(await x.owner('查看派发记录','s',{privateOwner:source,routingId:'s'})).value
+  assert.deepEqual(r.taskHistory.map(x=>x.id),['T-ok','12345678'])
+  assert.equal(r.taskHistory[1].statusText,'宿主已接受');assert.doesNotMatch(JSON.stringify(r),/T-old|T-wrong|neverEcho/)
+ }finally{x.stop()}
+})
+
+const receiptQaId='session-11111111-2222-4333-8444-555555555555'
+const receiptQaTitle='管家助手 · Steward-Receipt-QA-20261224'
+const receiptQaBase=path.resolve(path.parse(tmpdir()).root,'steward-isolated-fixtures')
+const receiptQaFolder=path.join(receiptQaBase,'Steward-Receipt-QA-20261224')
+const receiptQaLine='不要读取或修改文件，只原样回复 QA-RECEIPT-PROBE'
+const receiptQaInput=[
+ `请派给 ${receiptQaTitle}（工作区 ${receiptQaFolder}）：${receiptQaLine}`,
+ `请交给 ${receiptQaId}（工作区 ${receiptQaFolder.replaceAll('\\','/')}）：${receiptQaLine}`,
+ `${receiptQaId}（工作区 ${receiptQaFolder.replaceAll('\\','/')}）：${receiptQaLine}`,
+ `${receiptQaId}：${receiptQaLine}`,
+ `${receiptQaTitle}：${receiptQaLine}`
+]
+const receiptQaWatch=()=>({
+ [receiptQaId]:{sessionId:receiptQaId,tag:'管家助手',alias:receiptQaTitle},
+ b:{sessionId:'b',tag:'管家助手',alias:'备用助手'},
+ a:{sessionId:'a',tag:'管家助手',alias:'管家助手'},
+ ordinary:{sessionId:'ordinary',tag:'常用',alias:'非助手'}
+})
+test('real Feishu probe syntax: full generated helper name and full session id before workspace parentheses',async()=>{
+ for(const [i,msg] of receiptQaInput.entries()){
+  const x=f();try{
+   await x.ledger.mutate(s=>s.watch=receiptQaWatch())
+   const c=x.ctx.get('sessionController')
+   c.list=async()=>({items:[{sessionId:'root',cwd:i<3?tmpdir():receiptQaFolder},{sessionId:receiptQaId,cwd:receiptQaFolder},{sessionId:'a',cwd:receiptQaFolder},{sessionId:'b',cwd:receiptQaFolder}]})
+   await x.o.configure(true)
+   const rpc='receipt-probe-'+i
+   assert.ok((await x.owner(msg,rpc,{privateOwner:source,routingId:rpc})).ok);await x.begin(rpc)
+   assert.match((await x.o.propose({action:'delegate',goal:receiptQaLine,helper:'b'})).message,/不能擅自换人/)
+   assert.match((await x.o.propose({action:'delegate',goal:receiptQaLine,...(i%2?{helper:receiptQaId}:{})})).message,/已入队/)
+   await x.o.tick()
+   assert.deepEqual(x.calls.map(c=>c.sessionId),['root',receiptQaId])
+   assert.equal(x.o.view().jobs[0].status,'accepted')
+  }finally{x.stop()}
+ }
+})
+test('selector rejects ambiguous and conflicting names and never falls back from a wrong explicit workspace',async()=>{
+ const watch=receiptQaWatch(), no={explicit:true,only:null}
+ assert.deepEqual(targetOf(`请委托给「${receiptQaTitle}」，不要再派给备用助手。`,watch),{explicit:true,only:receiptQaId})
+ assert.deepEqual(targetOf('只是查看派发记录。',watch),{explicit:false})
+ for(const msg of [
+  `请派给 ${receiptQaTitle}，或交给备用助手。`,
+  `请派给 ${receiptQaTitle} 或 备用助手。`,
+  `请派给 ${receiptQaTitle}；不要派给 ${receiptQaTitle}。`,
+  '派给 管家助手 · 不存在（在临时工作区）',
+  '派给 ordinary（工作区）',
+  `${receiptQaId}-other（工作区）：处理中`,
+  '不要直接派给备用助手。'
+ ])assert.deepEqual(targetOf(msg,watch),no,msg)
+ const duplicate={...watch,another:{sessionId:'another',tag:'管家助手',alias:receiptQaTitle}}
+ assert.deepEqual(targetOf(receiptQaInput[0],duplicate),no)
+ const x=f();try{
+  await x.ledger.mutate(s=>s.watch=watch)
+  const c=x.ctx.get('sessionController')
+  c.list=async()=>({items:[{sessionId:'root',cwd:tmpdir()},{sessionId:receiptQaId,cwd:receiptQaFolder},{sessionId:'b',cwd:path.join(receiptQaBase,'wrong-project')}]})
+  await x.o.configure(true)
+  const wrong=`派给 ${receiptQaId}（工作区 ${path.join(receiptQaBase,'wrong-project').replaceAll('\\','/')}）：${receiptQaLine}`
+  assert.ok((await x.owner(wrong,'wrong-location',{privateOwner:source,routingId:'wrong-location'})).ok)
+  await x.begin('wrong-location')
+  assert.match((await x.o.propose({action:'delegate',goal:receiptQaLine})).message,/已入队/)
+  await x.o.tick()
+  assert.equal(x.o.view().jobs[0].status,'refused')
+  assert.match(x.o.view().jobs[0].detail,/目标工作区的绝对路径/)
+  assert.deepEqual(x.calls.map(c=>c.sessionId),['root'])
+ }finally{x.stop()}
+})
+
+test('Feishu: pinned cross-workspace name fails once, never substitutes, and accepts a new owner-scoped request',async()=>{
+ const x=f({noticeState:'sent'});try{
+  await x.ledger.mutate(s=>{s.watch=receiptQaWatch();s.longQueries=[{id:'already-accepted',helper:receiptQaId,owner:'root',status:'queued',strictReceipt:true,at:Date.now()}]})
+  const c=x.ctx.get('sessionController')
+  c.list=async()=>({items:[{sessionId:'root',cwd:tmpdir()},{sessionId:receiptQaId,cwd:receiptQaFolder},{sessionId:'b',cwd:tmpdir()}]})
+  await x.o.configure(true)
+  const submit=async(text,id)=>{
+   assert.ok((await x.owner(text,id,{privateOwner:source,routingId:id})).ok);await x.begin(id)
+   assert.match((await x.o.propose({action:'delegate',goal:receiptQaLine})).message,/已入队/)
+   await x.o.tick()
+  }
+  await submit(receiptQaInput[4],'only-name')
+  assert.equal(x.o.view().jobs[0].status,'refused')
+  assert.match(x.o.view().jobs[0].detail,/未投递.*绝对路径/)
+  for(let i=0;i<3;i++){x.clock(100001);await x.o.tick()}
+  assert.deepEqual(x.calls.map(c=>c.sessionId),['root'])
+  assert.deepEqual(x.notifications.map(n=>n.receipt.status),['refused'])
+  x.ledger.state.longQueries.find(j=>j.id==='already-accepted').status='returned'
+  await x.ev('root','turn/end')
+  await submit(receiptQaInput[0],'owner-gave-explicit-workspace')
+  assert.deepEqual(x.calls.map(c=>c.sessionId),['root','root',receiptQaId])
+  assert.equal(x.o.view().jobs[0].status,'accepted')
+ }finally{x.stop()}
+})
+
+test('an exact helper selector does not bypass the existing personal-directory privacy guard',async()=>{
+ const x=f();try{
+   await x.ledger.mutate(s=>s.watch=receiptQaWatch())
+   await x.o.configure(true)
+   const text=`派给 ${receiptQaId}（工作区 C:/Users/synthetic-test-owner/receipt-fixture）：${receiptQaLine}`
+   assert.equal(targetOf(text,receiptQaWatch()).only,receiptQaId)
+   assert.ok((await x.owner(text,'sensitive-workspace')).ok);await x.begin('sensitive-workspace')
+   assert.match((await x.o.propose({action:'delegate',goal:receiptQaLine})).message,/敏感数据/)
+   assert.deepEqual(x.calls.map(c=>c.sessionId),['root'])
+  }finally{x.stop()}
 })
