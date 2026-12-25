@@ -1,3 +1,5 @@
+import {indexDraft,indexRows} from './panel-index.js'
+import {makeScopedPanelSource} from './panel-tool-source.js'
 import {queueSummary} from './summary-work.js'
 // dsh-steward / lib/tools.js
 // 模型面的 12 个工具。全部注册在 ctx.tools 上，用 when 限定「只有总管家会话可见」。
@@ -65,6 +67,11 @@ export function createTools(deps) {
   const { getCtx, ledger, confirms, getStewardId, setStewardId, renderOverview, share, feishu, logger } = deps
 
   const disposers = []
+  const definitions = new Map()
+  const shown = name => deps.orchestration?.catalogAllows?.(name) !== false
+  const host = getCtx().tools
+  const scoped = typeof host.include === 'function' ? makeScopedPanelSource({definitions,owner:getStewardId,
+    configured:()=>deps.orchestration?.catalogActive?.()===true,epoch:()=>deps.orchestration?.catalogEpoch?.()??0,eligible:shown,indexed:new Set(indexRows().map(r=>r.tool).filter(Boolean))}) : null
 
   function register(draft) {
     // Raw ctx.tools.register expects JSON Schema, unlike the host's defineTool authoring DSL.
@@ -72,13 +79,15 @@ export function createTools(deps) {
       ...draft,
       parameters: normalizeSchema({ type: 'object', properties: draft.parameters }),
     }
+    definitions.set(definition.name, definition)
     deps.orchestration?.registerDefinition?.(definition)
-    const dispose = getCtx().tools.register(definition, {
+    if (scoped) return // include once after all definitions are complete; never install global duplicates.
+    const dispose = host.register(definition, {
       when: (context) => {
         const stewardId = getStewardId()
         // 还没设总管家时放开，否则新装的插件永远没法被指定
-        if (!stewardId) return definition.name !== 'steward_session_tag'
-        return context?.agent?.id === stewardId
+        if (!stewardId) return definition.name === 'steward_adopt' && !!context?.agent?.id
+        return context?.agent?.id === stewardId && shown(definition.name)
       },
     })
     disposers.push(dispose)
@@ -1175,8 +1184,12 @@ export function createTools(deps) {
     presentCall: () => ({ card: 'generic', title: '生成总览图', kind: 'other' }),
   })
 
+  register(indexDraft({owner:getStewardId,definitionFor:name=>definitions.get(name),shown,orchestrationReady:()=>deps.orchestration?.on?.()===true,select:scoped?.select}))
+  if (scoped) disposers.push(host.include(scoped.source))
+
   return {
     dispose() {
+      definitions.clear()
       for (const dispose of disposers.splice(0)) {
         try {
           dispose?.()
