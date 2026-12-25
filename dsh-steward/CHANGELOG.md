@@ -1,5 +1,15 @@
 # 变更记录
 
+## 0.10.0 · 分层面板工具与飞书私聊总览
+
+自 [v0.9.1](https://github.com/KurilX/steward-agent-remote/releases/tag/v0.9.1) 以来的变更：
+
+- [#27](https://github.com/KurilX/steward-agent-remote/pull/27)：总管家在本人明确授权后，可为唯一匹配的常用会话设置普通标签；写后核对，保留已有「管家助手」身份。
+- [#28](https://github.com/KurilX/steward-agent-remote/pull/28)：工具目录按「组 → 操作 → 单个工具参数」逐层展开。增加受限的置顶、改名、忽略建议、汇总状态、排班、头像、会话跟随和分享提示；不开放任意接口，也不向模型暴露分享二维码或凭据。
+- [#28](https://github.com/KurilX/steward-agent-remote/pull/28)：本人在已绑定的飞书机器人私聊发送「把总览图发我」，直接在同一私聊接收一张只显示四项数字的图。不需要再去 DSH 点一次；模型自主操作、连接/绑定、报告及文件仍遵循原来的批准与权限。重复回调或回执不明时不会自动重发。
+
+**验收与升级**：自动回归 607 项通过、1 项跳过；在官方 Windows DSH + Chrome 隔离环境验收分层工具和审批路径。真实飞书网页实测收到一次合成统计图，未用生产统计；未测试手机端或重新绑定外部机器人。发版不会自动重载当前安装，真机验收后已经恢复原版。
+
 ## 0.9.1 · 飞书回执与冷启动就绪
 
 自 [v0.9.0](https://github.com/KurilX/steward-agent-remote/releases/tag/v0.9.0) 以来的变更：
