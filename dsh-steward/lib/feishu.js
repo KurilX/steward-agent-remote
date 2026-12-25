@@ -1551,15 +1551,19 @@ export function createFeishuGateway(deps) {
     }
   }
 
-  async function connectInternal({ autoStart = false } = {}) {
+  async function connectInternal({ autoStart = false, stillValid = () => true } = {}) {
+    const stale=()=>({ok:false,code:"steward/scope"})
+    if(!stillValid())return stale()
     if (disposed) return { ok: false, code: 'steward/feishu-disposed', message: '插件已卸载' }
     await stopInternal()
+    if(!stillValid())return stale()
     const cfg = settingsOf()
     if (cfg.appId === '') return { ok: false, code: 'steward/feishu-not-configured', message: '还没保存飞书应用的 App ID' }
     if (!APP_ID_RE.test(cfg.appId)) {
       return { ok: false, code: 'steward/feishu-bad-app-id', message: 'App ID 格式看起来不对：飞书应用的 App ID 形如 cli_ 加 16 位十六进制字符（可在开发者后台「凭证与基础信息」里复制）' }
     }
     const appSecret = await secrets.load()
+    if(!stillValid())return stale()
     hasSecret = appSecret !== ''
     if (!hasSecret) return { ok: false, code: 'steward/feishu-no-secret', message: '还没有填写 App Secret' }
     let sdk = null
@@ -1599,10 +1603,12 @@ export function createFeishuGateway(deps) {
     }
     // 用户手动发起连接后即视为「希望保持连接」：之后启动失败/掉线由自动重试接管；
     // 只有 disconnect / reset 或清空 App ID 才会把 enabled 置回 false。
+    if(!stillValid())return stale()
     if (!autoStart && settingsOf().enabled !== true) {
       try { await writeSettings({ enabled: true }) } catch { /* 状态落库失败不阻断本次连接 */ }
     }
 
+    if(!stillValid())return stale()
     let ws
     let dispatcher
     try {
@@ -1660,6 +1666,7 @@ export function createFeishuGateway(deps) {
       lastError = `启动飞书长连接失败：${cleanError(err)}`
       return { ok: false, code: 'steward/feishu-ws-failed', message: lastError }
     }
+    if(!stillValid()){if(runtime===rt) await stopInternal();return stale()}
     // 连接发起后若 SDK 已经报出终止性错误（onError 会清空 runtime），这里按失败返回，
     // 由调用方决定是否重试；不要在这之前把 enabled 记成 true。
     if (runtime !== rt) {
@@ -3441,6 +3448,40 @@ export function createFeishuGateway(deps) {
     pushCompletions,
     pushPatrol,
     pushOverview,
+    async panelOverviewCounts(allowedIds){
+      const allowed=new Set(allowedIds), snap=await callOp('snapshot',{})
+      const rows=workRows(snap).filter(r=>allowed.has(r.sessionId))
+      return {total:rows.length,working:rows.filter(r=>r.status==='working').length,
+        attention:rows.filter(r=>r.status==='needs-you'||r.pendingInput?.length>0).length,idle:rows.filter(r=>r.status==='idle').length}
+    },
+    async sendApprovedPanelOverview(to,png,check,uuid){
+      const valid=()=>samePrivateBinding(to)&&check()
+      if(!valid())return 'scope'
+      if(!Buffer.isBuffer(png)||png.length>MAX_IMAGE_BYTES||png.length<24||png.readUInt32BE(0)!==0x89504e47)return 'rejected'
+      const client=await withClient();if(!valid())return 'scope';if(!client)return 'unavailable'
+      let upload
+      try{upload=await client.im.image.create({data:{image_type:'message',image:png}})}catch{return 'unavailable'}
+      const key=upload?.image_key??upload?.data?.image_key
+      if(upload?.code!==undefined&&upload.code!==0||typeof key!=='string'||!key||key.length>256)return 'rejected'
+      if(!valid())return 'scope'
+      try{
+        const res=await client.im.message.create({params:{receive_id_type:'open_id'},data:{receive_id:to.openId,msg_type:'image',content:JSON.stringify({image_key:key}),uuid}})
+        return res?.code===0&&validReceiptId(res.data?.message_id)?'sent':typeof res?.code==='number'&&res.code!==0?'rejected':'unknown'
+      }catch{return 'unknown'} // Indeterminate on the wire; no card or text fallback.
+    },
+    async connectApprovedBound(to,check){
+      const valid=()=>{const c=currentPrivateBinding();return !disposed&&check()&&!!to&&!!c.openId&&!!c.chatId&&!!c.boundAt&&
+        c.appId===to.appId&&c.openId===to.openId&&c.chatId===to.chatId&&c.boundAt===to.boundAt&&c.domain===to.domain}
+      return enqueue(async()=>{
+        if(!valid())return 'scope'
+        if(['connected','connecting'].includes(liveConnection()))return 'unchanged'
+        const r=await connectInternal({stillValid:valid})
+        if(!valid()||r.code==='steward/scope')return 'scope'
+        if(!r.ok)return 'rejected'
+        const live=liveConnection()
+        return live==='connected'?'connected':live==='connecting'?'connecting':'unknown'
+      })
+    },
     pushLink,
     refreshAvatar,
     issueBindCode,
