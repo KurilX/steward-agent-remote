@@ -139,9 +139,9 @@ test('natural reports: direct private input and addressed helper → model instr
   const sessions=new Map([ROOT,FOCUS].map(id=>[id,{id,header:{cwd:root}}]))
   svc=createReports({ledger:h.ledger,getCtx:()=>({get:k=>k==='agents'?{get:id=>({session:sessions.get(id)})}:{host:()=>undefined,get:()=>root}}),
     sendFile:(...args)=>h.gateway.sendReportFile(...args),notify:(...args)=>h.gateway.notifyOrchestration(...args)})
-  for(const [who,msg,id] of [[ROOT,'/reports 把最近完成的验收报告发给我','nl1'],[FOCUS,'问 样稿A /reports+把绿舟验收报告发给我','nl2']]){
+  for(const [who,msg,id] of [[ROOT,'/report 给我最近那次上线前签字用的材料','nl1'],[FOCUS,'问 样稿A /reports+把绿舟验收报告发给我','nl2']]){
     await h.msg(msg,{id});const {body}=h.calls.filter(c=>c.op==='ask').at(-1)
-    assert.equal(body.sessionId,who);assert.match(body.text,/present/);assert.match(body.text,/绿舟验收报告\.md/);assert.doesNotMatch(body.text,/熔炉部署报告/)
+    assert.equal(body.sessionId,who);assert.match(body.text,/present/);assert.match(body.text,/绿舟验收报告\.md/);assert.match(body.text,/熔炉部署报告/);assert.match(body.text,/不要求文件名或标题和用户用词相同/)
     const event=(type,data)=>svc.event(sessions.get(who),{type,data})
     await event('turn/start',{turn:4});await event('user/message',{source:{kind:'user',rpcId:body.requestId}})
     await event('deliverables/presented',{turn:4,callId:'qa-present',files:[{path:file}]})
@@ -151,7 +151,8 @@ test('natural reports: direct private input and addressed helper → model instr
   }
   assert.equal(h.uploads.length,2);assert.deepEqual(h.uploads[0].data.file,payload)
   for(const row of h.sent.filter(v=>v.tag==='file')){assert.equal(row.type,'open_id');assert.equal(row.to,OWNER);assert.deepEqual(row.json,{file_key:'doc-qa'})}
-  await h.msg('/reports 发给我黑鸦验收报告',{},contains('没有找到'));assert.equal(h.uploads.length,2)
+  await h.msg('/report 发给我黑鸦验收报告');const noMatch=h.calls.filter(c=>c.op==='ask').at(-1).body;assert.match(noMatch.text,/黑鸦/);assert.match(noMatch.text,/无匹配：说明未找到，不调用 present/);
+  for(const [type,data] of [['turn/start',{turn:5}],['user/message',{source:{kind:'user',rpcId:noMatch.requestId}}],['turn/end',{turn:5,reason:{kind:'completed'}}]])await svc.event(sessions.get(ROOT),{type,data});assert.equal(h.uploads.length,2)
   const askCount=h.calls.filter(v=>v.op==='ask').length
   await h.msg('/reports 把验收报告发给我',{group:true,chat:FOREIGN,mention:true},contains('私聊'))
   await h.sdk['im.message.receive_v1'](h.event('/reports 把验收报告发给我',{who:'ou_other'}))

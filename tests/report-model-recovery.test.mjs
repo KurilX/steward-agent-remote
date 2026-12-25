@@ -80,7 +80,7 @@ test('fresh native subagent is bound through its real tool invocation and first 
   }
 })
 
-test('natural lookup refuses ambiguous catalogs, changed, sensitive, mixed manifests, and wrong binding',async t=>{
+test('natural lookup sends complete eligible metadata to the model and still blocks unsafe manifests',async t=>{
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-scope-'));t.after(()=>fs.rm(root,{recursive:true,force:true}))
  const dir=path.join(root,'reports');await fs.mkdir(dir)
  const a=path.join(dir,'验收绿舟.md'),b=path.join(dir,'验收蓝舟.md'),other=path.join(root,'private-notes.md')
@@ -88,9 +88,9 @@ test('natural lookup refuses ambiguous catalogs, changed, sensitive, mixed manif
  await fs.link(a,path.join(dir,'copied.md'))
  assert.throws(()=>parseReport('/reports'),/示例/)
  const f=fixture(root)
- await assert.rejects(()=>f.reports.prepare('helper','/reports 绿舟验收报告'),/没有找到/,'hard-linked source excluded')
+ const unlinked=await f.reports.prepare('helper','/report 找绿舟验收报告');assert.match(unlinked.text,/验收蓝舟\.md/);assert.doesNotMatch(unlinked.text,/验收绿舟\.md|copied\.md/,'hard-linked source excluded');assert.equal(f.sent.length,0)
  await fs.unlink(path.join(dir,'copied.md'))
- await assert.rejects(()=>f.reports.prepare('helper','/reports 把验收报告给我'),/多份/)
+ const ambiguous=await f.reports.prepare('helper','/reports 把验收报告给我');assert.match(ambiguous.text,/验收蓝舟\.md/);assert.match(ambiguous.text,/验收绿舟\.md/);assert.match(ambiguous.text,/含糊：不调用 present/);enter(f,'helper',ambiguous.requestId);await finish(f);assert.equal(f.sent.length,0)
  for(const [i,reason] of ['substitution','secret','outside','multi','binding','text','mixed','failed'].entries()){
    await fs.writeFile(a,reason==='secret'?'token=only-a-synthetic-marker':'initial');const env=fixture(root)
    const q=await env.reports.prepare('helper','/reports 请把绿舟验收报告发给我',from,'msg-'+i)
@@ -127,7 +127,7 @@ test('a past presentation outside reports/ is not a permanent grant for a replac
  enter(f,'helper',f.reports.issue('helper',{expected:name,to:from}));present(f,file);await finish(f)
  assert.ok((await f.reports.prepare('helper','/reports 把最近的验收报告发给我',from,'before')).requestId)
  await fs.rename(file,path.join(root,'original.md'));await fs.writeFile(file,'a different artifact')
- await assert.rejects(()=>f.reports.prepare('helper','/reports 把最近的验收报告发给我',from,'after'),/没有找到/)
+ await assert.rejects(()=>f.reports.prepare('helper','/reports 把最近的验收报告发给我',from,'after'),/没有可供模型选择/)
  assert.equal(f.sent.length,1)
 })
 
@@ -198,4 +198,33 @@ test('real retry + started + terminal failure → one fallback, one notification
   assert.equal(f.selection().model,'a');await retry(f);await retry(f);assert.equal(f.selection().model,'b')
   assert.equal(f.notifications.length,1);assert.equal(f.prompts.length,0);assert.deepEqual(f.notifications[0][1],from)
   assert.equal(f.ledger.state.modelFailovers.length,1);await f.call('supervisor.fallback',{key:''});assert.equal(f.ledger.state.settings.supervisorFallback,null)
+})
+
+
+test('both report aliases accept natural descriptions and the pipe form keeps explicit authority',()=>{
+ for(const x of ['/report 给我上线门禁那份','/reports 把签字前复核的那份给我','/report＋把昨天讨论那个附件发来'])assert.ok(parseReport(x).query)
+ assert.equal(parseReport('/report reports/check.md | 重新整理报告').expected,'reports/check.md')
+ assert.throws(()=>parseReport('/report reports/check.md | '),/用法/)
+ assert.throws(()=>parseReport('/report'),/示例/)
+ assert.equal(parseReport('/reporting 其他聊天').query,undefined)
+})
+
+test('broad catalogs keep older semantic candidates and do not expose report bodies',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'steward-semantic-catalog-'))
+ t.after(()=>fs.rm(root,{recursive:true,force:true}))
+ const dir=path.join(root,'reports');await fs.mkdir(dir)
+ const old=path.join(dir,'shipping-check.md')
+ await fs.writeFile(old,'# 发版前复核\nsynthetic-private-body-not-for-model')
+ await fs.utimes(old,new Date(1),new Date(1))
+ for(let i=0;i<39;i++)await fs.writeFile(path.join(dir,'report-'+i+'.md'),'synthetic')
+ await fs.writeFile(path.join(dir,'dummy-password.md'),'Never candidate')
+ const f=fixture(root)
+ const req=await f.reports.prepare('super','/report 把上线前大家签字那份给我',from,'broad-semantic')
+ assert.match(req.text,/shipping-check\.md/)
+ assert.match(req.text,/report-38\.md/)
+ assert.match(req.text,/发版前复核/)
+ assert.doesNotMatch(req.text,/synthetic-private-body-not-for-model|dummy-password/)
+ const manifestLine=req.text.split('\n').find(x=>x.startsWith('[{"index":'))
+ assert.equal(JSON.parse(manifestLine).length,40)
+ assert.equal(f.sent.length,0)
 })
