@@ -1,3 +1,4 @@
+import { panelFeishuApprovalNotice } from './panel-feishu-actions.js'
 import {privateImageHandler,sendPrivateImage} from './feishu-images.js'
 import {imageBinding} from './image-relay.js'
 import {isWorklogView,requestsVerbatim,worklogArguments,WORKLOG_HELP} from './worklog.js'
@@ -1993,6 +1994,15 @@ export function createFeishuGateway(deps) {
    * 宿主 session/event：总管家会话的事件里，认领由飞书转进去的那条消息，
    * 把对应这一轮最后一段助手文字发回原来的飞书聊天。
    */
+  function notePanelApprovalStatus(sessionId,callId,action,state) {
+    const notice=panelFeishuApprovalNotice(action,state)
+    if(!notice||sessionId!==ledger.snapshot().settings?.stewardId||typeof callId!=='string'||callId==='')return
+    const entry=[...replyRelays.values()].find(v=>v.active===true)
+    if(!entry?.ownerBinding||!samePrivateBinding(entry.ownerBinding)||entry.panelCalls?.get(callId)!==action)return
+    // Host-only metadata, tied to one existing authorized reply. No additional message or retry.
+    ;(entry.panelApprovalFailures??=new Map()).set(action,notice)
+  }
+
   function onSessionEvent(session, event) {
     if (disposed || !event || typeof event !== 'object') return
     const sessionId = session?.id
@@ -2058,6 +2068,13 @@ export function createFeishuGateway(deps) {
     const active = [...replyRelays.entries()].find(([, value]) => value.active === true)
     if (!active) return
     const [requestId, entry] = active
+    if(event.type==='tool/call'&&entry.ownerBinding&&samePrivateBinding(entry.ownerBinding)){
+      const {name,callId}=event.data??{}
+      if((name==='steward_feishu_overview'||name==='steward_feishu_connect')&&typeof callId==='string'&&callId&&callId.length<=256){
+        const calls=entry.panelCalls??=new Map()
+        if(calls.size<16)calls.set(callId,name==='steward_feishu_overview'?'overview':'connect')
+      }
+    }
     if (event.type === 'assistant/message') {
       const text = messageTextOf(event.data?.message?.content ?? event.data?.content)
       if (text.trim() !== '') entry.assistant = text
@@ -2083,7 +2100,11 @@ export function createFeishuGateway(deps) {
     },text)
     if(linked){void linked.catch(err=>logger?.warn?.('飞书任务状态回传失败：'+cleanError(err)));return}
     const footer=deps.orchestration?.footer?.(requestId)||''
-    const body=[prose,footer].filter(Boolean).join('\n\n')
+    // The tool can report an authentic pre-send denial even when the LLM
+    // mistakenly says "sent". Only a matching host call on this bound DM can override it.
+    const failure=entry.panelApprovalFailures?.size&&samePrivateBinding(entry.ownerBinding)
+      ?[...entry.panelApprovalFailures.values()].join('\n\n'):''
+    const body=[failure||prose,footer].filter(Boolean).join('\n\n')
     if(!body&&deps.orchestration?.alreadyNotified?.(requestId))return
     if(entry.ownerBinding){const to=entry.ownerBinding,c=settingsOf();if(!c.enabled||to.appId!==c.appId||to.openId!==c.boundOpenId||to.chatId!==c.boundChatId||to.boundAt!==c.boundAt)return}
     if(entry.privateImageTo){
@@ -3454,6 +3475,7 @@ export function createFeishuGateway(deps) {
     pushCompletions,
     pushPatrol,
     pushOverview,
+    notePanelApprovalStatus,
     async panelOverviewCounts(allowedIds){
       const allowed=new Set(allowedIds), snap=await callOp('snapshot',{})
       const rows=workRows(snap).filter(r=>allowed.has(r.sessionId))

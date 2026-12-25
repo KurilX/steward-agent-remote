@@ -1827,3 +1827,35 @@ test('FS-ORDER one task stuck at Feishu does not block scheduling an unrelated h
   release.resolve();await Promise.all([f.drain(r1.owner),f.drain(rpc)])
  }finally{release.resolve()}
 })
+
+test('normal Feishu owner relay reports the matching native approval outcome instead of false image success',async()=>{
+ const {gateway,ledger,fake,ops}=makeGateway()
+ await gateway.configure({appId:CRED,appSecret:'secret'});await seedBinding(gateway,ledger)
+ ledger.state.settings.stewardId='s-1'
+ const ev=(type,data)=>gateway.onSessionEvent({id:'s-1'},{type,data})
+ try {
+   await run(fake,gateway,'请发这次统计图给我')
+   const id=ops.filter(r=>r.op==='ask').at(-1).body.requestId,before=fake.created.sent.length
+   ev('user/message',{source:{kind:'user',rpcId:id},content:'请发这次统计图给我'})
+   // The current Feishu reply is not linked to this unsolicited or mismatched tool call.
+   gateway.notePanelApprovalStatus('s-1','fake','connect','approval-blocked')
+   ev('tool/call',{name:'steward_feishu_overview',callId:'host-tool'})
+   gateway.notePanelApprovalStatus('s-2','host-tool','overview','approval-blocked')
+   gateway.notePanelApprovalStatus('s-1','host-tool','connect','approval-blocked')
+   gateway.notePanelApprovalStatus('s-1','host-tool','overview','approval-blocked')
+   ev('assistant/message',{content:'幻觉：图片已发送且重连'})
+   ev('turn/end',{reason:'completed'})
+   await wait(50)
+   const result=fake.created.sent.slice(before)
+   assert.equal(result.length,1);assert.equal(result[0].receive_id,'oc_chat_1')
+   assert.match(result[0].content,/未上传或发送飞书统计图.*从不询问/)
+   assert.doesNotMatch(result[0].content,/幻觉|未发起飞书连接/)
+   await run(fake,gateway,'查看一个无关的状态')
+   const latest=ops.filter(r=>r.op==='ask').at(-1).body.requestId,newBefore=fake.created.sent.length
+   ev('user/message',{source:{kind:'user',rpcId:latest},content:'查看一个无关的状态'})
+   gateway.notePanelApprovalStatus('s-1','host-tool','overview','approval-blocked')
+   ev('assistant/message',{content:'普通回复不受影响'})
+   ev('turn/end',{reason:'completed'});await wait(50)
+   assert.match(fake.created.sent.slice(newBefore).map(x=>x.content).join(''),/普通回复不受影响/)
+ } finally{gateway.dispose()}
+})

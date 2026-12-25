@@ -17,7 +17,7 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms))
 async function until(fn,what,ms=25000){for(let t=Date.now();Date.now()-t<ms;){const v=await fn();if(v)return v;await pause(120)}throw Error('Timed out: '+what)}
 async function stop(p){if(!p||p.exitCode!==null||p.signalCode!==null)return;const end=new Promise(r=>p.once('exit',r));p.kill();await Promise.race([end,pause(1200)])}
 function start(exe,args,env){const child=spawn(exe,args,{cwd:home,stdio:['ignore','pipe','pipe'],windowsHide:true,env});let output='';for(const pipe of [child.stdout,child.stderr])pipe.on('data',buf=>output=(output+buf).slice(-60000));return {child,output:()=>output}}
-async function native(ctx,{LlmAdapter,createLedger,fs,path}){
+async function native(ctx,{LlmAdapter,createLedger,setApprovalPolicy,fs,path}){
  const home=process.env.DSH_HOME,seed=process.env.LABEL_SEED==='1',ctl=ctx.sessionController,ledger=createLedger(),pick={provider:'labelqa',model:'offline'}
  const stages=new Map();let latestResult=''
  class Model extends LlmAdapter{
@@ -44,7 +44,7 @@ async function native(ctx,{LlmAdapter,createLedger,fs,path}){
   for(const role of ['owner','helper']){
    const {sessionId}=await ctl.create({cwd:home});ids.push(sessionId);const {agent}=await ctl.resolveAgent(sessionId);agent.model.select(pick)
    const done=new Promise(r=>{const d=ctx.on('session/event',(s,e)=>{if(s.id===sessionId&&e.type==='turn/end'){d();r()}})})
-   await ctl.prompt({sessionId,requestId:'seed-'+role,mode:'queue',content:[{type:'text',text:'fixture seed '+role}]},new AbortController().signal);await done;await ctl.rename({sessionId,title:role==='owner'?'Controls QA Owner':'Label QA Worker'})
+   await ctl.prompt({sessionId,requestId:'seed-'+role,mode:'queue',content:[{type:'text',text:'fixture seed '+role}]},new AbortController().signal);await done;await ctl.rename({sessionId,title:role==='owner'?'Controls QA Owner':'Label QA Worker'});if(role==='owner')setApprovalPolicy(agent.session,'never')
   }
   await ledger.mutate(s=>{s.settings.stewardId=ids[0];s.watch[ids[1]]={sessionId:ids[1],alias:'标签验收助手',tag:'管家助手'};s.settings.tags=['管家助手']})
   await ctx.get('credentials').modifyRecord('steward/feishu',async()=>({kind:'grant',payload:{appSecret:'SYNTHETIC-DO-NOT-USE'}}));
@@ -52,7 +52,7 @@ async function native(ctx,{LlmAdapter,createLedger,fs,path}){
    await fs.writeFile(file,JSON.stringify(ids));console.log('LABEL_QA_SEEDED')
  }else{
   const [id]=JSON.parse(await fs.readFile(file,'utf8'));const {agent}=await ctl.resolveAgent(id);agent.model.select(pick);await ctl.rename({sessionId:id,title:'Controls QA Owner'})
-  ctx.on('session/event',(s,e)=>{if(s.id===id&&e.type==='tool/result'){const str=JSON.stringify(e.data);if(!str.includes('steward_panel_index')){const m=str.match(/飞书已返回统计总览图的消息回执。|已核实长连接在线。|无法确认飞书是否已收到，未自动补发。请先查看已绑定的私聊。|未获得本次所有者确认，没有执行。/);if(m)latestResult=m[0]}console.log('LABEL_QA_TOOL '+str.slice(0,1800))};if(s.id===id&&e.type.startsWith('approval/'))console.log('LABEL_QA_APPROVAL '+e.type+' '+JSON.stringify(e.data).slice(0,320))})
+  ctx.on('session/event',(s,e)=>{if(s.id===id&&e.type==='tool/result'){const str=JSON.stringify(e.data);if(!str.includes('steward_panel_index')){const m=str.match(/飞书已返回统计总览图的消息回执。|已核实长连接在线。|无法确认飞书是否已收到，未自动补发。请先查看已绑定的私聊。|未获得本次所有者确认，没有执行。/);if(m)latestResult=m[0];const text=e.data?.message?.content?.find(x=>x.type==='text')?.text;if(text?.includes('从不询问'))latestResult=text}console.log('LABEL_QA_TOOL '+str.slice(0,1800))};if(s.id===id&&e.type.startsWith('approval/'))console.log('LABEL_QA_APPROVAL '+e.type+' '+JSON.stringify(e.data).slice(0,320))})
   console.log('LABEL_QA_READY')
  }
 }
@@ -62,10 +62,11 @@ await fs.writeFile(path.join(fixture,'fixture.yml'),"- insert:\n    - id: label-
 await fs.writeFile(path.join(fixture,'index.js'),[
  "import {LlmAdapter} from "+JSON.stringify(pathToFileURL(path.join(dsh,'dsh-llm','lib','index.js')).href),
  "import {createLedger} from '../dsh-steward/dsh-steward/lib/ledger.js'",
+ "import {setApprovalPolicy} from "+JSON.stringify(pathToFileURL(path.join(dsh,'dsh-user-approval','lib','index.js')).href),
  "import fs from 'node:fs/promises';import path from 'node:path'",
  "export const name='label-qa',inject=['sessionController','llm','agents']",
  'const native='+String(native),
- "export function apply(ctx){ctx.effect(()=>{const t=setTimeout(()=>native(ctx,{LlmAdapter,createLedger,fs,path}).catch(e=>console.log('LABEL_QA_ERROR '+String(e.message))),750);return ()=>clearTimeout(t)})}"
+ "export function apply(ctx){ctx.effect(()=>{const t=setTimeout(()=>native(ctx,{LlmAdapter,createLedger,setApprovalPolicy,fs,path}).catch(e=>console.log('LABEL_QA_ERROR '+String(e.message))),750);return ()=>clearTimeout(t)})}"
 ].join('\n'))
 // Install only a local inline SDK fixture in this temporary DSH_HOME. No network transport is implemented.
 const fake=path.join(home,'profiles','desktop','node_modules','@larksuiteoapi','node-sdk')
@@ -122,6 +123,17 @@ try{
    await snap(marker+'-result')
    await pause(600)
  }
+ const blocked=await op('owner.ask',{sessionId:owner,text:'FSCONTROL-connect-0: 保持当前权限并试连接验收机器人。'})
+ assert.ok(blocked.ok)
+ await until(()=>shown('当前 DSH 会话的审批模式为「从不询问」'),'readable native never guidance')
+ assert.equal(await fs.readFile(path.join(home,'connects.txt'),'utf8'),'')
+ assert.doesNotMatch(host.output(),/LABEL_QA_APPROVAL approval\/asked/)
+ await snap('FSCONTROL-connect-never-no-send')
+ // Same official workspace-write selector the actual owner can operate. This is a synthetic Session.
+ const picker="(?:访问模式，当前|Access mode, current)"
+ await until(()=>ev('(()=>{const b=[...document.querySelectorAll("button")].find(x=>new RegExp('+JSON.stringify(picker)+').test(x.getAttribute("aria-label")||"")&&x.checkVisibility());if(!b)return false;b.click();return true})()'),'show real current session permission menu')
+ await until(()=>ev("(()=>{const b=[...document.querySelectorAll('button,[role=option],[role=menuitem],span')].find(x=>x.checkVisibility()&&/^(工作区内修改|Workspace Write)$/i.test(x.innerText?.trim()));if(!b)return false;b.click();return true})()"),'select native workspace-write preset')
+ await until(()=>ev("Array.from(document.querySelectorAll('button')).some(b=>/^(访问模式，当前：工作区内修改|Access mode, current: Workspace Write)$/.test(b.getAttribute('aria-label')||''))"),'actual owner session switched to ask')
  await run('connect',1,false,'已有配置','未获得本次所有者确认')
  assert.equal(await fs.readFile(path.join(home,'connects.txt'),'utf8'),'');
  await run('connect',2,true,'已有配置','已核实长连接在线')
@@ -130,5 +142,5 @@ try{
  await run('overview',4,true,'不附带会话名称','无法确认飞书是否已收到')
  const count=path=>fs.readFile(path,'utf8').then(x=>x.match(/\S+/g)?.length??0)
  assert.equal(await count(path.join(home,'connects.txt')),1);assert.equal(await count(path.join(home,'sends.txt')),2)
- console.log(JSON.stringify({result:'4 native DSH Chrome workflows passed',verified:['rejected','connected','sent-synthetic','unknown-no-retry'],externalFeishu:false,home}))
+ console.log(JSON.stringify({result:'5 native DSH Chrome workflows passed',verified:['never-blocks-before-any-effect','rejected','connected','sent-synthetic','unknown-no-retry'],externalFeishu:false,home}))
 }catch(e){console.error('FAIL:',e.message,'HTML artifacts:',home,'host:',host?.output().split(/\r?\n/).filter(l=>l.includes('LABEL_QA_')).slice(-8).join(' ').slice(-2200));throw e}finally{ws?.close();await stop(browser?.child);await stop(host?.child)}

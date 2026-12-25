@@ -8,10 +8,10 @@ import {createLedgerStub} from './helpers.mjs'
 
 // Entirely synthetic SDK: no fetch, no real App Secret or recipients.
 async function setup(t,opts={}){
- const agent={id:'qa'}, act=[],imgs=[],sent=[],ws=[],records=new Map(),log=[],ledger=createLedgerStub({settings:{stewardId:'qa'},watch:{child:{sessionId:'child'}}})
+ const agent={id:'qa',session:{id:'qa'}}, act=[],imgs=[],sent=[],ws=[],records=new Map(),log=[],ledger=createLedgerStub({settings:{stewardId:'qa'},watch:{child:{sessionId:'child'}}})
  const creds={readRecord:async k=>records.get(k),modifyRecord:async(k,f)=>{records.set(k,await f(records.get(k)));return records.get(k)},deleteRecord:async k=>records.delete(k)}
  let initialized=false
- const ctx={get:n=>n==='agents'?{get:id=>id==='qa'?agent:null}:n==='credentials'?creds:n==='approval'?{request:async req=>{act.push(req.reason);return opts.onApproval?opts.onApproval(ledger):'allowed-once'}}:undefined}
+ const ctx={get:n=>n==='agents'?{get:id=>id==='qa'?agent:null}:n==='credentials'?creds:n==='approval'&&!opts.noApproval?{config:{policy:opts.defaultPolicy},overrideOf:session=>{assert.equal(session,agent.session);return opts.override},request:async req=>{act.push(req.reason);return opts.onApproval?opts.onApproval(ledger):'allowed-once'}}:undefined}
  const makeState=()=>ledger.state.settings.feishu
  class Client {constructor(){this.im={image:{create:async p=>{imgs.push(p);if(opts.onImage)await opts.onImage(ledger);return {code:0,data:{image_key:'img_qa'}}}},message:{create:async p=>{sent.push(p);return opts.receipt?opts.receipt():{code:0,data:{message_id:'om_qa'}}}}}}async request(){if(initialized&&opts.onBotInfo)await opts.onBotInfo(ledger);return {bot:{open_id:'ou_bot',app_name:'QA'}}}}
  class WS {constructor(p){this.p=p}async start(){ws.push(1);if(!opts.connecting)this.p.onReady()}close(){}}
@@ -38,13 +38,13 @@ test('PNG consists solely of fixed graphics and counts; 640×320 RGB, no auxilia
  assert.throws(()=>overviewPng({total:'http://example.test',working:0,attention:0,idle:0}))
 })
 test('preview and owner dismissal never upload/send/connect; foreign, nested or model-defined destination denied',async t=>{
- const f=await setup(t,{onApproval:()=> 'denied'})
+ const f=await setup(t,{onApproval:()=> 'rejected'})
  for(const kind of ['overview','connect']){
  assert.equal((await f.call(kind,{preview:true})).state,'preview')
  assert.equal((await f.call(kind,{recipient:'ou_other'})).state,'invalid')
  assert.equal((await f.call(kind,{},'forged',{agent:{id:'qa'}})).state,'denied')
  assert.equal((await f.call(kind,{},'nested',{agent:f.agent,parent:{id:'child'}})).state,'denied')
- assert.equal((await f.call(kind)).state,'denied')}
+ assert.equal((await f.call(kind)).state,'approval-denied')}
  assert.equal(f.act.length,2);assert.deepEqual([f.imgs.length,f.sent.length,f.ws.length],[0,0,0])
 })
 test('owner approval sends one memory-only PNG only to prebound owner; sender IDs, titles and paths are not echoed',async t=>{
@@ -75,4 +75,37 @@ test('persistent connection explicitly approved once, distinguishes pending hand
  const g=await setup(t,{stopped:true,connecting:true});assert.equal((await g.call('connect')).state,'connecting');assert.equal(g.ws.length,1)
  const changed=await setup(t,{stopped:true,onBotInfo:l=>{l.state.settings.feishu.boundAt='2022-01-01'}})
  assert.equal((await changed.call('connect')).state,'scope');assert.equal(changed.ws.length,0);assert.equal(changed.ledger.state.settings.feishu.enabled,false)
+})
+
+test('native never blocks before overview inspection or work; read-only preview and existing connect health remain available',async t=>{
+ const f=await setup(t,{defaultPolicy:'ask',override:'never'})
+ const before=f.log.length
+ const blocked=await f.call('overview')
+ assert.equal(blocked.state,'approval-blocked');assert.equal(blocked.done,false)
+ assert.match(blocked.message,/从不询问.*工作区内修改.*仅此一次/)
+ assert.equal(f.log.length,before,'do not read the overview before showing the hard denial')
+ assert.deepEqual([f.act.length,f.imgs.length,f.sent.length,f.ws.length,f.ledger.state.audit.length],[0,0,0,0,0])
+ assert.equal((await f.call('overview',{preview:true})).state,'preview')
+ assert.equal((await f.call('connect')).state,'approval-blocked')
+ await f.gateway.connect()
+ assert.equal((await f.call('connect',{},'zero')).state,'unchanged','online is not a new connection')
+ assert.equal(f.act.length,0);assert.equal(f.ws.length,1)
+})
+test('native ask overrides a never default and still requires only the actual one-time grant',async t=>{
+ const f=await setup(t,{defaultPolicy:'never',override:'ask'})
+ assert.equal((await f.call('overview')).state,'sent');assert.deepEqual([f.act.length,f.imgs.length,f.sent.length],[1,1,1])
+ const g=await setup(t,{defaultPolicy:'never'})
+ assert.equal((await g.call('overview')).state,'approval-blocked');assert.equal(g.act.length,0);assert.equal(g.imgs.length,0)
+})
+test('cancelled or missing/throwing native approval is not a network delivery attempt or an uncertain receipt',async t=>{
+ for(const [opts,state] of [
+   [{onApproval:()=> 'cancelled'},'approval-cancelled'],
+   [{onApproval:()=> 'unavailable'},'approval-unavailable'],
+   [{onApproval:()=>{throw Error('fixture approval boundary')}},'approval-unavailable'],
+   [{noApproval:true},'approval-unavailable'],
+ ]){
+   const f=await setup(t,opts), result=await f.call('overview')
+   assert.equal(result.state,state);assert.match(result.message,/未上传或发送/)
+   assert.deepEqual([f.imgs.length,f.sent.length,f.ledger.state.audit.length],[0,0,0])
+ }
 })
