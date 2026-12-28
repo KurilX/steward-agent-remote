@@ -137,6 +137,10 @@ window.__ModuleLoader__.load({
       nativeOpen: '在 DSH 打开会话',
       panelChat: '面板对话',
       nativeFallback: '未能在 DSH 打开此会话，已切换为面板对话。',
+      nativeArchived: '该会话已在 DSH 中归档。可在面板对话中查看；若要在 DSH 打开，请先在 DSH 取消归档。',
+      nativeUnknown: 'DSH 当前看不到此会话或还未准备好，已切换为面板对话。',
+      nativeEmpty: 'DSH 中没有可显示的对话历史，已切换为面板对话。',
+      nativeOpening: '正在打开 DSH 会话…',
       openUnavailable: '这里没有工作区导航（手机端常见），这个按钮暂时用不了。',
       unwatch: '移出常用',
       pin: '置顶',
@@ -597,6 +601,10 @@ window.__ModuleLoader__.load({
       nativeOpen: 'Open session in DSH',
       panelChat: 'Panel chat',
       nativeFallback: 'Could not open this session in DSH. Showing the panel chat instead.',
+      nativeArchived: 'This session is archived in DSH. You can read it in the panel. To open it in DSH, unarchive it there first.',
+      nativeUnknown: 'DSH cannot see this session or is not ready. Showing the panel chat instead.',
+      nativeEmpty: 'DSH has no conversation history to show. Showing the panel chat instead.',
+      nativeOpening: 'Opening the DSH session…',
       openUnavailable: 'Workspace navigation is not available here (common on phones).',
       unwatch: 'Unwatch',
       pin: 'Pin',
@@ -2975,12 +2983,23 @@ window.__ModuleLoader__.load({
         // Cordis array dependencies are mandatory. Optional navigation must not prevent a viewer
         // (or an older host without uiWorkspace) from mounting the panel at all.
         let workspace = null;
+        let nativeList = null;
         if (typeof ctx.inject === 'function') {
           ctx.inject(['uiWorkspace'], (provider) => {
             const service = provider.uiWorkspace;
             provider.effect(() => {
               workspace = service;
               return () => { if (workspace === service) workspace = null; };
+            });
+          });
+          ctx.inject(['uiWorkspace','sessions','workspaces','uiSession','layout'], (provider) => {
+            const services = {workspace:provider.uiWorkspace, sessions:provider.sessions, workspaces:provider.workspaces,
+              current:provider.uiSession.adapter?.current, layout:provider.layout};
+            provider.effect(() => {
+              if (typeof services.current?.getSnapshot === 'function' && typeof services.sessions?.using === 'function'
+                && typeof services.layout?.beginNavigation === 'function' && typeof services.layout?.selectPanel === 'function'
+                && typeof services.layout?.panelInfo?.getSnapshot === 'function') nativeList = services;
+              return () => { if (nativeList === services) nativeList = null; };
             });
           });
         } else {
@@ -3675,22 +3694,67 @@ window.__ModuleLoader__.load({
               || typeof row.parentId !== 'string' || !row.parentId.trim() || row.parentId === sid) return null;
             return {parentSessionId:row.parentId, childSessionId:sid, mode:row.childMode};
           };
+          const openNativeListTarget = async (target, sid) => {
+            const services = nativeList;
+            if (!services) return 'nativeFallback';
+            const {workspace, sessions, workspaces, current, layout} = services;
+            const parentId = typeof target === 'string' ? null : target.parentSessionId;
+            const eligibility = () => {
+              const dirs = workspaces.list.getSnapshot();
+              if (dirs.phase !== 'ready' || dirs.state === 'loading' || !Array.isArray(dirs.archivedSessionIds)) return 'nativeUnknown';
+              if (dirs.archivedSessionIds.includes(sid) || (parentId && dirs.archivedSessionIds.includes(parentId))) return 'nativeArchived';
+              const catalog = sessions.list.getSnapshot();
+              if (catalog.phase !== 'ready' || (typeof target === 'string' && catalog.byId?.[sid]?.id !== sid)) return 'nativeUnknown';
+              return null;
+            };
+            let navigation;
+            try {
+              navigation = layout.beginNavigation();
+              const signal = AbortSignal.any([navigation, AbortSignal.timeout(8000)]);
+              const denied = eligibility();
+              if (denied) return denied;
+              setNotice({tone:'info', text:t('nativeOpening')});
+              // The void openSession method provides no load receipt. Borrow exact existing history,
+              // without creating an Agent or a Session, until the native view has taken ownership.
+              return await sessions.using(target, {source:'workspaceOperation',signal}, (ref) => {
+                if (navigation.aborted || nativeList !== services || !localOrchestrationOwner(accessRef.current)) return null;
+                signal.throwIfAborted();
+                const changed = eligibility();
+                if (changed) return changed;
+                if (ref.sessionId !== sid || ref.binding.sessionId !== sid) return 'nativeUnknown';
+                const state = ref.binding.session.getSnapshot();
+                if (state.openState !== 'open') return 'nativeFallback';
+                if (state.blank !== false) return 'nativeEmpty';
+                // The Workspace service owns the switch. Do not close the Steward panel separately.
+                setNotice(null);
+                try {
+                  workspace.openSession(target);
+                  if (current.getSnapshot().key === sid && layout.panelInfo.getSnapshot().activePanelId === null) return null;
+                } catch (_error) { /* a partial switch is still a failed navigation */ }
+                // A missing/wrong main binding is not success. Restore the panel, not a new Session.
+                if (layout.panelInfo.getSnapshot().activePanelId === null) layout.selectPanel(PANEL_ID);
+                return 'nativeFallback';
+              });
+            } catch (_error) {
+              return navigation?.aborted ? null : 'nativeFallback';
+            }
+          };
           const listAction = (row) => {
             const sid = row.sessionId;
             const valid = typeof sid === 'string' && sid.trim().length > 0;
             const owner = localOrchestrationOwner(access);
             const target = nativeListTarget(row);
-            const native = owner && nativeAvailable() && target !== null;
+            const native = owner && nativeList !== null && target !== null;
             const label = t(native ? 'nativeOpen' : 'panelChat') + ' · ' + String(row.display || row.alias || row.title || row.label || sid || '');
             return {
               title: label, 'aria-label': label, disabled: !valid,
-              onClick: () => {
+              onClick: async () => {
                 if (!valid) return;
-                if (native && localOrchestrationOwner(accessRef.current)) {
-                  if (openSession(target)) return;
-                }
+                const failure = native && localOrchestrationOwner(accessRef.current)
+                  ? await openNativeListTarget(target, sid) : 'nativeFallback';
+                if (!failure) return;
                 selectSession(sid);
-                if (owner) setNotice({tone: 'warn', text: t('nativeFallback')});
+                if (owner) setNotice({tone:'warn', text:t(failure)});
               },
             };
           };
