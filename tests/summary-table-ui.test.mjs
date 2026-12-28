@@ -36,7 +36,7 @@ function byType(node, type, out = []) {
   return out
 }
 
-function loadClient(uiWorkspace = {openSession() {}}) {
+function loadClient(uiWorkspace = {openSession() {}}, inject) {
   const source = fs.readFileSync(CLIENT, 'utf8')
   let mod = null
   const previousWindow = globalThis.window
@@ -71,14 +71,14 @@ function loadClient(uiWorkspace = {openSession() {}}) {
     effect: (fn) => { try { fn() } catch (_err) { /* ignore */ } },
     locale: { register: (_ns, value) => { dict = value && (value.zh || value); return () => {} }, bind: () => (key) => (dict && dict[key]) || key },
     slots: { inject: () => {}, register: () => () => {} },
-    uiWorkspace,
+    uiWorkspace, inject,
     get: () => undefined,
   }
   const plugin = mod.factory((name) => { if (name === 'react') return React; throw new Error('unexpected require: ' + name) })
   plugin.apply(ctx)
   const internals = globalThis.__stewardInternals
   const render = () => { index = 0; return internals.PanelApp() }
-  return { render, set: (at, value) => setters[at](value), internals }
+  return { render, set: (at, value) => setters[at](value), internals, required:plugin.inject }
 }
 
 const SNAPSHOT = {
@@ -201,14 +201,48 @@ test('本机跳转被宿主拒绝时有面板对话兜底；分享端绝不尝�
   } finally { if(old===undefined)delete globalThis.__DSH_LIVESHARE_VIEWER__;else globalThis.__DSH_LIVESHARE_VIEWER__=old }
 })
 
+test('缺失可选导航服务不阻塞面板挂载；动态连接和卸载后使用当前能力', () => {
+  let bind,dispose; const opens=[]
+  const app=loadClient(null,(deps,cb)=>{assert.deepEqual(deps,['uiWorkspace']);bind=cb})
+  assert.ok(!app.required.includes('uiWorkspace'))
+  app.render(); app.set(0,SNAPSHOT);app.set(34,'list')
+  const row=()=>byType(app.render(),'button').find(b=>b.props['data-cruise-session']===CHILD)
+  assert.match(row().props.title,/面板对话/)
+  bind({uiWorkspace:{openSession:x=>opens.push(x)},effect:cb=>{dispose=cb()}})
+  assert.match(row().props.title,/DSH/);row().props.onClick();assert.deepEqual(opens,[CHILD])
+  dispose();assert.match(row().props.title,/面板对话/)
+})
+
 test('子会话快照保留直接父节点和模式，不将外部或孤立节点伪装为本地会话', async () => {
-  const {attachDescendants}=await import('../dsh-steward/lib/observe.js')
+  const {createOps}=await import('../dsh-steward/lib/route.js')
+  const {createCtxStub,createLedgerStub,createConfirmsStub}=await import('./helpers.mjs')
   const entries=[{kind:'child',id:'one',parentId:STEWARD,mode:'one-shot'},
     {kind:'child',id:'two',parentId:'one',mode:'continuable'},
     {kind:'child',id:'ext',parentId:STEWARD,mode:'external'},{kind:'child',id:'missing'}]
-  const [row]=await attachDescendants({get:k=>k==='subagents'?{listDescendants:async()=>entries}:null},[{sessionId:STEWARD}])
+  const ctx=createCtxStub({sessionController:{list:async()=>({items:[]}),state:async()=>({active:true,running:false,queue:[],pendingInput:[]})},
+    subagents:{listDescendants:async()=>entries}})
+  const ledger=createLedgerStub({settings:{stewardId:STEWARD},watch:{[STEWARD]:{sessionId:STEWARD,alias:'root'}}})
+  const ops=createOps({getCtx:()=>ctx,ledger,confirms:createConfirmsStub(),getStewardId:()=>STEWARD})
+  const result=await ops.handle('snapshot',{})
+  assert.ok(result.ok);const [row]=result.value.rows
   assert.deepEqual(row.children.map(c=>[c.sessionId,c.parentId,c.childMode]),[
     ['one',STEWARD,'one-shot'],['two','one','continuable'],['ext',STEWARD,'external'],['missing',null,'unknown']])
+  // Exercise the actual route result through the panel, then retain labels on a partial refresh.
+  const opened=[];const app=loadClient({openSession:x=>opened.push(x)});app.render();app.set(34,'list')
+  app.set(0,result.value)
+  let buttons=byType(app.render(),'button')
+  const label=(arr,n)=>arr.find(b=>b.props['aria-label']===n)
+  label(buttons,'在 DSH 打开会话 · two').props.onClick()
+  assert.deepEqual(opened,[{parentSessionId:'one',childSessionId:'two',mode:'continuable'}])
+  label(buttons,'面板对话 · ext').props.onClick()
+  label(buttons,'面板对话 · missing').props.onClick()
+  const stale=app.internals.mergeSnapshot(result.value,{items:[{...row,childrenPending:true,children:[]}],removed:[]})
+  app.set(0,stale);app.set(34,'list')
+  assert.ok(stale.rows[0].children.every(c=>c.parentId===null && c.childMode==='unknown' && c.statePending))
+  buttons=byType(app.render(),'button')
+  assert.equal(label(buttons,'在 DSH 打开会话 · two'),undefined)
+  label(buttons,'面板对话 · two').props.onClick()
+  assert.equal(opened.length,1)
 })
 
 test('0.3.7 客户端：摘要页有常用会话汇总入口，初始为空态', () => {

@@ -1917,7 +1917,7 @@ window.__ModuleLoader__.load({
         const existing=Array.isArray(row.children)?row.children:[];
         const ids=new Set(existing.map(child=>child.sessionId));
         const missing=row.childrenPending?(old?.children||[]).filter(c=>!ids.has(c.sessionId)).map(c=>({
-          sessionId:c.sessionId,display:c.display,title:c.title,parentId:c.parentId,depth:c.depth,
+          sessionId:c.sessionId,display:c.display,title:c.title,parentId:null,childMode:'unknown',depth:c.depth,
           status:'unknown',statePending:true,tag:row.tag,agentAvailable:false,
         })):[];
         return {...row,...(row.titlePending&&!row.alias&&old?.title?{title:old.title,display:old.display}:{}),
@@ -2965,23 +2965,37 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'uiWorkspace'],
+      inject: ['slots', 'locale'],
       apply(ctx) {
         runtimeCtx = ctx;
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'steward: dictionaries');
         const t = ctx.locale.bind(NS);
 
         /** 打开某会话（viewer 端没有 uiWorkspace 时禁用按钮，不假装能跳）。 */
-        const openSession = (sessionId) => {
+        // Cordis array dependencies are mandatory. Optional navigation must not prevent a viewer
+        // (or an older host without uiWorkspace) from mounting the panel at all.
+        let workspace = null;
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['uiWorkspace'], (provider) => {
+            const service = provider.uiWorkspace;
+            provider.effect(() => {
+              workspace = service;
+              return () => { if (workspace === service) workspace = null; };
+            });
+          });
+        } else {
+          workspace = ctx.uiWorkspace || null;
+        }
+        const nativeAvailable = () => typeof workspace?.openSession === 'function';
+        const openSession = (target) => {
           try {
-            if (ctx.uiWorkspace && typeof ctx.uiWorkspace.openSession === 'function') {
-              ctx.uiWorkspace.openSession(sessionId);
+            if (nativeAvailable()) {
+              workspace.openSession(target);
               return true;
             }
           } catch (_error) { /* 手机端可能没有工作区导航 */ }
           return false;
         };
-        const canOpenSession = Boolean(ctx.uiWorkspace && typeof ctx.uiWorkspace.openSession === 'function');
 
         // ───────────────────────── 主面板 ─────────────────────────
 
@@ -3652,20 +3666,27 @@ window.__ModuleLoader__.load({
 
           // Only an explicit click in the owner's list navigates away from the panel.
           // A child catalog entry carries a direct-parent address; external workers have no DSH session.
+          const nativeListTarget = (row) => {
+            const sid = row.sessionId;
+            if (typeof sid !== 'string' || !sid.trim()) return null;
+            if (!('parentId' in row)) return sid;
+            // Missing/retained/external entries are for display only. Do not navigate on a guessed address.
+            if (row.statePending || !['one-shot','continuable'].includes(row.childMode)
+              || typeof row.parentId !== 'string' || !row.parentId.trim() || row.parentId === sid) return null;
+            return {parentSessionId:row.parentId, childSessionId:sid, mode:row.childMode};
+          };
           const listAction = (row) => {
             const sid = row.sessionId;
             const valid = typeof sid === 'string' && sid.trim().length > 0;
             const owner = localOrchestrationOwner(access);
-            const child = 'parentId' in row;
-            const native = owner && valid && canOpenSession && row.childMode !== 'external'
-              && (!child || (typeof row.parentId === 'string' && row.parentId.trim() && row.parentId !== sid));
+            const target = nativeListTarget(row);
+            const native = owner && nativeAvailable() && target !== null;
             const label = t(native ? 'nativeOpen' : 'panelChat') + ' · ' + String(row.display || row.alias || row.title || row.label || sid || '');
             return {
               title: label, 'aria-label': label, disabled: !valid,
               onClick: () => {
                 if (!valid) return;
                 if (native && localOrchestrationOwner(accessRef.current)) {
-                  const target = child ? { parentSessionId: row.parentId, childSessionId: sid, mode: row.childMode || 'unknown' } : sid;
                   if (openSession(target)) return;
                 }
                 selectSession(sid);
@@ -3673,7 +3694,7 @@ window.__ModuleLoader__.load({
               },
             };
           };
-          const panelChatButton = row => localOrchestrationOwner(access) && canOpenSession && row.childMode !== 'external' ? h('button', {
+          const panelChatButton = row => localOrchestrationOwner(access) && nativeAvailable() && nativeListTarget(row) !== null ? h('button', {
             type: 'button', className: 'stw-btn', 'data-panel-session': row.sessionId,
             'aria-label': t('panelChat') + ' · ' + String(row.display || row.alias || row.title || row.label || row.sessionId),
             onClick: () => selectSession(row.sessionId),
@@ -5073,7 +5094,7 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'stw-dialog-title' }, '会话操作'),
                 h('div', { className: 'stw-note', style: { background: 'transparent', padding: '0', border: '0' } }, String(action.display || action.sessionId)),
                 h('div', { className: 'stw-menu-actions' },
-                  localOrchestrationOwner(access) && canOpenSession ? h('button', {
+                  localOrchestrationOwner(access) && nativeAvailable() ? h('button', {
                     type: 'button', className: 'stw-btn', onClick: () => { setRowMenu(null); selectSession(action.sessionId); },
                   }, t('panelChat')) : null,
                   h('button', {
@@ -5691,7 +5712,7 @@ window.__ModuleLoader__.load({
                       reply && typeof reply.at === 'number'
                         ? h('div', { className: 'stw-msg-note' }, formatTime(reply.at))
                         : null),
-                    canOpenSession
+                    nativeAvailable()
                       ? h('div', { className: 'stw-row' },
                           h('button', {
                             type: 'button', className: 'stw-btn',
@@ -5792,7 +5813,7 @@ window.__ModuleLoader__.load({
             const isSteward = Boolean(stewardId && selected === stewardId);
             // 0.3.14：子代理会话（origin === 'subagent'）改模型只改它自己，不改全局默认
             const rowIsSubagent = Boolean(row && row.origin === 'subagent');
-            const canOpen = canOpenSession && row && row.sessionId;
+            const canOpen = nativeAvailable() && row && row.sessionId;
             const detailIsForSelected = Boolean(detail && detail.sessionId === selected);
             const outline = detailIsForSelected && detail.outline ? detail.outline : null;
             const outlineMeta = outline
@@ -5933,7 +5954,7 @@ window.__ModuleLoader__.load({
             const row = selectedRow;
             const display = row ? (row.display || row.alias || row.title || row.sessionId) : String(selected || '');
             const isSteward = Boolean(stewardId && selected === stewardId);
-            const canOpen = canOpenSession && row && row.sessionId;
+            const canOpen = nativeAvailable() && row && row.sessionId;
             const detailIsForSelected = Boolean(detail && detail.sessionId === selected);
             const readOnly = Boolean(accessRef.current && accessRef.current.readOnly);
             const transcriptBlock = h('div', { className: 'stw-chat-block' },

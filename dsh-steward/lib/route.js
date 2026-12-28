@@ -159,6 +159,7 @@ async function withChildren(ctx, rows, directory, signal, read, canSee) {
       display: byId.get(child.sessionId)?.title || child.label || child.sessionId,
       tag:row.tag,
       parentId: child.parentId,
+      childMode: child.childMode,
       depth: child.depth,
       activity: child.activity,
       label: child.label,
