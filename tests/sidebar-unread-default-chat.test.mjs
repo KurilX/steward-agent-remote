@@ -82,7 +82,7 @@ function loadClient() {
       inject: (name, fn) => { injected.push(name); if (typeof fn === 'function') fn() },
       register: (meta, component) => { registrations.push({ meta, component }); return () => {} },
     },
-    uiWorkspace: { openSession: () => {} },
+    uiWorkspace: {}, // Exercise embedded panel chat on a host without workspace navigation.
     get: () => undefined,
   }
   const plugin = mod.factory((name) => { if (name === 'react') return React; throw new Error('unexpected require: ' + name) })

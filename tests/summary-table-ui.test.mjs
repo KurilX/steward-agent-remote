@@ -36,7 +36,7 @@ function byType(node, type, out = []) {
   return out
 }
 
-function loadClient() {
+function loadClient(uiWorkspace = {openSession() {}}) {
   const source = fs.readFileSync(CLIENT, 'utf8')
   let mod = null
   const previousWindow = globalThis.window
@@ -71,7 +71,7 @@ function loadClient() {
     effect: (fn) => { try { fn() } catch (_err) { /* ignore */ } },
     locale: { register: (_ns, value) => { dict = value && (value.zh || value); return () => {} }, bind: () => (key) => (dict && dict[key]) || key },
     slots: { inject: () => {}, register: () => () => {} },
-    uiWorkspace: { openSession: () => {} },
+    uiWorkspace,
     get: () => undefined,
   }
   const plugin = mod.factory((name) => { if (name === 'react') return React; throw new Error('unexpected require: ' + name) })
@@ -137,8 +137,8 @@ test('0.3.7 客户端：两栏布局——左侧常用会话列表 + 右侧标�
   assert.ok(byClass(collapsed, (c) => c === 'stw-shell-main').length === 1)
 })
 
-test('0.3.7 客户端：点侧栏会话项切到对话页并选中该会话', () => {
-  const app = loadClient()
+test('0.3.7 客户端：无宿主导航时点侧栏会话项切到面板对话', () => {
+  const app = loadClient({})
   app.render()
   app.set(0, SNAPSHOT)
   const tree = app.render()
@@ -149,6 +149,66 @@ test('0.3.7 客户端：点侧栏会话项切到对话页并选中该会话', ()
   const panels = byClass(after, (c) => c.includes('stw-tabpanel'))
   const chat = panels.find((node) => node.props['data-tab'] === 'chat')
   assert.equal(chat.props.hidden, undefined, '选中侧栏会话后切到对话页')
+})
+
+test('本机侧栏 / 列表 / 嵌套子会话按精确身份打开 DSH，不派发、不提前读取面板详情', () => {
+  const opened = []
+  const app = loadClient({openSession(target) { opened.push(target) }})
+  app.render()
+  const both = SNAPSHOT.rows.map(row=>({...row, display:'同名会话'}))
+  both[0].children = [{sessionId:'child-a',parentId:STEWARD,childMode:'one-shot',depth:1},
+    {sessionId:'grandchild-b',parentId:'child-a',childMode:'continuable',depth:2},
+    {sessionId:'external-worker',parentId:STEWARD,childMode:'external',depth:1},
+    {sessionId:'orph',parentId:null,childMode:'unknown',depth:1}]
+  app.set(0,{...SNAPSHOT,rows:both});app.set(34,'list')
+  const tree = app.render()
+  const buttons = byType(tree,'button')
+  const side = byClass(tree,c=>c.split(/\s+/).includes('stw-side-item'))
+  assert.deepEqual(opened,[])
+  side[0].props.onClick()
+  side[1].props.onClick()
+  buttons.find(b=>b.props['data-cruise-session']===CHILD).props.onClick()
+  const child = (label)=>buttons.find(b=>b.props['aria-label']===label)
+  assert.equal(child('在 DSH 打开会话 · grandchild-b').type,'button')
+  child('在 DSH 打开会话 · grandchild-b').props.onClick()
+  assert.ok(child('面板对话 · external-worker'))
+  assert.equal(child('在 DSH 打开会话 · orph'),undefined)
+  assert.deepEqual(opened,[STEWARD,CHILD,CHILD,{parentSessionId:'child-a',childSessionId:'grandchild-b',mode:'continuable'}])
+  assert.equal(panel(app.render(),'list').props.hidden,undefined)
+  // Local menu actions still belong to the panel and must not trigger native navigation.
+  buttons.find(b=>b.props['aria-haspopup']==='dialog' && b.props['aria-label']?.includes('同名会话')).props.onClick()
+  const menu = byType(app.render(),'div').find(n=>n.props.role==='dialog')
+  byType(menu,'button').find(b=>texts(b).includes('面板对话')).props.onClick()
+  assert.equal(panel(app.render(),'chat').props.hidden,undefined)
+  assert.equal(opened.length,4)
+})
+
+test('本机跳转被宿主拒绝时有面板对话兜底；分享端绝不尝试本机导航', () => {
+  let calls=0
+  const app=loadClient({openSession(){calls++;throw new Error('not available')}})
+  app.render(); app.set(0,SNAPSHOT); app.set(34,'list')
+  const click=()=>byType(app.render(),'button').find(b=>b.props['data-cruise-session']===CHILD).props.onClick()
+  click()
+  assert.equal(calls,1)
+  assert.equal(panel(app.render(),'chat').props.hidden,undefined)
+  assert.ok(texts(app.render()).join(' ').includes('未能在 DSH 打开此会话'))
+  const old=globalThis.__DSH_LIVESHARE_VIEWER__
+  try {
+    globalThis.__DSH_LIVESHARE_VIEWER__={shareId:'synthetic'}
+    app.set(34,'list');click()
+    assert.equal(calls,1)
+    assert.equal(panel(app.render(),'chat').props.hidden,undefined)
+  } finally { if(old===undefined)delete globalThis.__DSH_LIVESHARE_VIEWER__;else globalThis.__DSH_LIVESHARE_VIEWER__=old }
+})
+
+test('子会话快照保留直接父节点和模式，不将外部或孤立节点伪装为本地会话', async () => {
+  const {attachDescendants}=await import('../dsh-steward/lib/observe.js')
+  const entries=[{kind:'child',id:'one',parentId:STEWARD,mode:'one-shot'},
+    {kind:'child',id:'two',parentId:'one',mode:'continuable'},
+    {kind:'child',id:'ext',parentId:STEWARD,mode:'external'},{kind:'child',id:'missing'}]
+  const [row]=await attachDescendants({get:k=>k==='subagents'?{listDescendants:async()=>entries}:null},[{sessionId:STEWARD}])
+  assert.deepEqual(row.children.map(c=>[c.sessionId,c.parentId,c.childMode]),[
+    ['one',STEWARD,'one-shot'],['two','one','continuable'],['ext',STEWARD,'external'],['missing',null,'unknown']])
 })
 
 test('0.3.7 客户端：摘要页有常用会话汇总入口，初始为空态', () => {

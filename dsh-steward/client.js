@@ -134,6 +134,9 @@ window.__ModuleLoader__.load({
       colOutline: '提纲',
       colTime: '最近活动',
       open: '打开',
+      nativeOpen: '在 DSH 打开会话',
+      panelChat: '面板对话',
+      nativeFallback: '未能在 DSH 打开此会话，已切换为面板对话。',
       openUnavailable: '这里没有工作区导航（手机端常见），这个按钮暂时用不了。',
       unwatch: '移出常用',
       pin: '置顶',
@@ -591,6 +594,9 @@ window.__ModuleLoader__.load({
       colOutline: 'Outline',
       colTime: 'Updated',
       open: 'Open',
+      nativeOpen: 'Open session in DSH',
+      panelChat: 'Panel chat',
+      nativeFallback: 'Could not open this session in DSH. Showing the panel chat instead.',
       openUnavailable: 'Workspace navigation is not available here (common on phones).',
       unwatch: 'Unwatch',
       pin: 'Pin',
@@ -3644,6 +3650,35 @@ window.__ModuleLoader__.load({
             void loadDetail(sessionId, { turns: 30, includeTools: false });
           };
 
+          // Only an explicit click in the owner's list navigates away from the panel.
+          // A child catalog entry carries a direct-parent address; external workers have no DSH session.
+          const listAction = (row) => {
+            const sid = row.sessionId;
+            const valid = typeof sid === 'string' && sid.trim().length > 0;
+            const owner = localOrchestrationOwner(access);
+            const child = 'parentId' in row;
+            const native = owner && valid && canOpenSession && row.childMode !== 'external'
+              && (!child || (typeof row.parentId === 'string' && row.parentId.trim() && row.parentId !== sid));
+            const label = t(native ? 'nativeOpen' : 'panelChat') + ' · ' + String(row.display || row.alias || row.title || row.label || sid || '');
+            return {
+              title: label, 'aria-label': label, disabled: !valid,
+              onClick: () => {
+                if (!valid) return;
+                if (native && localOrchestrationOwner(accessRef.current)) {
+                  const target = child ? { parentSessionId: row.parentId, childSessionId: sid, mode: row.childMode || 'unknown' } : sid;
+                  if (openSession(target)) return;
+                }
+                selectSession(sid);
+                if (owner) setNotice({tone: 'warn', text: t('nativeFallback')});
+              },
+            };
+          };
+          const panelChatButton = row => localOrchestrationOwner(access) && canOpenSession && row.childMode !== 'external' ? h('button', {
+            type: 'button', className: 'stw-btn', 'data-panel-session': row.sessionId,
+            'aria-label': t('panelChat') + ' · ' + String(row.display || row.alias || row.title || row.label || row.sessionId),
+            onClick: () => selectSession(row.sessionId),
+          }, t('panelChat')) : null;
+
           const backToList = () => {
             selectedRef.current = null;
             autoSelectedRef.current = true;
@@ -5038,6 +5073,9 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'stw-dialog-title' }, '会话操作'),
                 h('div', { className: 'stw-note', style: { background: 'transparent', padding: '0', border: '0' } }, String(action.display || action.sessionId)),
                 h('div', { className: 'stw-menu-actions' },
+                  localOrchestrationOwner(access) && canOpenSession ? h('button', {
+                    type: 'button', className: 'stw-btn', onClick: () => { setRowMenu(null); selectSession(action.sessionId); },
+                  }, t('panelChat')) : null,
                   h('button', {
                     type: 'button', className: 'stw-btn', disabled: busy,
                     onClick: () => { setRowMenu(null); setEditTitle({ sessionId: action.sessionId, title: action.title }); },
@@ -5095,7 +5133,7 @@ window.__ModuleLoader__.load({
                   type: 'button',
                   className: 'stw-card-main',
                   'aria-current': isActive ? 'true' : undefined,
-                  onClick: () => selectSession(child.sessionId),
+                  ...listAction(child),
                 },
                 h('div', { className: 'stw-card-top' },
                   h('span', { className: 'stw-name', style: { fontSize: '14px' } }, String(display)),
@@ -5107,7 +5145,7 @@ window.__ModuleLoader__.load({
                 modelLabelOf(child) ? h('div', { className: 'stw-chip' }, t('model') + ': ' + modelLabelOf(child)) : null,
                 pend.length > 0 ? h('div', { className: 'stw-pending' }, pend.join(' · ')) : null,
                 lines.map((line, i) => h('div', { key: 'pl-' + i, className: 'stw-chip' }, line)),
-                child.outlineFirstLine ? h('div', { className: 'stw-chip' }, String(child.outlineFirstLine)) : null), renameButton(child)
+                child.outlineFirstLine ? h('div', { className: 'stw-chip' }, String(child.outlineFirstLine)) : null), panelChatButton(child), renameButton(child)
               ));
             }));
           };
@@ -5139,7 +5177,7 @@ window.__ModuleLoader__.load({
                 h('button', {
                   type: 'button', className: 'stw-card-main', 'data-cruise-session':row.sessionId,
                   'aria-current': isActive ? 'true' : undefined,
-                  onClick: () => selectSession(row.sessionId),
+                  ...listAction(row),
                 },
                 h('div', { className: 'stw-card-top' },
                   row.sessionId === stewardId ? renderAvatar(stewardAvatar, 'sm') : null,
@@ -5148,7 +5186,7 @@ window.__ModuleLoader__.load({
                 row.tag ? h('span', { className: 'stw-cruise-session-tag' }, row.tag) : null,
                 row.customLabel ? h('span', { className: 'stw-cruise-session-tag' }, row.customLabel) : null,
                 pend.length > 0 ? h('div', { className: 'stw-pending' }, pend.join(' · ')) : null),
-              rowMenuButton(row),
+              panelChatButton(row), rowMenuButton(row),
               totalKids > 0 ? h('button', {
                 type: 'button', className: 'stw-btn', 'aria-expanded': isOpen ? 'true' : 'false',
                 onClick: () => setCollapsed((prev) => ({ ...prev, [row.sessionId]: isOpen })),
@@ -6757,8 +6795,7 @@ window.__ModuleLoader__.load({
                         type: 'button',
                         className: 'stw-side-item' + (isActive ? ' stw-side-item-active' : ''),
                         'aria-current': isActive ? 'true' : undefined,
-                        title: String(display),
-                        onClick: () => selectSession(row.sessionId),
+                        ...listAction(row),
                       },
                         row.sessionId === stewardId ? renderAvatar(stewardAvatar, 'sm') : null,
                         h('span', { className: 'stw-side-item-body' },

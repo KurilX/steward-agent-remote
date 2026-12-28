@@ -157,7 +157,7 @@ test('日程可切换排班、时间线并从历史派单', () => {
 test('owner chat displays the /models interface receipt without an optimistic LLM dispatch',async()=>{
   const app=loadClient(),calls=[],old=globalThis.fetch
   globalThis.fetch=async(_url,options)=>{const req=JSON.parse(options.body);calls.push(req);return {ok:true,json:async()=>({ok:true,value:req.op==='supervisor.models'?{message:'当前模型 · stub/test'}:null})}}
-  try{app.render();app.set(0,SNAPSHOT);let tree=app.render();byClass(tree,c=>c.includes('stw-card-main')).find(n=>n.props['data-cruise-session']===STEWARD).props.onClick();await new Promise(r=>setTimeout(r,5));app.set(6,DETAIL);app.set(15,'/models');tree=app.render();
+  try{app.render();app.set(0,SNAPSHOT);let tree=app.render();byType(tree,'button').find(n=>n.props['data-panel-session']===STEWARD).props.onClick();await new Promise(r=>setTimeout(r,5));app.set(6,DETAIL);app.set(15,'/models');tree=app.render();
     const ta=byType(tree,'textarea').find(n=>String(n.props.className).includes('stw-textarea')||typeof n.props.onKeyDown==='function'&&n.props.value==='/models');ta.props.onKeyDown({key:'Enter',preventDefault(){}});await new Promise(r=>setTimeout(r,5));
     assert.ok(calls.some(x=>x.op==='supervisor.models'));assert.ok(!calls.some(x=>['ask','owner.ask'].includes(x.op)));assert.ok(texts(app.render()).includes('当前模型 · stub/test'))
   }finally{globalThis.fetch=old}
@@ -237,14 +237,14 @@ test('0.3.4 客户端：切换标签页显示对应页面', () => {
   assert.equal(panels.find((node) => node.props['data-tab'] === 'list').props.hidden, true, '列表隐藏')
 })
 
-test('0.3.4 客户端：在列表里点会话卡片会切到对话标签页', () => {
+test('0.3.4 客户端：在列表里显式选择面板对话会切到对话标签页', () => {
   const app = loadClient()
   app.render()
   app.set(0, SNAPSHOT)
   let tree = app.render()
-  const cards = byClass(tree, (c) => c.includes('stw-card-main'))
+  const cards = byType(tree,'button').filter(n=>n.props['data-panel-session'])
   assert.ok(cards.length >= 2)
-  cards.find(n=>n.props['data-cruise-session']===CHILD).props.onClick()
+  cards.find(n=>n.props['data-panel-session']===CHILD).props.onClick()
   tree = app.render()
   const panels = byClass(tree, (c) => c.includes('stw-tabpanel'))
   assert.equal(panels.find((node) => node.props['data-tab'] === 'chat').props.hidden, undefined, '选中会话后应切到对话页')
@@ -345,7 +345,7 @@ test('0.3.4 客户端：Enter 发送、Shift+Enter 换行、输入法 composing 
     app.set(0, SNAPSHOT)
     let tree = app.render()
     // 通过点会话卡片进入选中态（selectedRef 由 selectSession 设置，直接注入槽位 5 不会设 ref）
-    byClass(tree, (c) => c.includes('stw-card-main')).find(n=>n.props['data-cruise-session']===STEWARD).props.onClick()
+    byType(tree,'button').find(n=>n.props['data-panel-session']===STEWARD).props.onClick()
     await new Promise((resolve) => setTimeout(resolve, 10))
     app.set(6, DETAIL)
     app.set(15, '需要发出去的话')

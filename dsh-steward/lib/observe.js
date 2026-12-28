@@ -516,7 +516,9 @@ export async function attachDescendants(ctx, rows, signal, read, canSee=()=>true
     for (const entry of kids) {
       row.children.push({
         sessionId: entry.id,
-        parentId: entry.parentId ?? row.sessionId,
+        // DSH navigation requires the immediate parent (never the watched root as a guess).
+        parentId: entry.parentId ?? null,
+        childMode: ['one-shot', 'continuable', 'external'].includes(entry.mode) ? entry.mode : 'unknown',
         depth: typeof entry.depth === 'number' ? entry.depth : 1,
         activity: entry.activity ?? 'inactive',
         label: entry.name ?? entry.label ?? null,
