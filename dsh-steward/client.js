@@ -3060,7 +3060,7 @@ window.__ModuleLoader__.load({
           // 0.3.4：布局选择（A/B/C）换成三个并行标签页：summary / list / chat。
           // 占用原来的 state 槽位，测试注入的状态索引不受影响。
           // 0.3.10：面板默认打开总管家对话页
-          const [tab, setTab] = React.useState('chat');
+          const [tab, writeTab] = React.useState('chat');
 
           const [moreOpen, setMoreOpen] = React.useState(false);
           const [conn, setConn] = React.useState('polling');
@@ -3685,6 +3685,14 @@ window.__ModuleLoader__.load({
 
           // Only an explicit click in the owner's list navigates away from the panel.
           // A child catalog entry carries a direct-parent address; external workers have no DSH session.
+          const cancelListNavigation = () => {
+            const active = listNavigationRef.current;
+            if (!active) return;
+            listNavigationRef.current = null;
+            active.abort();
+            setNotice(old => old?.text === t('nativeOpening') ? null : old);
+          };
+          const setTab = (next) => { cancelListNavigation(); writeTab(next); };
           const nativeListTarget = (row) => {
             const sid = row.sessionId;
             if (typeof sid !== 'string' || !sid.trim()) return null;
@@ -3694,30 +3702,31 @@ window.__ModuleLoader__.load({
               || typeof row.parentId !== 'string' || !row.parentId.trim() || row.parentId === sid) return null;
             return {parentSessionId:row.parentId, childSessionId:sid, mode:row.childMode};
           };
-          const openNativeListTarget = async (target, sid) => {
+          const openNativeListTarget = async (target, sid, intent) => {
             const services = nativeList;
             if (!services) return 'nativeFallback';
             const {workspace, sessions, workspaces, current, layout} = services;
             const parentId = typeof target === 'string' ? null : target.parentSessionId;
             const eligibility = () => {
               const dirs = workspaces.list.getSnapshot();
-              if (dirs.phase !== 'ready' || dirs.state === 'loading' || !Array.isArray(dirs.archivedSessionIds)) return 'nativeUnknown';
+              if (dirs.phase !== 'ready' || dirs.state !== 'idle' || !Array.isArray(dirs.archivedSessionIds)) return 'nativeUnknown';
               if (dirs.archivedSessionIds.includes(sid) || (parentId && dirs.archivedSessionIds.includes(parentId))) return 'nativeArchived';
               const catalog = sessions.list.getSnapshot();
-              if (catalog.phase !== 'ready' || (typeof target === 'string' && catalog.byId?.[sid]?.id !== sid)) return 'nativeUnknown';
+              if (catalog.phase !== 'ready' || (typeof target === 'string'
+                && (!catalog.ids?.includes(sid) || catalog.byId?.[sid]?.id !== sid))) return 'nativeUnknown';
               return null;
             };
             let navigation;
             try {
               navigation = layout.beginNavigation();
-              const signal = AbortSignal.any([navigation, AbortSignal.timeout(8000)]);
+              const signal = AbortSignal.any([navigation, intent.signal, AbortSignal.timeout(8000)]);
               const denied = eligibility();
               if (denied) return denied;
               setNotice({tone:'info', text:t('nativeOpening')});
               // The void openSession method provides no load receipt. Borrow exact existing history,
               // without creating an Agent or a Session, until the native view has taken ownership.
               return await sessions.using(target, {source:'workspaceOperation',signal}, (ref) => {
-                if (navigation.aborted || nativeList !== services || !localOrchestrationOwner(accessRef.current)) return null;
+                if (navigation.aborted || intent.signal.aborted || nativeList !== services || !localOrchestrationOwner(accessRef.current)) return null;
                 signal.throwIfAborted();
                 const changed = eligibility();
                 if (changed) return changed;
@@ -3736,7 +3745,7 @@ window.__ModuleLoader__.load({
                 return 'nativeFallback';
               });
             } catch (_error) {
-              return navigation?.aborted ? null : 'nativeFallback';
+              return navigation?.aborted || intent.signal.aborted || nativeList !== services ? null : 'nativeFallback';
             }
           };
           const listAction = (row) => {
@@ -3750,11 +3759,24 @@ window.__ModuleLoader__.load({
               title: label, 'aria-label': label, disabled: !valid,
               onClick: async () => {
                 if (!valid) return;
-                const failure = native && localOrchestrationOwner(accessRef.current)
-                  ? await openNativeListTarget(target, sid) : 'nativeFallback';
-                if (!failure) return;
+                cancelListNavigation();
+                if (!(native && localOrchestrationOwner(accessRef.current))) {
+                  selectSession(sid);
+                  if (owner && localOrchestrationOwner(accessRef.current)) setNotice({tone:'warn', text:t('nativeFallback')});
+                  return;
+                }
+                const intent = new AbortController();
+                listNavigationRef.current = intent;
+                const failure = await openNativeListTarget(target, sid, intent);
+                if (listNavigationRef.current !== intent || intent.signal.aborted) return;
+                listNavigationRef.current = null;
+                if (!localOrchestrationOwner(accessRef.current)) return;
+                if (!failure) {
+                  setNotice(old => old?.text === t('nativeOpening') ? null : old);
+                  return;
+                }
                 selectSession(sid);
-                if (owner) setNotice({tone:'warn', text:t(failure)});
+                setNotice({tone:'warn', text:t(failure)});
               },
             };
           };
@@ -5143,11 +5165,11 @@ window.__ModuleLoader__.load({
             return h('button', {
               type:'button', className:compact?'stw-edit-title':'stw-btn', disabled:busy,
               title:'会话操作', 'aria-label':'会话操作 · ' + name, 'aria-haspopup':'dialog',
-              onClick:()=>setRowMenu({
+              onClick:()=>{ cancelListNavigation(); setRowMenu({
                 sessionId: row.sessionId,
                 display: String(row.display || row.alias || row.title || row.sessionId || ''),
                 title: name === row.sessionId ? '' : name,
-              }),
+              }); },
             },compact?'⋯':'操作');
           };
           const rowMenuDialog = () => {
@@ -6301,6 +6323,11 @@ window.__ModuleLoader__.load({
           const [reportList,setReportList]=React.useState([]);
           const [modelList,setModelList]=React.useState([]);
           const [fallbackKey,setFallbackKey]=React.useState('');
+          const listNavigationRef = React.useRef(null);
+          React.useEffect(() => () => {
+            listNavigationRef.current?.abort();
+            listNavigationRef.current = null;
+          }, []);
           const localReports=()=>call('supervisor.reports',{action:'list'});
           React.useEffect(()=>{
             let alive=true;

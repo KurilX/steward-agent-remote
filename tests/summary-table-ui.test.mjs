@@ -81,7 +81,7 @@ function loadClient(uiWorkspace = {openSession() {}}, inject) {
   return { render, set: (at, value) => setters[at](value), internals, required:plugin.inject }
 }
 
-function navigationHost({open, known, archived = [], sessionState = {openState:'open', blank:false}, before, collapseWithoutBinding=false, noAccess=false} = {}) {
+function navigationHost({open, known, archived = [], directoryState='idle', sessionState = {openState:'open', blank:false}, before, collapseWithoutBinding=false, noAccess=false} = {}) {
   let panelId='steward', currentId, pending = new AbortController()
   const requests=[]
   const beginNavigation=()=>{pending.abort();pending=new AbortController();return pending.signal}
@@ -95,8 +95,8 @@ function navigationHost({open, known, archived = [], sessionState = {openState:'
   const ids=known??[STEWARD,CHILD], byId=Object.fromEntries(ids.map(id=>[id,{id}]))
   const services={
     uiWorkspace:workspace, layout, uiSession:{adapter:{current:{getSnapshot:()=>({key:currentId})}}},
-    workspaces:{list:{getSnapshot:()=>({phase:'ready',state:'live',archivedSessionIds:archived})}},
-    sessions:{list:{getSnapshot:()=>({phase:'ready',byId})},async using(target,{source,signal},use){
+    workspaces:{list:{getSnapshot:()=>({phase:'ready',state:directoryState,archivedSessionIds:archived})}},
+    sessions:{list:{getSnapshot:()=>({phase:'ready',ids,byId})},async using(target,{source,signal},use){
       const sid=typeof target==='string'?target:target.childSessionId
       requests.push({source,sid})
       await before?.(sid,signal)
@@ -264,6 +264,7 @@ test('仅有休眠既有会话可载入才进入原生对话；空白、未知�
   const fixture=[
     [{known:[STEWARD]},'DSH 当前看不到此会话',0],
     [{archived:[CHILD]},'该会话已在 DSH 中归档',0],
+    [{directoryState:'error',archived:[CHILD]},'DSH 当前看不到此会话',0],
     [{sessionState:{openState:'open',blank:true}},'DSH 中没有可显示的对话历史',1],
     [{sessionState:{openState:'error',blank:false}},'未能在 DSH 打开此会话',1],
     [{noAccess:true},'未能在 DSH 打开此会话',1],
@@ -295,6 +296,26 @@ test('预读未完成时换到别的面板，不执行已作废跳转', async ()
   layout.selectPanel('another-panel');settle();await pending
   assert.equal(layout.panelInfo.getSnapshot().activePanelId,'another-panel')
   assert.deepEqual(opens,[])
+})
+
+test('冷会话预读期间若改点面板对话、菜单或返回列表/切标签，不执行旧的原生跳转', async () => {
+  for(const mode of ['chat','menu','back','tab']){
+    let release;const wait=new Promise(r=>{release=r});const opens=[]
+    const {app,layout}=navigationHost({before:()=>wait,open:x=>opens.push(x)})
+    app.render();app.set(0,SNAPSHOT);app.set(34,'list');app.set(5,STEWARD)
+    let buttons=byType(app.render(),'button')
+    const pending=buttons.find(b=>b.props['data-cruise-session']===CHILD).props.onClick()
+    assert.match(texts(app.render()).join(' '),/正在打开 DSH 会话/)
+    buttons=byType(app.render(),'button')
+    if(mode==='chat')buttons.find(b=>b.props['data-panel-session']===STEWARD).props.onClick()
+    if(mode==='menu')buttons.find(b=>b.props['aria-haspopup']==='dialog'&&b.props['aria-label']?.includes('管家总仓')).props.onClick()
+    if(mode==='back')buttons.find(b=>String(b.props.className).includes('stw-back')).props.onClick()
+    if(mode==='tab')buttons.find(b=>b.props.id==='stw-tab-more').props.onClick()
+    release();await pending
+    assert.deepEqual(opens,[],mode)
+    assert.equal(layout.panelInfo.getSnapshot().activePanelId,'steward',mode)
+    assert.doesNotMatch(texts(app.render()).join(' '),/正在打开 DSH 会话|未能在 DSH 打开此会话/,mode)
+  }
 })
 
 test('子会话快照保留直接父节点和模式，不将外部或孤立节点伪装为本地会话', async () => {
