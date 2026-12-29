@@ -135,7 +135,7 @@ try{
   await cdp('Page.reload',{ignoreCache:true});await init()
   await ev('('+find+')().click()')
   await until(()=>ev("(()=>{const t=document.getElementById('stw-tab-list');if(!t)return false;t.click();return true})()"),'Steward list tab')
-  await until(()=>ev("(()=>{const ownerRow=document.querySelector('[data-cruise-session="+JSON.stringify(owner)+"]');if(!ownerRow?.checkVisibility())return false;ownerRow.click();return true})()"),'Steward entry in real panel')
+  await until(()=>ev("(()=>{const ownerRow=document.querySelector('[data-panel-session="+JSON.stringify(owner)+"]');if(!ownerRow?.checkVisibility())return false;ownerRow.click();return true})()"),'Steward entry in real panel')
   await until(()=>ev("(()=>{const s=document.getElementById('stw-tab-settings');if(!s)return false;s.click();return true})()"),'Steward settings tab')
   try{await until(()=>ev("!!document.querySelector('#stw-tabpanel-settings [data-stw-tool=avatar] .stw-avatar')?.checkVisibility()"),'rendered avatar setting')}
   catch(e){console.log('settings:',await ev("document.body.innerText.slice(-3500)"));await snap('avatar-settings-unavailable');throw e}

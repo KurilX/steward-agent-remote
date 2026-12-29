@@ -36,7 +36,7 @@ function byType(node, type, out = []) {
   return out
 }
 
-function loadClient() {
+function loadClient(uiWorkspace = {openSession() {}}, inject) {
   const source = fs.readFileSync(CLIENT, 'utf8')
   let mod = null
   const previousWindow = globalThis.window
@@ -71,14 +71,42 @@ function loadClient() {
     effect: (fn) => { try { fn() } catch (_err) { /* ignore */ } },
     locale: { register: (_ns, value) => { dict = value && (value.zh || value); return () => {} }, bind: () => (key) => (dict && dict[key]) || key },
     slots: { inject: () => {}, register: () => () => {} },
-    uiWorkspace: { openSession: () => {} },
+    uiWorkspace, inject,
     get: () => undefined,
   }
   const plugin = mod.factory((name) => { if (name === 'react') return React; throw new Error('unexpected require: ' + name) })
   plugin.apply(ctx)
   const internals = globalThis.__stewardInternals
   const render = () => { index = 0; return internals.PanelApp() }
-  return { render, set: (at, value) => setters[at](value), internals }
+  return { render, set: (at, value) => setters[at](value), internals, required:plugin.inject }
+}
+
+function navigationHost({open, known, archived = [], directoryState='idle', sessionState = {openState:'open', blank:false}, before, collapseWithoutBinding=false, noAccess=false} = {}) {
+  let panelId='steward', currentId, pending = new AbortController()
+  const requests=[]
+  const beginNavigation=()=>{pending.abort();pending=new AbortController();return pending.signal}
+  const layout={beginNavigation, panelInfo:{getSnapshot:()=>({activePanelId:panelId})},
+    selectPanel(id){beginNavigation();panelId=id}}
+  const workspace={openSession(target) {
+    open?.(target)
+    currentId=collapseWithoutBinding ? undefined : (typeof target==='string'?target:target.childSessionId)
+    layout.selectPanel(null)
+  }}
+  const ids=known??[STEWARD,CHILD], byId=Object.fromEntries(ids.map(id=>[id,{id}]))
+  const services={
+    uiWorkspace:workspace, layout, uiSession:{adapter:{current:{getSnapshot:()=>({key:currentId})}}},
+    workspaces:{list:{getSnapshot:()=>({phase:'ready',state:directoryState,archivedSessionIds:archived})}},
+    sessions:{list:{getSnapshot:()=>({phase:'ready',ids,byId})},async using(target,{source,signal},use){
+      const sid=typeof target==='string'?target:target.childSessionId
+      requests.push({source,sid})
+      await before?.(sid,signal)
+      signal.throwIfAborted()
+      if(noAccess)throw Error('read denied')
+      return use({sessionId:sid,binding:{sessionId:sid,session:{getSnapshot:()=>sessionState}}})
+    }},
+  }
+  const app=loadClient(null,(_deps,bind)=>bind({...services,effect:fn=>fn()}))
+  return {app,layout,requests,current:()=>currentId}
 }
 
 const SNAPSHOT = {
@@ -137,8 +165,8 @@ test('0.3.7 客户端：两栏布局——左侧常用会话列表 + 右侧标�
   assert.ok(byClass(collapsed, (c) => c === 'stw-shell-main').length === 1)
 })
 
-test('0.3.7 客户端：点侧栏会话项切到对话页并选中该会话', () => {
-  const app = loadClient()
+test('0.3.7 客户端：无宿主导航时点侧栏会话项切到面板对话', () => {
+  const app = loadClient({})
   app.render()
   app.set(0, SNAPSHOT)
   const tree = app.render()
@@ -149,6 +177,177 @@ test('0.3.7 客户端：点侧栏会话项切到对话页并选中该会话', ()
   const panels = byClass(after, (c) => c.includes('stw-tabpanel'))
   const chat = panels.find((node) => node.props['data-tab'] === 'chat')
   assert.equal(chat.props.hidden, undefined, '选中侧栏会话后切到对话页')
+})
+
+test('本机侧栏 / 列表 / 嵌套子会话按精确身份打开 DSH，不派发、不提前读取面板详情', async () => {
+  const opened = []
+  const {app,layout} = navigationHost({open:target=>opened.push(target)})
+  app.render()
+  const both = SNAPSHOT.rows.map(row=>({...row, display:'同名会话'}))
+  both[0].children = [{sessionId:'child-a',parentId:STEWARD,childMode:'one-shot',depth:1},
+    {sessionId:'grandchild-b',parentId:'child-a',childMode:'continuable',depth:2},
+    {sessionId:'external-worker',parentId:STEWARD,childMode:'external',depth:1},
+    {sessionId:'orph',parentId:null,childMode:'unknown',depth:1}]
+  app.set(0,{...SNAPSHOT,rows:both});app.set(34,'list')
+  const tree = app.render()
+  const buttons = byType(tree,'button')
+  const side = byClass(tree,c=>c.split(/\s+/).includes('stw-side-item'))
+  assert.deepEqual(opened,[])
+  await side[0].props.onClick()
+  layout.selectPanel('steward')
+  await side[1].props.onClick()
+  layout.selectPanel('steward')
+  await buttons.find(b=>b.props['data-cruise-session']===CHILD).props.onClick()
+  layout.selectPanel('steward')
+  const child = (label)=>buttons.find(b=>b.props['aria-label']===label)
+  assert.equal(child('在 DSH 打开会话 · grandchild-b').type,'button')
+  await child('在 DSH 打开会话 · grandchild-b').props.onClick()
+  assert.ok(child('面板对话 · external-worker'))
+  assert.equal(child('在 DSH 打开会话 · orph'),undefined)
+  assert.deepEqual(opened,[STEWARD,CHILD,CHILD,{parentSessionId:'child-a',childSessionId:'grandchild-b',mode:'continuable'}])
+  assert.equal(panel(app.render(),'list').props.hidden,undefined)
+  // Local menu actions still belong to the panel and must not trigger native navigation.
+  buttons.find(b=>b.props['aria-haspopup']==='dialog' && b.props['aria-label']?.includes('同名会话')).props.onClick()
+  const menu = byType(app.render(),'div').find(n=>n.props.role==='dialog')
+  byType(menu,'button').find(b=>texts(b).includes('面板对话')).props.onClick()
+  assert.equal(panel(app.render(),'chat').props.hidden,undefined)
+  assert.equal(opened.length,4)
+})
+
+test('本机跳转被宿主拒绝时有面板对话兜底；分享端绝不尝试本机导航', async () => {
+  let calls=0
+  const {app}=navigationHost({open(){calls++;throw new Error('not available')}})
+  app.render(); app.set(0,SNAPSHOT); app.set(34,'list')
+  const click=()=>byType(app.render(),'button').find(b=>b.props['data-cruise-session']===CHILD).props.onClick()
+  await click()
+  assert.equal(calls,1)
+  assert.equal(panel(app.render(),'chat').props.hidden,undefined)
+  assert.ok(texts(app.render()).join(' ').includes('未能在 DSH 打开此会话'))
+  const old=globalThis.__DSH_LIVESHARE_VIEWER__
+  try {
+    globalThis.__DSH_LIVESHARE_VIEWER__={shareId:'synthetic'}
+    app.set(34,'list');await click()
+    assert.equal(calls,1)
+    assert.equal(panel(app.render(),'chat').props.hidden,undefined)
+  } finally { if(old===undefined)delete globalThis.__DSH_LIVESHARE_VIEWER__;else globalThis.__DSH_LIVESHARE_VIEWER__=old }
+})
+
+test('插件可在缺失宿主导航时挂载；只有 void 方法而没有真实加载与绑定能力时不跳', async () => {
+  const binds=[];const opens=[]
+  const app=loadClient(null,(deps,cb)=>binds.push([deps,cb]))
+  assert.ok(!app.required.includes('uiWorkspace'))
+  assert.deepEqual(binds[0][0],['uiWorkspace'])
+  assert.ok(binds[1][0].includes('uiSession'))
+  app.render();app.set(0,SNAPSHOT);app.set(34,'list')
+  const row=()=>byType(app.render(),'button').find(b=>b.props['data-cruise-session']===CHILD)
+  binds[0][1]({uiWorkspace:{openSession:x=>opens.push(x)},effect:cb=>cb()})
+  assert.match(row().props.title,/面板对话/)
+  await row().props.onClick()
+  assert.deepEqual(opens,[])
+  assert.equal(panel(app.render(),'chat').props.hidden,undefined)
+})
+
+test('打开调用成功返回却只剩 DSH 空白页：恢复总管家，不把 void 当成成功', async () => {
+  const opens=[]
+  const {app,layout,current,requests}=navigationHost({open:x=>opens.push(x),collapseWithoutBinding:true})
+  app.render();app.set(0,SNAPSHOT);app.set(34,'list')
+  await byType(app.render(),'button').find(b=>b.props['data-cruise-session']===CHILD).props.onClick()
+  assert.deepEqual(opens,[CHILD])
+  assert.deepEqual(requests,[{source:'workspaceOperation',sid:CHILD}])
+  assert.equal(current(),undefined)
+  assert.equal(layout.panelInfo.getSnapshot().activePanelId,'steward')
+  assert.equal(panel(app.render(),'chat').props.hidden,undefined)
+  assert.match(texts(app.render()).join(' '),/未能在 DSH 打开此会话/)
+})
+
+test('仅有休眠既有会话可载入才进入原生对话；空白、未知、归档或历史失败不离开面板', async () => {
+  const fixture=[
+    [{known:[STEWARD]},'DSH 当前看不到此会话',0],
+    [{archived:[CHILD]},'该会话已在 DSH 中归档',0],
+    [{directoryState:'error',archived:[CHILD]},'DSH 当前看不到此会话',0],
+    [{sessionState:{openState:'open',blank:true}},'DSH 中没有可显示的对话历史',1],
+    [{sessionState:{openState:'error',blank:false}},'未能在 DSH 打开此会话',1],
+    [{noAccess:true},'未能在 DSH 打开此会话',1],
+    [{},null,1],
+  ]
+  for(const [opts,why,expectedReads] of fixture){
+    const opens=[]
+    const {app,layout,current,requests}=navigationHost({...opts,open:x=>opens.push(x)})
+    app.render();app.set(0,{...SNAPSHOT,rows:SNAPSHOT.rows.map(row=>({...row,status:'sleeping'}))});app.set(34,'list')
+    await byType(app.render(),'button').find(b=>b.props['data-cruise-session']===CHILD).props.onClick()
+    assert.equal(requests.length,expectedReads)
+    if(why){
+      assert.equal(layout.panelInfo.getSnapshot().activePanelId,'steward')
+      assert.ok(texts(app.render()).join(' ').includes(why),why)
+      assert.deepEqual(opens,[])
+    }else{
+      assert.equal(layout.panelInfo.getSnapshot().activePanelId,null)
+      assert.equal(current(),CHILD)
+      assert.deepEqual(opens,[CHILD])
+    }
+  }
+})
+
+test('预读未完成时换到别的面板，不执行已作废跳转', async () => {
+  let settle;const wait = new Promise(r=>{settle=r});const opens=[]
+  const {app,layout}=navigationHost({before:()=>wait,open:x=>opens.push(x)})
+  app.render();app.set(0,SNAPSHOT);app.set(34,'list')
+  const pending=byType(app.render(),'button').find(b=>b.props['data-cruise-session']===CHILD).props.onClick()
+  layout.selectPanel('another-panel');settle();await pending
+  assert.equal(layout.panelInfo.getSnapshot().activePanelId,'another-panel')
+  assert.deepEqual(opens,[])
+})
+
+test('冷会话预读期间若改点面板对话、菜单或返回列表/切标签，不执行旧的原生跳转', async () => {
+  for(const mode of ['chat','menu','back','tab']){
+    let release;const wait=new Promise(r=>{release=r});const opens=[]
+    const {app,layout}=navigationHost({before:()=>wait,open:x=>opens.push(x)})
+    app.render();app.set(0,SNAPSHOT);app.set(34,'list');app.set(5,STEWARD)
+    let buttons=byType(app.render(),'button')
+    const pending=buttons.find(b=>b.props['data-cruise-session']===CHILD).props.onClick()
+    assert.match(texts(app.render()).join(' '),/正在打开 DSH 会话/)
+    buttons=byType(app.render(),'button')
+    if(mode==='chat')buttons.find(b=>b.props['data-panel-session']===STEWARD).props.onClick()
+    if(mode==='menu')buttons.find(b=>b.props['aria-haspopup']==='dialog'&&b.props['aria-label']?.includes('管家总仓')).props.onClick()
+    if(mode==='back')buttons.find(b=>String(b.props.className).includes('stw-back')).props.onClick()
+    if(mode==='tab')buttons.find(b=>b.props.id==='stw-tab-more').props.onClick()
+    release();await pending
+    assert.deepEqual(opens,[],mode)
+    assert.equal(layout.panelInfo.getSnapshot().activePanelId,'steward',mode)
+    assert.doesNotMatch(texts(app.render()).join(' '),/正在打开 DSH 会话|未能在 DSH 打开此会话/,mode)
+  }
+})
+
+test('子会话快照保留直接父节点和模式，不将外部或孤立节点伪装为本地会话', async () => {
+  const {createOps}=await import('../dsh-steward/lib/route.js')
+  const {createCtxStub,createLedgerStub,createConfirmsStub}=await import('./helpers.mjs')
+  const entries=[{kind:'child',id:'one',parentId:STEWARD,mode:'one-shot'},
+    {kind:'child',id:'two',parentId:'one',mode:'continuable'},
+    {kind:'child',id:'ext',parentId:STEWARD,mode:'external'},{kind:'child',id:'missing'}]
+  const ctx=createCtxStub({sessionController:{list:async()=>({items:[]}),state:async()=>({active:true,running:false,queue:[],pendingInput:[]})},
+    subagents:{listDescendants:async()=>entries}})
+  const ledger=createLedgerStub({settings:{stewardId:STEWARD},watch:{[STEWARD]:{sessionId:STEWARD,alias:'root'}}})
+  const ops=createOps({getCtx:()=>ctx,ledger,confirms:createConfirmsStub(),getStewardId:()=>STEWARD})
+  const result=await ops.handle('snapshot',{})
+  assert.ok(result.ok);const [row]=result.value.rows
+  assert.deepEqual(row.children.map(c=>[c.sessionId,c.parentId,c.childMode]),[
+    ['one',STEWARD,'one-shot'],['two','one','continuable'],['ext',STEWARD,'external'],['missing',null,'unknown']])
+  // Exercise the actual route result through the panel, then retain labels on a partial refresh.
+  const opened=[];const {app}=navigationHost({open:x=>opened.push(x)});app.render();app.set(34,'list')
+  app.set(0,result.value)
+  let buttons=byType(app.render(),'button')
+  const label=(arr,n)=>arr.find(b=>b.props['aria-label']===n)
+  await label(buttons,'在 DSH 打开会话 · two').props.onClick()
+  assert.deepEqual(opened,[{parentSessionId:'one',childSessionId:'two',mode:'continuable'}])
+  label(buttons,'面板对话 · ext').props.onClick()
+  label(buttons,'面板对话 · missing').props.onClick()
+  const stale=app.internals.mergeSnapshot(result.value,{items:[{...row,childrenPending:true,children:[]}],removed:[]})
+  app.set(0,stale);app.set(34,'list')
+  assert.ok(stale.rows[0].children.every(c=>c.parentId===null && c.childMode==='unknown' && c.statePending))
+  buttons=byType(app.render(),'button')
+  assert.equal(label(buttons,'在 DSH 打开会话 · two'),undefined)
+  label(buttons,'面板对话 · two').props.onClick()
+  assert.equal(opened.length,1)
 })
 
 test('0.3.7 客户端：摘要页有常用会话汇总入口，初始为空态', () => {

@@ -134,6 +134,13 @@ window.__ModuleLoader__.load({
       colOutline: '提纲',
       colTime: '最近活动',
       open: '打开',
+      nativeOpen: '在 DSH 打开会话',
+      panelChat: '面板对话',
+      nativeFallback: '未能在 DSH 打开此会话，已切换为面板对话。',
+      nativeArchived: '该会话已在 DSH 中归档。可在面板对话中查看；若要在 DSH 打开，请先在 DSH 取消归档。',
+      nativeUnknown: 'DSH 当前看不到此会话或还未准备好，已切换为面板对话。',
+      nativeEmpty: 'DSH 中没有可显示的对话历史，已切换为面板对话。',
+      nativeOpening: '正在打开 DSH 会话…',
       openUnavailable: '这里没有工作区导航（手机端常见），这个按钮暂时用不了。',
       unwatch: '移出常用',
       pin: '置顶',
@@ -591,6 +598,13 @@ window.__ModuleLoader__.load({
       colOutline: 'Outline',
       colTime: 'Updated',
       open: 'Open',
+      nativeOpen: 'Open session in DSH',
+      panelChat: 'Panel chat',
+      nativeFallback: 'Could not open this session in DSH. Showing the panel chat instead.',
+      nativeArchived: 'This session is archived in DSH. You can read it in the panel. To open it in DSH, unarchive it there first.',
+      nativeUnknown: 'DSH cannot see this session or is not ready. Showing the panel chat instead.',
+      nativeEmpty: 'DSH has no conversation history to show. Showing the panel chat instead.',
+      nativeOpening: 'Opening the DSH session…',
       openUnavailable: 'Workspace navigation is not available here (common on phones).',
       unwatch: 'Unwatch',
       pin: 'Pin',
@@ -1911,7 +1925,7 @@ window.__ModuleLoader__.load({
         const existing=Array.isArray(row.children)?row.children:[];
         const ids=new Set(existing.map(child=>child.sessionId));
         const missing=row.childrenPending?(old?.children||[]).filter(c=>!ids.has(c.sessionId)).map(c=>({
-          sessionId:c.sessionId,display:c.display,title:c.title,parentId:c.parentId,depth:c.depth,
+          sessionId:c.sessionId,display:c.display,title:c.title,parentId:null,childMode:'unknown',depth:c.depth,
           status:'unknown',statePending:true,tag:row.tag,agentAvailable:false,
         })):[];
         return {...row,...(row.titlePending&&!row.alias&&old?.title?{title:old.title,display:old.display}:{}),
@@ -2959,23 +2973,48 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'uiWorkspace'],
+      inject: ['slots', 'locale'],
       apply(ctx) {
         runtimeCtx = ctx;
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'steward: dictionaries');
         const t = ctx.locale.bind(NS);
 
         /** 打开某会话（viewer 端没有 uiWorkspace 时禁用按钮，不假装能跳）。 */
-        const openSession = (sessionId) => {
+        // Cordis array dependencies are mandatory. Optional navigation must not prevent a viewer
+        // (or an older host without uiWorkspace) from mounting the panel at all.
+        let workspace = null;
+        let nativeList = null;
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['uiWorkspace'], (provider) => {
+            const service = provider.uiWorkspace;
+            provider.effect(() => {
+              workspace = service;
+              return () => { if (workspace === service) workspace = null; };
+            });
+          });
+          ctx.inject(['uiWorkspace','sessions','workspaces','uiSession','layout'], (provider) => {
+            const services = {workspace:provider.uiWorkspace, sessions:provider.sessions, workspaces:provider.workspaces,
+              current:provider.uiSession.adapter?.current, layout:provider.layout};
+            provider.effect(() => {
+              if (typeof services.current?.getSnapshot === 'function' && typeof services.sessions?.using === 'function'
+                && typeof services.layout?.beginNavigation === 'function' && typeof services.layout?.selectPanel === 'function'
+                && typeof services.layout?.panelInfo?.getSnapshot === 'function') nativeList = services;
+              return () => { if (nativeList === services) nativeList = null; };
+            });
+          });
+        } else {
+          workspace = ctx.uiWorkspace || null;
+        }
+        const nativeAvailable = () => typeof workspace?.openSession === 'function';
+        const openSession = (target) => {
           try {
-            if (ctx.uiWorkspace && typeof ctx.uiWorkspace.openSession === 'function') {
-              ctx.uiWorkspace.openSession(sessionId);
+            if (nativeAvailable()) {
+              workspace.openSession(target);
               return true;
             }
           } catch (_error) { /* 手机端可能没有工作区导航 */ }
           return false;
         };
-        const canOpenSession = Boolean(ctx.uiWorkspace && typeof ctx.uiWorkspace.openSession === 'function');
 
         // ───────────────────────── 主面板 ─────────────────────────
 
@@ -3021,7 +3060,7 @@ window.__ModuleLoader__.load({
           // 0.3.4：布局选择（A/B/C）换成三个并行标签页：summary / list / chat。
           // 占用原来的 state 槽位，测试注入的状态索引不受影响。
           // 0.3.10：面板默认打开总管家对话页
-          const [tab, setTab] = React.useState('chat');
+          const [tab, writeTab] = React.useState('chat');
 
           const [moreOpen, setMoreOpen] = React.useState(false);
           const [conn, setConn] = React.useState('polling');
@@ -3643,6 +3682,109 @@ window.__ModuleLoader__.load({
             setNotice(null);
             void loadDetail(sessionId, { turns: 30, includeTools: false });
           };
+
+          // Only an explicit click in the owner's list navigates away from the panel.
+          // A child catalog entry carries a direct-parent address; external workers have no DSH session.
+          const cancelListNavigation = () => {
+            const active = listNavigationRef.current;
+            if (!active) return;
+            listNavigationRef.current = null;
+            active.abort();
+            setNotice(old => old?.text === t('nativeOpening') ? null : old);
+          };
+          const setTab = (next) => { cancelListNavigation(); writeTab(next); };
+          const nativeListTarget = (row) => {
+            const sid = row.sessionId;
+            if (typeof sid !== 'string' || !sid.trim()) return null;
+            if (!('parentId' in row)) return sid;
+            // Missing/retained/external entries are for display only. Do not navigate on a guessed address.
+            if (row.statePending || !['one-shot','continuable'].includes(row.childMode)
+              || typeof row.parentId !== 'string' || !row.parentId.trim() || row.parentId === sid) return null;
+            return {parentSessionId:row.parentId, childSessionId:sid, mode:row.childMode};
+          };
+          const openNativeListTarget = async (target, sid, intent) => {
+            const services = nativeList;
+            if (!services) return 'nativeFallback';
+            const {workspace, sessions, workspaces, current, layout} = services;
+            const parentId = typeof target === 'string' ? null : target.parentSessionId;
+            const eligibility = () => {
+              const dirs = workspaces.list.getSnapshot();
+              if (dirs.phase !== 'ready' || dirs.state !== 'idle' || !Array.isArray(dirs.archivedSessionIds)) return 'nativeUnknown';
+              if (dirs.archivedSessionIds.includes(sid) || (parentId && dirs.archivedSessionIds.includes(parentId))) return 'nativeArchived';
+              const catalog = sessions.list.getSnapshot();
+              if (catalog.phase !== 'ready' || (typeof target === 'string'
+                && (!catalog.ids?.includes(sid) || catalog.byId?.[sid]?.id !== sid))) return 'nativeUnknown';
+              return null;
+            };
+            let navigation;
+            try {
+              navigation = layout.beginNavigation();
+              const signal = AbortSignal.any([navigation, intent.signal, AbortSignal.timeout(8000)]);
+              const denied = eligibility();
+              if (denied) return denied;
+              setNotice({tone:'info', text:t('nativeOpening')});
+              // The void openSession method provides no load receipt. Borrow exact existing history,
+              // without creating an Agent or a Session, until the native view has taken ownership.
+              return await sessions.using(target, {source:'workspaceOperation',signal}, (ref) => {
+                if (navigation.aborted || intent.signal.aborted || nativeList !== services || !localOrchestrationOwner(accessRef.current)) return null;
+                signal.throwIfAborted();
+                const changed = eligibility();
+                if (changed) return changed;
+                if (ref.sessionId !== sid || ref.binding.sessionId !== sid) return 'nativeUnknown';
+                const state = ref.binding.session.getSnapshot();
+                if (state.openState !== 'open') return 'nativeFallback';
+                if (state.blank !== false) return 'nativeEmpty';
+                // The Workspace service owns the switch. Do not close the Steward panel separately.
+                setNotice(null);
+                try {
+                  workspace.openSession(target);
+                  if (current.getSnapshot().key === sid && layout.panelInfo.getSnapshot().activePanelId === null) return null;
+                } catch (_error) { /* a partial switch is still a failed navigation */ }
+                // A missing/wrong main binding is not success. Restore the panel, not a new Session.
+                if (layout.panelInfo.getSnapshot().activePanelId === null) layout.selectPanel(PANEL_ID);
+                return 'nativeFallback';
+              });
+            } catch (_error) {
+              return navigation?.aborted || intent.signal.aborted || nativeList !== services ? null : 'nativeFallback';
+            }
+          };
+          const listAction = (row) => {
+            const sid = row.sessionId;
+            const valid = typeof sid === 'string' && sid.trim().length > 0;
+            const owner = localOrchestrationOwner(access);
+            const target = nativeListTarget(row);
+            const native = owner && nativeList !== null && target !== null;
+            const label = t(native ? 'nativeOpen' : 'panelChat') + ' · ' + String(row.display || row.alias || row.title || row.label || sid || '');
+            return {
+              title: label, 'aria-label': label, disabled: !valid,
+              onClick: async () => {
+                if (!valid) return;
+                cancelListNavigation();
+                if (!(native && localOrchestrationOwner(accessRef.current))) {
+                  selectSession(sid);
+                  if (owner && localOrchestrationOwner(accessRef.current)) setNotice({tone:'warn', text:t('nativeFallback')});
+                  return;
+                }
+                const intent = new AbortController();
+                listNavigationRef.current = intent;
+                const failure = await openNativeListTarget(target, sid, intent);
+                if (listNavigationRef.current !== intent || intent.signal.aborted) return;
+                listNavigationRef.current = null;
+                if (!localOrchestrationOwner(accessRef.current)) return;
+                if (!failure) {
+                  setNotice(old => old?.text === t('nativeOpening') ? null : old);
+                  return;
+                }
+                selectSession(sid);
+                setNotice({tone:'warn', text:t(failure)});
+              },
+            };
+          };
+          const panelChatButton = row => localOrchestrationOwner(access) && nativeAvailable() && nativeListTarget(row) !== null ? h('button', {
+            type: 'button', className: 'stw-btn', 'data-panel-session': row.sessionId,
+            'aria-label': t('panelChat') + ' · ' + String(row.display || row.alias || row.title || row.label || row.sessionId),
+            onClick: () => selectSession(row.sessionId),
+          }, t('panelChat')) : null;
 
           const backToList = () => {
             selectedRef.current = null;
@@ -5023,11 +5165,11 @@ window.__ModuleLoader__.load({
             return h('button', {
               type:'button', className:compact?'stw-edit-title':'stw-btn', disabled:busy,
               title:'会话操作', 'aria-label':'会话操作 · ' + name, 'aria-haspopup':'dialog',
-              onClick:()=>setRowMenu({
+              onClick:()=>{ cancelListNavigation(); setRowMenu({
                 sessionId: row.sessionId,
                 display: String(row.display || row.alias || row.title || row.sessionId || ''),
                 title: name === row.sessionId ? '' : name,
-              }),
+              }); },
             },compact?'⋯':'操作');
           };
           const rowMenuDialog = () => {
@@ -5038,6 +5180,9 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'stw-dialog-title' }, '会话操作'),
                 h('div', { className: 'stw-note', style: { background: 'transparent', padding: '0', border: '0' } }, String(action.display || action.sessionId)),
                 h('div', { className: 'stw-menu-actions' },
+                  localOrchestrationOwner(access) && nativeAvailable() ? h('button', {
+                    type: 'button', className: 'stw-btn', onClick: () => { setRowMenu(null); selectSession(action.sessionId); },
+                  }, t('panelChat')) : null,
                   h('button', {
                     type: 'button', className: 'stw-btn', disabled: busy,
                     onClick: () => { setRowMenu(null); setEditTitle({ sessionId: action.sessionId, title: action.title }); },
@@ -5095,7 +5240,7 @@ window.__ModuleLoader__.load({
                   type: 'button',
                   className: 'stw-card-main',
                   'aria-current': isActive ? 'true' : undefined,
-                  onClick: () => selectSession(child.sessionId),
+                  ...listAction(child),
                 },
                 h('div', { className: 'stw-card-top' },
                   h('span', { className: 'stw-name', style: { fontSize: '14px' } }, String(display)),
@@ -5107,7 +5252,7 @@ window.__ModuleLoader__.load({
                 modelLabelOf(child) ? h('div', { className: 'stw-chip' }, t('model') + ': ' + modelLabelOf(child)) : null,
                 pend.length > 0 ? h('div', { className: 'stw-pending' }, pend.join(' · ')) : null,
                 lines.map((line, i) => h('div', { key: 'pl-' + i, className: 'stw-chip' }, line)),
-                child.outlineFirstLine ? h('div', { className: 'stw-chip' }, String(child.outlineFirstLine)) : null), renameButton(child)
+                child.outlineFirstLine ? h('div', { className: 'stw-chip' }, String(child.outlineFirstLine)) : null), panelChatButton(child), renameButton(child)
               ));
             }));
           };
@@ -5139,7 +5284,7 @@ window.__ModuleLoader__.load({
                 h('button', {
                   type: 'button', className: 'stw-card-main', 'data-cruise-session':row.sessionId,
                   'aria-current': isActive ? 'true' : undefined,
-                  onClick: () => selectSession(row.sessionId),
+                  ...listAction(row),
                 },
                 h('div', { className: 'stw-card-top' },
                   row.sessionId === stewardId ? renderAvatar(stewardAvatar, 'sm') : null,
@@ -5148,7 +5293,7 @@ window.__ModuleLoader__.load({
                 row.tag ? h('span', { className: 'stw-cruise-session-tag' }, row.tag) : null,
                 row.customLabel ? h('span', { className: 'stw-cruise-session-tag' }, row.customLabel) : null,
                 pend.length > 0 ? h('div', { className: 'stw-pending' }, pend.join(' · ')) : null),
-              rowMenuButton(row),
+              panelChatButton(row), rowMenuButton(row),
               totalKids > 0 ? h('button', {
                 type: 'button', className: 'stw-btn', 'aria-expanded': isOpen ? 'true' : 'false',
                 onClick: () => setCollapsed((prev) => ({ ...prev, [row.sessionId]: isOpen })),
@@ -5653,7 +5798,7 @@ window.__ModuleLoader__.load({
                       reply && typeof reply.at === 'number'
                         ? h('div', { className: 'stw-msg-note' }, formatTime(reply.at))
                         : null),
-                    canOpenSession
+                    nativeAvailable()
                       ? h('div', { className: 'stw-row' },
                           h('button', {
                             type: 'button', className: 'stw-btn',
@@ -5754,7 +5899,7 @@ window.__ModuleLoader__.load({
             const isSteward = Boolean(stewardId && selected === stewardId);
             // 0.3.14：子代理会话（origin === 'subagent'）改模型只改它自己，不改全局默认
             const rowIsSubagent = Boolean(row && row.origin === 'subagent');
-            const canOpen = canOpenSession && row && row.sessionId;
+            const canOpen = nativeAvailable() && row && row.sessionId;
             const detailIsForSelected = Boolean(detail && detail.sessionId === selected);
             const outline = detailIsForSelected && detail.outline ? detail.outline : null;
             const outlineMeta = outline
@@ -5895,7 +6040,7 @@ window.__ModuleLoader__.load({
             const row = selectedRow;
             const display = row ? (row.display || row.alias || row.title || row.sessionId) : String(selected || '');
             const isSteward = Boolean(stewardId && selected === stewardId);
-            const canOpen = canOpenSession && row && row.sessionId;
+            const canOpen = nativeAvailable() && row && row.sessionId;
             const detailIsForSelected = Boolean(detail && detail.sessionId === selected);
             const readOnly = Boolean(accessRef.current && accessRef.current.readOnly);
             const transcriptBlock = h('div', { className: 'stw-chat-block' },
@@ -6178,6 +6323,11 @@ window.__ModuleLoader__.load({
           const [reportList,setReportList]=React.useState([]);
           const [modelList,setModelList]=React.useState([]);
           const [fallbackKey,setFallbackKey]=React.useState('');
+          const listNavigationRef = React.useRef(null);
+          React.useEffect(() => () => {
+            listNavigationRef.current?.abort();
+            listNavigationRef.current = null;
+          }, []);
           const localReports=()=>call('supervisor.reports',{action:'list'});
           React.useEffect(()=>{
             let alive=true;
@@ -6757,8 +6907,7 @@ window.__ModuleLoader__.load({
                         type: 'button',
                         className: 'stw-side-item' + (isActive ? ' stw-side-item-active' : ''),
                         'aria-current': isActive ? 'true' : undefined,
-                        title: String(display),
-                        onClick: () => selectSession(row.sessionId),
+                        ...listAction(row),
                       },
                         row.sessionId === stewardId ? renderAvatar(stewardAvatar, 'sm') : null,
                         h('span', { className: 'stw-side-item-body' },

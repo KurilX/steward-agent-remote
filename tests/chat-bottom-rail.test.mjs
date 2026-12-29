@@ -70,7 +70,7 @@ function loadClient() {
     effect: (fn) => { try { fn() } catch (_err) { /* ignore */ } },
     locale: { register: (_ns, value) => { dict = value && (value.zh || value); return () => {} }, bind: () => (key) => (dict && dict[key]) || key },
     slots: { inject: () => {}, register: () => () => {} },
-    uiWorkspace: { openSession: () => {} },
+    uiWorkspace: {}, // Exercise embedded panel chat on a host without workspace navigation.
     get: () => undefined,
   }
   const plugin = mod.factory((name) => { if (name === 'react') return React; throw new Error('unexpected require: ' + name) })
