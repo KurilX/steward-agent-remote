@@ -77,7 +77,7 @@
 
 **从仓库安装**：仓库根目录已有 DSH bundle 清单，在 DSH 插件页「添加插件」输入 `github:KurilX/steward-agent-remote` 即可，不需要再写 `#path:/dsh-steward`。也可以使用 `git+https://github.com/KurilX/steward-agent-remote.git` 或 `https://github.com/KurilX/steward-agent-remote`。旧的子目录写法 `github:KurilX/steward-agent-remote#path:/dsh-steward` 仍可用。
 
-当前版本 **0.8.0**，适配 **DSH 0.3.0-rc.2**（`package.json` 的 `engines.dsh` 为 `^0.3.0-rc.2`；另外导出 `./client`、`./locale/*.json`、`./icon`）。
+当前版本 **0.11.1**。已验证 DSH **0.3.0-rc.2** 和 **0.4.0-rc.2**；两个安装清单使用同一兼容范围，不需设置版本豁免。
 
 > **0.8.0 更新**：蓝紫巡航面板，登记助手异步派发，任务完成总结可单独选模型，并支持飞书图片、授权报告和本机脱敏诊断。请先阅读 [0.8.0 变更记录](CHANGELOG.md#080)，尤其是派发默认行为、报告权限与诊断审查限制。
 
