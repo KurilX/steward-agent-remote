@@ -6,7 +6,7 @@ const same=(a,b)=>a && b && a.provider===b.provider && a.model===b.model
 const label=x=>x ? x.provider+'/'+x.model : '未设置'
 export function createSupervisorModels({getCtx,ledger,notify}) {
   const id=()=>ledger.snapshot().settings.stewardId
-  let lease=false, epoch=0, attempt=null, position=null, probe=null, userMessages=0
+  let lease=false, epoch=0, attempt=null, position=null, activeStep=null, probe=null, userMessages=0
   const probes=new Map()
   const recipient=()=>{const c=ledger.snapshot().settings.feishu;return c?.boundOpenId?{openId:c.boundOpenId,appId:c.appId,chatId:c.boundChatId,boundAt:c.boundAt}:null}
   async function catalog(){return (await readModelCatalog(getCtx())).groups.flatMap(g=>(g.models||[]).map(m=>({provider:g.id,model:m.id})))}
@@ -79,14 +79,27 @@ export function createSupervisorModels({getCtx,ledger,notify}) {
   }
   // Observe (never consume) the host recovery waterfall, including the explicit zero-retry policy.
   function requestError({agent,turn,step,provider,failure,retryPolicy:policy,signal}={}){
-    if(agent?.id!==id()||turn!==position||signal?.aborted||policy?.mode!=='normal'||!eligible.has(failure?.code)||failure.providerRetryAfterMs)return
+    if(!agent?.id||agent.id!==id()||turn!==position||step!==activeStep||activeStep===null||signal?.aborted||policy?.mode!=='normal'||!eligible.has(failure?.code)||failure.providerRetryAfterMs)return
     if(policy.maxRetries===0 || (['UNKNOWN_MODEL','MODEL_UNSUPPORTED'].includes(failure.code)&&Array.isArray(policy.retryableCodes)&&!policy.retryableCodes.includes(failure.code)))
       attempt={recipient:recipient(),turn,step,code:failure.code,provider,epoch,started:true,model:current(agent.id).catch(()=>null)}
+  }
+  // 0.4 reports every finished attempt (including successes and aborts). Let
+  // the real recovery chain settle first: only an unhandled error can qualify.
+  // Never replay the request or consume a retry action / downstream exception.
+  async function requestFinish(payload,next){
+    const before=epoch
+    const action=await next()
+    if(action===undefined && before===epoch && payload?.reason?.kind==='error'){
+      requestError({agent:payload.agent,turn:payload.turn,step:payload.step,
+        provider:payload.config?.provider,failure:payload.reason.failure,
+        retryPolicy:payload.retryPolicy,signal:payload.signal})
+    }
+    return action
   }
   function event(session,e) {
     if(session?.id!==id())return
     const d=e?.data||{}
-    if(e.type==='turn/start'){epoch++;position=d.turn;attempt=null;probe=null;userMessages=0}
+    if(e.type==='turn/start'){epoch++;position=d.turn;activeStep=null;attempt=null;probe=null;userMessages=0}
     if(e.type==='user/message'&&['user','retry'].includes(d.source?.kind)){
       userMessages++;const p=probes.get(d.source.rpcId);probes.delete(d.source.rpcId)
       probe=userMessages===1&&p?.s===session.id&&p.expires>Date.now()?p:null
@@ -95,13 +108,13 @@ export function createSupervisorModels({getCtx,ledger,notify}) {
     if(e.type==='turn/end'&&d.turn===position&&probe){const p=probe;probe=null
       if(p.expires>Date.now())void Promise.resolve(notify(p.answered&&d.reason?.kind==='completed'?'总管家已完成独立探活并返回文字。':'总管家探活结束，未确认有效回复。请发送 /models 检查。',p.to)).catch(()=>{})}
     if(e.type==='model/selection'){epoch++;attempt=null}
-    if(e.type==='step/start')attempt=null
+    if(e.type==='step/start'&&d.turn===position){activeStep=d.step;attempt=null}
     if(e.type==='llm/retry' && d.turn===position){attempt=null
       if(d.mode==='normal' && Number.isSafeInteger(d.retry)&&d.retry>0&&d.retry===d.maxRetries && eligible.has(d.failure?.code))
         attempt={recipient:recipient(),id:d.retryId,turn:d.turn,step:d.step,code:d.failure.code,provider:d.provider,epoch,model:current(session.id).catch(()=>null)}}
     if(e.type==='llm/retry-started'&&attempt&&d.retryId===attempt.id&&d.step===attempt.step&&d.turn===position)attempt.started=true
-    if(e.type==='turn/end'&&d.turn===position){const t=attempt;attempt=null;position=null
+    if(e.type==='turn/end'&&d.turn===position){const t=attempt;attempt=null;position=null;activeStep=null
       if(t?.started&&d.reason?.kind==='error'&&d.reason.error?.code===t.code&&!d.reason.error?.providerRetryAfterMs)return fallback(t,session.id,d.turn)}
   }
-  return {configure,command,event,requestError}
+  return {configure,command,event,requestError,requestFinish}
 }

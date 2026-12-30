@@ -114,6 +114,8 @@ export function apply(ctx, config) {
     const offReportTool=ctx.on('tools/execute',(exec,next)=>reports.aroundTool(exec,next))
     const offNativeReport=ctx.on('subagent/start',info=>reports.nativeStart(info))
     const offError=ctx.on('agent/request-error',(payload,next)=>{models.requestError(payload);return next()})
+    // DSH 0.4's replacement observes all finished requests, not just errors.
+    const offFinish=ctx.on('agent/request-finish',(payload,next)=>models.requestFinish(payload,next))
     const offSession = ctx.on('session/event', (session, event) => {
       try {
         const chunk=event.data?.chunk
@@ -139,7 +141,7 @@ export function apply(ctx, config) {
       if (typeof offSession === 'function') {
         try { offSession() } catch { /* 卸载时忽略 */ }
       }
-      for(const off of [offError,offReportTool,offNativeReport])if(typeof off==='function')off()
+      for(const off of [offError,offFinish,offReportTool,offNativeReport])if(typeof off==='function')off()
       images.dispose()
       worklog.dispose()
       feishu.dispose()

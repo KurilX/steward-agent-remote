@@ -228,3 +228,31 @@ test('broad catalogs keep older semantic candidates and do not expose report bod
  assert.equal(JSON.parse(manifestLine).length,40)
  assert.equal(f.sent.length,0)
 })
+
+test('DSH 0.4 finish waterfall: use only unhandled structured errors for the active attempt', async t=>{
+  for(const kind of ['eligible','aborted','success','signal','foreign','prior-turn','prior-step','later-step','changed-model','always','missing-policy','retry-after','unknown-code','downstream-retry','downstream-error']){
+    await t.test(kind,async()=>{
+      const f=fixture('unused'), ev=(type,data)=>f.emit(f.models,'super',type,data)
+      await f.models.configure('p/b')
+      ev('turn/start',{turn:2});ev('step/start',{turn:2,step:1})
+      const ctl=new AbortController()
+      const payload={agent:f.get(kind==='foreign'?'helper':'super'),turn:kind==='prior-turn'?1:2,step:kind==='prior-step'?0:1,
+        config:{provider:'p'},reason:{kind:kind==='aborted'?'aborted':kind==='success'?'stop':'error',failure:{code:kind==='unknown-code'?'AUTH':'RATE_LIMIT',...(kind==='retry-after'?{providerRetryAfterMs:100}:{})}},
+        retryPolicy:kind==='missing-policy'?undefined:{mode:kind==='always'?'always':'normal',maxRetries:0},signal:ctl.signal}
+      let called=0
+      const action={kind:'retry',beforeResend:()=>{throw Error('observer must not resend')}}
+      const error=new Error('downstream rejection')
+      const next=async()=>{called++; if(kind==='signal')ctl.abort();if(kind==='later-step')ev('step/start',{turn:2,step:2})
+        if(kind==='changed-model')ev('model/selection',{})
+        if(kind==='downstream-error')throw error
+        return kind==='downstream-retry'?action:undefined}
+      const work=f.models.requestFinish(payload,next)
+      if(kind==='downstream-error')await assert.rejects(work,e=>e===error)
+      else assert.equal(await work,kind==='downstream-retry'?action:undefined)
+      assert.equal(called,1)
+      await ev('turn/end',{turn:2,reason:{kind:'error',error:{code:'RATE_LIMIT'}}})
+      assert.equal(f.selection().model,kind==='eligible'?'b':'a')
+      assert.equal(f.prompts.length,0)
+    })
+  }
+})

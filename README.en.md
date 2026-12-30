@@ -16,7 +16,7 @@ In the local owner's **Settings → Generation models → Task completion summar
 
 ## Quick start
 
-**Compatibility:** The repository declares `^0.3.0-rc.2` for DSH. See the [bundle manifest](package.json).
+**Compatibility:** The repository declares `^0.3.0-rc.2 || ^0.4.0-rc.2` for DSH. See the [bundle manifest](package.json).
 
 1. In DSH, open **Plugins → Add plugin** and enter:
 
